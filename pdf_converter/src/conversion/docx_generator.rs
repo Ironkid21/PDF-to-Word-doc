@@ -333,10 +333,10 @@ fn write_layout_paragraph<W: Write>(
     if indent > 0 || before > 0 {
         writer.write_all(b"<w:pPr>")?;
         if indent > 0 {
-            write!(writer, "<w:ind w:left=\\"{indent}\\"/>")?;
+            write!(writer, "<w:ind w:left=\"{indent}\"/>")?;
         }
         if before > 0 {
-            write!(writer, "<w:spacing w:before=\\"{before}\\"/>")?;
+            write!(writer, "<w:spacing w:before=\"{before}\"/>")?;
         }
         writer.write_all(b"</w:pPr>")?;
     }
@@ -672,7 +672,7 @@ fn write_page_section_properties<W: Write>(
     )?;
     if page.columns.len() >= 2 {
         let column_count = page.columns.len().min(45);
-        write!(writer, "<w:cols w:num=\\"{column_count}\\"/>")?;
+        write!(writer, "<w:cols w:num=\"{column_count}\"/>")?;
     }
     writer.write_all(
         br#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
@@ -867,8 +867,8 @@ mod tests {
             &mut DocxGenerationReport::default(),
         ).unwrap();
         let xml = String::from_utf8(xml).unwrap();
-        assert!(xml.contains("<w:ind w:left=\\"2000\\"/>"));
-        assert!(xml.contains("<w:spacing w:before=\\"400\\"/>"));
+        assert!(xml.contains("<w:ind w:left=\"2000\"/>"));
+        assert!(xml.contains("<w:spacing w:before=\"400\"/>"));
         assert!(xml.contains("Positioned text"));
     }
 
