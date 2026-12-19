@@ -177,7 +177,8 @@ fn write_page_model(workspace: &Path, page: &PageLayoutModel) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lopdf::{dictionary, Document, Object};
+    use lopdf::{dictionary, Document, Object, Stream};
+    use std::fs;
     use std::env;
 
     fn create_blank_pdf() -> PathBuf {
@@ -188,9 +189,12 @@ mod tests {
 
         let mut document = Document::with_version("1.5");
         let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
         let page_id = document.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => dictionary! {},
         });
         let pages = dictionary! {
             "Type" => "Pages",
