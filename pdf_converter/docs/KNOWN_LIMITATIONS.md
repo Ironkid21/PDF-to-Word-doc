@@ -13,16 +13,21 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - Unsafe paths, symbolic links and non-regular entries are skipped.
 - Entry extraction is streamed and bounded to the declared uncompressed size plus one byte; free disk space is checked before writing and a reserve is preserved.
 - A nested ZIP nesting-depth safety limit of 64 prevents pathological recursion.
-- Extracted PDFs remain in a temporary job workspace until the job is cleared.
+- Traditional ZIP encryption and WinZip AES-protected entries can request a password. The UI supports incorrect-password retry, skip-protected-archive and cancel actions, including separate requests for nested ZIPs. Passwords stay in zeroizing memory buffers and are never persisted or logged.
+- Extracted archive PDFs remain in a temporary job workspace until the job is cleared.
 - SHA-256 duplicate detection prevents identical PDF content from entering the discovered work list more than once.
-- Encrypted ZIP entries support traditional ZIP encryption and AES decryption. The UI prompts separately for protected nested archives, retries incorrect passwords, allows skipping a protected archive or cancelling the attempt, and keeps passwords only in zeroizing in-memory buffers.
-- Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, encrypted archives, wrong-password retry, nested password prompts and skip behaviour.
+- The first PDF inspection module uses lopdf in sequential mode. It loads one PDF, visits pages in PDF order, extracts selectable text with a per-page decompression bound, reads inherited MediaBox/CropBox/rotation, and inventories page image XObjects.
+- PDF inspection sends one page's extracted text to a callback at a time. Its summary stores page metadata and text counts rather than retaining every page's text.
+- Page classification distinguishes digital text, image-based OCR candidates, mixed pages, pages with no extractable text, and uncertain pages. Image-only is treated as an OCR candidate rather than proof that the page is a scan.
+- Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, protected archive password flows, and synthetic digital/image/mixed PDF inspection.
 
 ## Not implemented yet
 
-- Some unusual or non-standard encrypted archive formats may not be supported by the ZIP library; such entries should be reported as unsupported rather than silently extracted.
-- Processing screen does not execute conversion; results screen does not contain generated files.
-- Page-level OCR, language detection, PDF parsing, layout analysis and reconstruction.
+- OCR and automatic language detection.
+- PDF page rendering, text bounding boxes/coordinates, font and colour extraction, vector-shape analysis, reading-order reconstruction and full layout analysis.
+- The PDF inspection module is not yet connected to a production processing worker or document-layout model.
+- Password-protected PDF user prompts are not implemented.
+- Processing screen does not execute conversion; results screen does not contain generated Word documents.
 - DOCX generation and genuine Word 97–2003 `.doc` export.
 - Cancellation execution, retry handling and persistent queue recovery.
 - SQLite persistence, Job History, output cleanup and the independent background worker.
@@ -30,6 +35,6 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 
 ## Validation status
 
-The Windows GitHub Actions workflow runs cargo check and the Rust unit tests. Check the Actions tab for the status of the latest commit before treating this milestone as validated.
+The Windows GitHub Actions workflow runs `cargo check --all-targets` and `cargo test --all-targets`. Check the Actions tab for the latest commit before treating the newest changes as validated.
 
 Do not use this foundation as a production converter until the remaining components are implemented and the application has passed representative Windows conversion tests.
