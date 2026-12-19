@@ -7,9 +7,6 @@ use walkdir::WalkDir;
 /// Add one user-selected item. The 30-item limit applies to selected paths,
 /// not to the number of PDFs found inside a selected folder or ZIP.
 pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
-    if items.len() >= 30 {
-        bail!("The submission limit is 30 selected items.");
-    }
     if !path.exists() {
         bail!("The selected path no longer exists: {}", path.display());
     }
@@ -25,15 +22,18 @@ pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
         bail!("Unsupported input. Select a PDF, folder or ZIP archive.");
     };
 
-    if kind == "ZIP" && items.iter().any(|i| i.kind == "ZIP") {
-        bail!("Only one ZIP archive is allowed per submission.");
+    // Check duplicates before capacity rules so re-adding an existing path is
+    // harmless even when the submission has already reached its item limit.
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if items.iter().any(|item| item.path == canonical) {
+        return Ok(());
     }
 
-    // Avoid adding the same selected path twice. Content-level duplicate
-    // checks are applied to discovered PDFs separately.
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if items.iter().any(|i| i.path == canonical) {
-        return Ok(());
+    if items.len() >= 30 {
+        bail!("The submission limit is 30 selected items.");
+    }
+    if kind == "ZIP" && items.iter().any(|item| item.kind == "ZIP") {
+        bail!("Only one ZIP archive is allowed per submission.");
     }
 
     let display_name = path.file_name().and_then(|s| s.to_str())
