@@ -66,7 +66,18 @@ pub struct RenderedPdfPage {
 #[derive(Debug, Clone)]
 pub struct PdfRenderSummary {
     pub page_count: usize,
+    pub selected_page_count: usize,
     pub rendered_page_count: usize,
+    pub failed_page_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum PdfPageRenderEvent {
+    Rendered(RenderedPdfPage),
+    Failed {
+        page_number: u32,
+        reason: String,
+    },
 }
 
 /// Holds the single process-wide Pdfium binding for this application instance.
@@ -168,6 +179,7 @@ impl PdfiumRenderer {
             .render_annotations(true)
             .render_form_data(true);
 
+        let mut selected_page_count = 0usize;
         let mut rendered_page_count = 0usize;
 
         for (index, page) in document.pages().iter().enumerate() {
@@ -178,6 +190,7 @@ impl PdfiumRenderer {
                 continue;
             }
 
+            selected_page_count += 1;
             let image_path = workspace
                 .path()
                 .join(format!("page_{page_number:08}.png"));
@@ -216,7 +229,132 @@ impl PdfiumRenderer {
 
         Ok(PdfRenderSummary {
             page_count,
+            selected_page_count,
             rendered_page_count,
+            failed_page_count: 0,
+        })
+    }
+
+    /// Rasterizes the selected pages sequentially but reports a page-level
+    /// render failure through the callback and continues with the next page.
+    ///
+    /// Opening the PDF, invalid render settings, workspace creation and
+    /// callback/storage failures remain document-level errors. Individual
+    /// page render/save failures are recoverable and do not discard later pages.
+    pub fn render_pdf_pages_resilient<F>(
+        &self,
+        pdf_path: &Path,
+        password: Option<&str>,
+        selected_page_numbers: Option<&HashSet<u32>>,
+        options: PdfRenderOptions,
+        mut on_event: F,
+    ) -> Result<PdfRenderSummary>
+    where
+        F: FnMut(PdfPageRenderEvent) -> Result<()>,
+    {
+        if !pdf_path.is_file() {
+            return Err(anyhow!("PDF file does not exist: {}", pdf_path.display()));
+        }
+        let options = options.validate()?;
+
+        let document = self
+            .pdfium
+            .load_pdf_from_file(pdf_path, password)
+            .with_context(|| {
+                format!(
+                    "PDFium could not open '{}'. The PDF may be damaged or password-protected.",
+                    pdf_path.display()
+                )
+            })?;
+
+        let page_count = usize::try_from(document.pages().len())
+            .context("PDFium reported a page count outside the supported range")?;
+        let workspace = tempfile::Builder::new()
+            .prefix("pdf-converter-render-")
+            .tempdir()
+            .context("Could not create the temporary PDF render workspace")?;
+
+        let render_config = PdfRenderConfig::new()
+            .set_target_width(options.target_width_px)
+            .set_maximum_width(options.maximum_width_px)
+            .set_maximum_height(options.maximum_height_px)
+            .render_annotations(true)
+            .render_form_data(true);
+
+        let mut selected_page_count = 0usize;
+        let mut rendered_page_count = 0usize;
+        let mut failed_page_count = 0usize;
+
+        for (index, page) in document.pages().iter().enumerate() {
+            let page_number = u32::try_from(index + 1)
+                .context("PDF page number exceeded the supported range")?;
+            if !should_render_page(page_number, selected_page_numbers) {
+                continue;
+            }
+            selected_page_count += 1;
+
+            let image_path = workspace
+                .path()
+                .join(format!("page_{page_number:08}.png"));
+
+            let render_result = page
+                .render_with_config(&render_config)
+                .with_context(|| format!("Could not render PDF page {page_number}"))
+                .and_then(|render| {
+                    render
+                        .as_image()
+                        .with_context(|| format!("Could not convert PDF page {page_number} to an image"))
+                });
+
+            let image = match render_result {
+                Ok(image) => image,
+                Err(error) => {
+                    failed_page_count += 1;
+                    on_event(PdfPageRenderEvent::Failed {
+                        page_number,
+                        reason: format!("{error:#}"),
+                    })?;
+                    continue;
+                }
+            };
+
+            let width_px = image.width();
+            let height_px = image.height();
+
+            if let Err(error) = image.save(&image_path) {
+                let _ = fs::remove_file(&image_path);
+                failed_page_count += 1;
+                on_event(PdfPageRenderEvent::Failed {
+                    page_number,
+                    reason: format!(
+                        "Could not save temporary raster image for PDF page {page_number}: {error}"
+                    ),
+                })?;
+                continue;
+            }
+
+            let callback_result = on_event(PdfPageRenderEvent::Rendered(RenderedPdfPage {
+                page_number,
+                image_path: image_path.clone(),
+                width_px,
+                height_px,
+            }));
+
+            let cleanup_result = fs::remove_file(&image_path)
+                .with_context(|| format!("Could not remove temporary raster image for PDF page {page_number}"));
+
+            callback_result?;
+            cleanup_result?;
+            rendered_page_count += 1;
+        }
+
+        drop(workspace);
+
+        Ok(PdfRenderSummary {
+            page_count,
+            selected_page_count,
+            rendered_page_count,
+            failed_page_count,
         })
     }
 }
