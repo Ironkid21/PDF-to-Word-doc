@@ -359,8 +359,44 @@ fn run_worker(
         }
 
         for method in &methods {
-            let output_path = unique_output_path(
+            let method_directory = method_output_directory(
                 &settings.output_directory,
+                &job_id,
+                *method,
+            );
+            if let Err(error) = std::fs::create_dir_all(&method_directory) {
+                failed_operations += 1;
+                let message = format!(
+                    "Could not create the {} output folder '{}': {error}",
+                    method.label(),
+                    method_directory.display()
+                );
+                let _ = sender.send(WorkerEvent::Error {
+                    input_name: Some(item.display_name.clone()),
+                    method: Some(*method),
+                    message: message.clone(),
+                });
+                record_history_event(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    Some(one_based_file_index),
+                    "error",
+                    Some(*method),
+                    &message,
+                );
+                completed_units += 1;
+                send_progress(
+                    &sender,
+                    completed_units,
+                    total_units,
+                    &item.display_name,
+                );
+                continue;
+            }
+
+            let output_path = unique_output_path(
+                &method_directory,
                 &item.display_name,
                 *method,
             );
@@ -521,6 +557,33 @@ fn send_status_progress(
         total_units,
         message,
     });
+}
+
+/// Creates the job-specific folder for one selected conversion method.
+/// The job ID is reduced to a filesystem-safe path component; arbitrary caller
+/// input can never introduce parent-directory traversal.
+fn method_output_directory(
+    output_root: &Path,
+    job_id: &str,
+    method: ConversionMethod,
+) -> PathBuf {
+    let safe_job_id = job_id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .collect::<String>();
+    let job_component = if safe_job_id.is_empty() {
+        "unknown-job"
+    } else {
+        safe_job_id.as_str()
+    };
+    let method_component = match method {
+        ConversionMethod::BilingualTable => "Bilingual Table",
+        ConversionMethod::WordConversion => "Word Conversion",
+    };
+
+    output_root
+        .join(format!("Job_{job_component}"))
+        .join(method_component)
 }
 
 fn unique_output_path(
@@ -714,6 +777,46 @@ mod tests {
             settings,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn outputs_are_separated_by_job_and_conversion_method() {
+        let root = Path::new("output");
+        let table = method_output_directory(
+            root,
+            "job-123",
+            ConversionMethod::BilingualTable,
+        );
+        let source = method_output_directory(
+            root,
+            "job-123",
+            ConversionMethod::WordConversion,
+        );
+
+        assert_eq!(table, PathBuf::from("output/Job_job-123/Bilingual Table"));
+        assert_eq!(source, PathBuf::from("output/Job_job-123/Word Conversion"));
+        assert_ne!(table, source);
+        assert_ne!(
+            table,
+            method_output_directory(
+                root,
+                "job-456",
+                ConversionMethod::BilingualTable,
+            )
+        );
+    }
+
+    #[test]
+    fn job_id_cannot_escape_the_output_root() {
+        let path = method_output_directory(
+            Path::new("output"),
+            "../../outside",
+            ConversionMethod::BilingualTable,
+        );
+        assert_eq!(
+            path,
+            PathBuf::from("output/Job_outside/Bilingual Table")
+        );
     }
 
     #[test]
