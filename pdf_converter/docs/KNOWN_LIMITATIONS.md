@@ -25,24 +25,32 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The page-oriented document-layout model contains text spans/styles, origin, image inventory, table/cell and column structures, page geometry, raster OCR bounds and reading-order fields. Unknown formatting/positions remain unset rather than guessed.
 - The page-layout pipeline writes one JSON page model at a time into a temporary disk-backed workspace, then reloads one page at a time when OCR is merged. The workspace is removed when the store is dropped.
 - The resilient OCR pipeline records a visible warning placeholder on pages where individual rendering or recognition fails and continues with later pages. Missing language models and invalid language configuration still return a configuration error for user action.
-- Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, protected archive password flows, and synthetic digital/image/mixed PDF inspection.
+- The Settings window supports local selection of PDFium, Tesseract and output directory. Settings contain paths/preferences only; they do not contain archive passwords.
+- The sentence splitter preserves existing TextStyle spans while splitting on likely sentence-ending full stops. It avoids selected decimals, versions, common abbreviations, initials, URLs/filenames and ellipses.
+- Color_Table has an initial OOXML/DOCX writer that creates a single-column editable table with a separate row for each sentence produced by the sentence splitter.
+- Color_Source has an initial OOXML/DOCX writer that builds editable paragraphs, supported character formatting, modelled tables and one Word section per source PDF page, using page size and rotation where known.
+- DOCX package validation checks for the required OOXML content-types, package relationships and main document XML entries.
 
-## Not implemented yet
+## Not implemented or not yet production-ready
 
-- Settings UI for selecting and validating an existing PDFium DLL and Tesseract executable. The user must provide the PDFium DLL; it is not bundled, fetched or installed automatically.
-- Automatic page-level language detection and the UI permission flow for user-approved language-pack downloads/installations. The current adapter does not install or download any resources.
-- Reliable interleaving of PDF text-layer and OCR text into exact natural reading order. The current first-pass duplicate suppression compares normalized text lines but does not yet have glyph-level geometry to position OCR text precisely.
-- PDF glyph/text coordinates, character-level font and colour extraction, vector-shape analysis, table and column detection, raster-to-PDF coordinate transforms (including rotated pages), reliable reading-order reconstruction and full layout analysis.
-- The page-layout store and OCR enrichment modules are not yet connected to the application's production job worker, progress UI or document generators.
+- The generated documents are intermediate DOCX packages, not genuine Word 97–2003 .doc files. The legacy DOC exporter and Word compatibility tests do not exist yet.
+- The generators are not yet connected to the Processing/Results UI or the real job queue.
+- Color_Table currently aggregates the page text spans before sentence segmentation. This is not yet a bounded-memory streaming writer for very large documents and needs to be changed before production use under the 8 GB memory target.
+- Color_Source currently builds the docx-rs document package in memory. Its package ZIP is written to the output file, but the document object itself is not a bounded-memory page stream.
+- The current first-pass lopdf text extraction does not provide glyph coordinates, per-character fonts/colours or accurate paragraph and column geometry.
+- OCR text and PDF text do not yet have a validated natural reading-order interleaving algorithm. The current duplicate check is conservative normalized-line matching, not glyph-position matching.
+- OCR word coordinates remain in raster-pixel space. A tested mapping back to PDF points, including rotated pages, is still required.
+- Embedded image XObject metadata is inventoried, but image bytes are not yet extracted and placed in the Word document.
+- TableElement structures can be exported if populated, but raw-PDF table detection and full merged-cell/border/width/height reconstruction are not implemented.
+- Multi-column reading order, vector graphics/text, headers/footers, logos, backgrounds, watermarks, page decorations and high-fidelity visual positioning are not implemented.
+- Automatic page-level language detection and the UI permission flow for installing missing OCR language packs are not implemented. No resources are downloaded or installed automatically.
 - Password-protected PDF user prompts are not implemented.
-- Processing screen does not execute conversion; results screen does not contain generated Word documents.
-- DOCX generation and genuine Word 97–2003 `.doc` export.
-- Cancellation execution, retry handling and persistent queue recovery.
-- SQLite persistence, Job History, output cleanup and the independent background worker.
-- LAN discovery, host election, client/host protocol, authentication and encryption.
+- Processing screen does not yet execute the full job; Results screen does not yet show final DOC files.
+- Cancellation execution, retry handling, SQLite Job History, persistent queue, output cleanup and the independent background worker are not yet implemented.
+- LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented.
 
 ## Validation status
 
-The Windows GitHub Actions workflow runs `cargo check --all-targets` and `cargo test --all-targets`. Check the Actions tab for the latest commit before treating the newest changes as validated.
+The Windows GitHub Actions workflow runs cargo check --all-targets and cargo test --all-targets. Check the Actions tab for the latest commit before treating the newest changes as validated.
 
 Do not use this foundation as a production converter until the remaining components are implemented and the application has passed representative Windows conversion tests.
