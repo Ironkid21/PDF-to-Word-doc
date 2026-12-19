@@ -20,12 +20,16 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - PDF inspection sends one page's extracted text to a callback at a time. Its summary stores page metadata and text counts rather than retaining every page's text.
 - Page classification distinguishes digital text, image-based OCR candidates, mixed pages, pages with no extractable text, and uncertain pages. Image-only is treated as an OCR candidate rather than proof that the page is a scan.
 - The initial Tesseract adapter detects an existing executable via TESSERACT_EXE, common Windows install folders or PATH; it reports installed language packs and can call Tesseract on a supplied raster image, returning text and word coordinates/confidence from TSV.
+- The PDFium renderer binds to an explicitly selected native DLL at runtime and does not download or install the native library. It opens a PDF once, rasterizes selected pages in PDF order to a single temporary PNG at a time, and removes each PNG after the callback returns.
+- The OCR pipeline selects image-based candidate, mixed, no-extractable-text and uncertain pages from the PDF inspection summary, renders only those pages, and passes their raster images to Tesseract. Digital-text-only pages are skipped.
 - Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, protected archive password flows, and synthetic digital/image/mixed PDF inspection.
 
 ## Not implemented yet
 
-- Connecting Tesseract to an actual PDF rasterization pipeline, automatic page-level language detection, and UI permission flow for user-approved language-pack downloads/installations. The current adapter does not install or download any resources.
-- PDF page rendering, text bounding boxes/coordinates, font and colour extraction, vector-shape analysis, reading-order reconstruction and full layout analysis.
+- Settings UI for selecting and validating an existing PDFium DLL and Tesseract executable. The user must provide the PDFium DLL; it is not bundled, fetched or installed automatically.
+- Automatic page-level language detection and the UI permission flow for user-approved language-pack downloads/installations. The current adapter does not install or download any resources.
+- Merging PDF text-layer output with OCR output into a unified reading-order model and removing duplicated OCR/text-layer content.
+- PDF page text coordinates, font and colour extraction, vector-shape analysis, reading-order reconstruction and full layout analysis.
 - The PDF inspection module is not yet connected to a production processing worker or document-layout model.
 - Password-protected PDF user prompts are not implemented.
 - Processing screen does not execute conversion; results screen does not contain generated Word documents.
