@@ -24,4 +24,4 @@ Proposed Tokio + Axum + Rustls transport, mDNS/DNS-SD discovery with manual IP f
 Separate worker executable is preferred for LAN host mode. GUI communicates through local IPC. Worker persists queue state while the host computer remains running.
 
 ## Storage
-SQLite currently stores job metadata, statuses, per-file events and output references. The History UI deletes metadata without deleting generated outputs. Filesystem stores source files, extracted content, temporary artifacts and output documents. PDF contents, OCR text and passwords must not be persisted or logged.
+SQLite stores job metadata, statuses, selected methods, per-file events and output references. The History UI deletes metadata without deleting generated outputs. Startup recovery marks unfinished jobs Interrupted only when the app acquires the recovery session lock. Filesystem stores source files, extracted content, temporary artifacts and output documents. PDF contents, OCR text and passwords must not be persisted or logged.
