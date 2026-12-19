@@ -72,6 +72,8 @@ pub struct WorkerProcessRequest {
     pub items: Vec<JobItem>,
     pub methods: Vec<ConversionMethod>,
     pub settings: AppSettings,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Runs one conversion request in worker-process mode. The parent sends one
@@ -99,7 +101,7 @@ pub fn run_worker_process() -> Result<()> {
         }).context("Could not start worker control reader")?;
     let worker = thread::Builder::new().name("pdf-converter-process-worker".into())
         .spawn(move || run_worker(request.job_id, request.mode, request.items,
-            request.methods, request.settings, sender, cancel_requested))
+            request.methods, request.settings, request.resume, sender, cancel_requested))
         .context("Could not start conversion inside worker process")?;
     let stdout = io::stdout();
     let mut output = stdout.lock();
@@ -123,6 +125,16 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     pub fn spawn(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, false)
+    }
+
+    pub fn spawn_resuming(job_id: String, mode: AppMode, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, true)
+    }
+
+    fn spawn_with_resume(job_id: String, mode: AppMode, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool) -> Result<Self> {
         if mode != AppMode::Standalone {
             return Err(anyhow!("LAN processing is not available in this build. Select Standalone mode to run a local conversion."));
         }
@@ -131,7 +143,7 @@ impl WorkerHandle {
         if job_id.trim().is_empty() { return Err(anyhow!("A job identifier is required.")); }
 
         let executable = std::env::current_exe().context("Could not locate the desktop executable")?;
-        let request = WorkerProcessRequest { job_id, mode, items, methods, settings };
+        let request = WorkerProcessRequest { job_id, mode, items, methods, settings, resume };
         let mut child = Command::new(executable).arg("--worker")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
             .spawn().context("Could not launch the conversion worker process")?;
@@ -214,11 +226,18 @@ fn run_worker(
     items: Vec<JobItem>,
     methods: Vec<ConversionMethod>,
     settings: AppSettings,
+    resume: bool,
     sender: mpsc::Sender<WorkerEvent>,
     cancel_requested: Arc<AtomicBool>,
 ) {
     let mut history = match JobHistoryStore::open_default() {
-        Ok(mut store) => match store.create_job(&job_id, mode, &items, &methods) {
+        Ok(mut store) => {
+            let result = if resume {
+                store.mark_job_resuming(&job_id)
+            } else {
+                store.create_job(&job_id, mode, &items, &methods, &settings)
+            };
+            match result {
             Ok(()) => Some(store),
             Err(error) => {
                 send_history_warning(
@@ -227,6 +246,7 @@ fn run_worker(
                 );
                 None
             }
+        }
         },
         Err(error) => {
             send_history_warning(
@@ -282,6 +302,18 @@ fn run_worker(
     let total_units = items.len().saturating_mul(methods.len()).max(1);
     let mut completed_units = 0usize;
     let mut outputs_created = 0usize;
+    let mut skipped_completed = 0usize;
+    let completed_checkpoints = if resume {
+        match history.as_ref() {
+            Some(store) => items.iter().enumerate().map(|(idx, _)| {
+                store.completed_methods_for_file(&job_id, idx + 1)
+                    .unwrap_or_default()
+            }).collect::<Vec<_>>(),
+            None => vec![Vec::new(); items.len()],
+        }
+    } else {
+        vec![Vec::new(); items.len()]
+    };
     let mut failed_operations = 0usize;
 
     for (file_index, item) in items.iter().enumerate() {
@@ -289,6 +321,21 @@ fn run_worker(
             break;
         }
         let one_based_file_index = file_index + 1;
+        let completed_for_file = completed_checkpoints.get(file_index).cloned().unwrap_or_default();
+        let pending_methods = methods.iter().copied().filter(|method| {
+            let checkpoint_name = match method {
+                ConversionMethod::BilingualTable => "Color_Table",
+                ConversionMethod::WordConversion => "Color_Source",
+            };
+            !completed_for_file.iter().any(|saved| saved == checkpoint_name)
+        }).collect::<Vec<_>>();
+        if pending_methods.is_empty() {
+            completed_units += methods.len();
+            skipped_completed += methods.len();
+            send_status_progress(&sender, completed_units, total_units,
+                format!("Retained all completed outputs for {}", item.display_name));
+            continue;
+        }
         let _ = sender.send(WorkerEvent::FileStarted {
             file_index: one_based_file_index,
             file_count: items.len(),
@@ -467,7 +514,7 @@ fn run_worker(
             }
         }
 
-        for method in &methods {
+        for method in &pending_methods {
             if cancel_requested.load(Ordering::Acquire) {
                 break;
             }
@@ -630,6 +677,7 @@ fn run_worker(
         }
     }
 
+    outputs_created += skipped_completed;
     let cancelled = cancel_requested.load(Ordering::Acquire);
     if cancelled {
         let message = "Cancellation requested; the worker stopped at a safe checkpoint.";
@@ -981,6 +1029,7 @@ mod tests {
             }],
             methods: vec![ConversionMethod::WordConversion],
             settings: AppSettings::default(),
+            resume: false,
         };
         let encoded = serde_json::to_string(&request).unwrap();
         let decoded: WorkerProcessRequest = serde_json::from_str(&encoded).unwrap();
