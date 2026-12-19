@@ -107,6 +107,7 @@ pub fn extract_positioned_text(
     let mut active_encoding: Option<&Encoding<'_>> = None;
     let mut lines = Vec::new();
     let mut current_text = String::new();
+    let mut in_text_object = false;
     let mut current_origin: Option<(f64, f64)> = None;
 
     let finish_line = |text: &mut String,
@@ -134,8 +135,12 @@ pub fn extract_positioned_text(
                 finish_line(&mut current_text, &mut current_origin, &mut lines, state);
                 state = TextState::default();
                 current_origin = None;
+                in_text_object = true;
             }
-            "ET" => finish_line(&mut current_text, &mut current_origin, &mut lines, state),
+            "ET" => {
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                in_text_object = false;
+            }
             "Tf" => {
                 let font_name = operation.operands.first()
                     .ok_or_else(|| anyhow!("PDF Tf operator is missing its font name"))?
@@ -205,9 +210,10 @@ pub fn extract_positioned_text(
             // Graphics-state transforms, text rise, horizontal scaling and
             // character/word spacing alter glyph placement. Do not claim exact
             // positions when they are present until they are modelled.
-            "cm" | "q" | "Q" | "Ts" => {
+            "cm" | "q" | "Q" | "Ts" if in_text_object => {
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
+            "cm" | "q" | "Q" | "Ts" => {}
             // These operators change glyph advance, not the line-origin anchor
             // recorded here. Glyph-level widths are deliberately not emitted.
             "Tz" | "Tc" | "Tw" => {}
