@@ -356,7 +356,7 @@ impl JobHistoryStore {
                 archive_path: None,
             })
         })?;
-        let items = item_rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut items = item_rows.collect::<std::result::Result<Vec<_>, _>>()?;
         if items.is_empty() { anyhow::bail!("This job has no saved input files."); }
         let mut archive_workspace = None;
         let zip_items = items.iter().filter(|item| item.source_kind.eq_ignore_ascii_case("ZIP")).count();
