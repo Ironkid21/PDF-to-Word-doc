@@ -153,9 +153,21 @@ pub fn generate_word_conversion_docx(
             let page = store.load_page(*page_number)?;
             let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
             blocks.sort_by_key(|block| block.reading_order);
+            let page_left = page.geometry.crop_box.or(page.geometry.media_box)
+                .map(|bounds| bounds[0]);
+            let page_top = page.geometry.crop_box.or(page.geometry.media_box)
+                .map(|bounds| bounds[3]);
+            let mut previous_position: Option<(Option<u16>, f64)> = None;
 
             for block in blocks {
-                write_paragraph(writer, &block.spans, &mut report)?;
+                let block_left = block.column_index
+                    .and_then(|index| page.columns.get(usize::from(index)))
+                    .map(|column| column.bounds.x)
+                    .or(page_left);
+                write_layout_paragraph(
+                    writer, block, block_left, page_top,
+                    &mut previous_position, &mut report,
+                )?;
                 report.paragraph_count += 1;
             }
 
@@ -276,6 +288,64 @@ fn ensure_docx_path(path: &Path) -> Result<()> {
             path.display()
         ));
     }
+    Ok(())
+}
+
+/// Writes paragraphs using measured PDF-point anchors only. OCR pixel
+/// coordinates and unpositioned fallback text keep the ordinary paragraph path.
+fn write_layout_paragraph<W: Write>(
+    writer: &mut W,
+    block: &TextBlock,
+    page_left: Option<f64>,
+    page_top: Option<f64>,
+    previous_position: &mut Option<(Option<u16>, f64)>,
+    report: &mut DocxGenerationReport,
+) -> Result<()> {
+    let Some(bounds) = block.bounds.filter(|bounds| {
+        bounds.coordinate_space == crate::engine::document_model::CoordinateSpace::PdfPoints
+            && bounds.x.is_finite() && bounds.y.is_finite()
+            && bounds.height.is_finite() && bounds.height >= 0.0
+    }) else {
+        *previous_position = None;
+        return write_paragraph(writer, &block.spans, report);
+    };
+    let (Some(page_left), Some(page_top)) = (page_left, page_top) else {
+        *previous_position = None;
+        return write_paragraph(writer, &block.spans, report);
+    };
+    if !page_left.is_finite() || !page_top.is_finite() {
+        *previous_position = None;
+        return write_paragraph(writer, &block.spans, report);
+    }
+
+    let top = page_top - (bounds.y + bounds.height);
+    let bottom = page_top - bounds.y;
+    let indent = (bounds.x - page_left).max(0.0);
+    let before = previous_position
+        .filter(|(column, _)| *column == block.column_index)
+        .map(|(_, previous_bottom)| (top - previous_bottom).max(0.0))
+        .unwrap_or(0.0);
+    *previous_position = Some((block.column_index, bottom));
+
+    let indent = (indent * 20.0).round().clamp(0.0, 31680.0) as u32;
+    let before = (before * 20.0).round().clamp(0.0, 31680.0) as u32;
+    writer.write_all(b"<w:p>")?;
+    if indent > 0 || before > 0 {
+        writer.write_all(b"<w:pPr>")?;
+        if indent > 0 {
+            write!(writer, "<w:ind w:left=\"{indent}\"/>")?;
+        }
+        if before > 0 {
+            write!(writer, "<w:spacing w:before=\"{before}\"/>")?;
+        }
+        writer.write_all(b"</w:pPr>")?;
+    }
+    for span in &block.spans {
+        if !span.text.is_empty() {
+            write_run(writer, span, report)?;
+        }
+    }
+    writer.write_all(b"</w:p>")?;
     Ok(())
 }
 
@@ -600,6 +670,10 @@ fn write_page_section_properties<W: Write>(
         writer,
         "<w:pgSz w:w=\"{width}\" w:h=\"{height}\" w:orient=\"{orientation}\"/>"
     )?;
+    if page.columns.len() >= 2 {
+        let column_count = page.columns.len().min(45);
+        write!(writer, "<w:cols w:num=\"{column_count}\"/>")?;
+    }
     writer.write_all(
         br#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
     )?;
@@ -766,6 +840,66 @@ mod tests {
 
         std::fs::remove_file(pdf_path).unwrap();
         std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn positioned_paragraph_writes_pdf_indent_and_vertical_spacing() {
+        use crate::engine::document_model::{
+            CoordinateSpace, LayoutRect, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 1,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Positioned text".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 100.0, y: 680.0, width: 0.0, height: 12.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        };
+        let mut xml = Vec::new();
+        let mut previous = Some((None, 80.0));
+        write_layout_paragraph(
+            &mut xml, &block, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.contains("<w:ind w:left=\"2000\"/>"));
+        assert!(xml.contains("<w:spacing w:before=\"400\"/>"));
+        assert!(xml.contains("Positioned text"));
+    }
+
+    #[test]
+    fn raster_pixel_bounds_fall_back_without_pdf_positioning() {
+        use crate::engine::document_model::{
+            CoordinateSpace, LayoutRect, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 2,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::Ocr,
+            spans: vec![TextSpan { text: "OCR text".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 20.0, y: 30.0, width: 100.0, height: 12.0,
+                coordinate_space: CoordinateSpace::RasterPixels,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: Some(0.9),
+        };
+        let mut xml = Vec::new();
+        let mut previous = None;
+        write_layout_paragraph(
+            &mut xml, &block, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.starts_with("<w:p><w:r>"));
+        assert!(!xml.contains("<w:ind"));
+        assert!(!xml.contains("<w:spacing"));
     }
 
     #[test]
