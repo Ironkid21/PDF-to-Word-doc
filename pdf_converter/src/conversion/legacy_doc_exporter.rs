@@ -15,8 +15,13 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
+use wait_timeout::ChildExt;
+
+const LIBREOFFICE_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const LIBREOFFICE_EXPORT_TIMEOUT: Duration = Duration::from_secs(300);
 use tempfile::NamedTempFile;
 use url::Url;
 
@@ -85,10 +90,12 @@ impl LegacyDocExporter {
             ));
         }
 
-        let output = Command::new(path)
-            .arg("--version")
-            .output()
-            .with_context(|| format!("Could not start LibreOffice at '{}'", path.display()))?;
+        let output = run_command_with_timeout(
+            Command::new(path).arg("--version"),
+            LIBREOFFICE_VERSION_TIMEOUT,
+            "LibreOffice version check",
+        )
+        .with_context(|| format!("Could not validate LibreOffice at '{}'", path.display()))?;
 
         if !output.status.success() {
             return Err(anyhow!(
@@ -190,24 +197,27 @@ impl LegacyDocExporter {
         let profile_url = Url::from_directory_path(&profile_dir)
             .map_err(|_| anyhow!("Could not create a valid LibreOffice profile URL."))?;
 
-        let process = Command::new(&self.executable)
-            .arg("--headless")
-            .arg("--nologo")
-            .arg("--nodefault")
-            .arg("--norestore")
-            .arg(format!("-env:UserInstallation={profile_url}"))
-            .arg("--convert-to")
-            .arg("doc:MS Word 97")
-            .arg("--outdir")
-            .arg(&output_dir)
-            .arg(&temporary_docx)
-            .output()
-            .with_context(|| {
-                format!(
-                    "Could not run LibreOffice conversion using '{}'",
-                    self.executable.display()
-                )
-            })?;
+        let process = run_command_with_timeout(
+            Command::new(&self.executable)
+                .arg("--headless")
+                .arg("--nologo")
+                .arg("--nodefault")
+                .arg("--norestore")
+                .arg(format!("-env:UserInstallation={profile_url}"))
+                .arg("--convert-to")
+                .arg("doc:MS Word 97")
+                .arg("--outdir")
+                .arg(&output_dir)
+                .arg(&temporary_docx),
+            LIBREOFFICE_EXPORT_TIMEOUT,
+            "LibreOffice DOC export",
+        )
+        .with_context(|| {
+            format!(
+                "Could not run LibreOffice conversion using '{}'",
+                self.executable.display()
+            )
+        })?;
 
         let converted_doc = output_dir.join("document.doc");
         if !process.status.success() {
@@ -253,6 +263,55 @@ impl LegacyDocExporter {
             libreoffice_version: self.version.clone(),
         })
     }
+}
+
+
+/// Runs a child process with file-backed output capture so a full stdout/stderr
+/// pipe cannot prevent the timeout monitor from observing process completion.
+/// On timeout the direct child is killed and reaped before returning an error.
+fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    operation: &str,
+) -> Result<Output> {
+    let log_workspace = tempfile::Builder::new()
+        .prefix("pdf-converter-process-log-")
+        .tempdir()
+        .context("Could not create temporary process log workspace")?;
+    let stdout_path = log_workspace.path().join("stdout.log");
+    let stderr_path = log_workspace.path().join("stderr.log");
+    let stdout_file = File::create(&stdout_path)?;
+    let stderr_file = File::create(&stderr_path)?;
+
+    let mut child = command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("Could not start {operation}"))?;
+
+    let status = match child.wait_timeout(timeout)? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(anyhow!(
+                "{operation} exceeded its {} second time limit and the process was stopped. {}{}",
+                timeout.as_secs(),
+                stderr.trim(),
+                stdout.trim()
+            ));
+        }
+    };
+
+    let stdout = fs::read(&stdout_path)?;
+    let stderr = fs::read(&stderr_path)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Validates the signature of a classic OLE Compound File.
