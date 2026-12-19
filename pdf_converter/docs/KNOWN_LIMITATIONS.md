@@ -50,8 +50,8 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The History window lists recent records and per-job event details. Deleting a record removes SQLite metadata only; generated Word files are left untouched.
 - At application startup, unfinished jobs from a previous session are marked Interrupted. A held session lock prevents a second running app instance from incorrectly marking the first instance's live jobs interrupted.
 - Generated Word files are placed in a job-specific folder under the configured output directory, with separate `Bilingual Table` and `Word Conversion` subfolders for the selected methods. Filename collisions receive a numeric suffix and do not overwrite existing outputs.
-- Persistent queue resume/recovery, cancellation execution, pause, retry handling and independent worker-process lifecycle are not implemented. Interrupted jobs are marked in history but are not automatically resumed. The in-process thread has no pause/cancel/timeout control; closing the application ends the process and interrupts in-progress work.
-- LibreOffice conversion runs as a synchronous child process within the worker thread, so it does not block the GUI. It still has no application-level timeout or cancellation token.
+- Persistent queue resume/recovery, pause, retry handling and independent worker-process lifecycle are not implemented. Interrupted jobs are marked in history but are not automatically resumed. Cooperative cancellation stops at safe file/method checkpoints; it does not forcibly interrupt an active OCR pass or LibreOffice export. Closing the application still interrupts in-progress work.
+- LibreOffice conversion runs as a synchronous child process within the worker thread, so it does not block the GUI. It still has no application-level timeout or process termination control.
 - LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented. The current UI offers a mode selection, but LAN jobs are not accepted by the local worker.
 
 ## Validation status
