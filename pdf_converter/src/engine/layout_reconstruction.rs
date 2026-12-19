@@ -143,7 +143,7 @@ pub fn reconstruct_positioned_pdf_layout(
                 let font_height = previous_bounds.height.max(line_bounds.height);
                 let x_delta = (line_bounds.x - previous_bounds.x).abs();
                 baseline_gap >= 0.0
-                    && baseline_gap <= (font_height * 1.85).max(18.0)
+                    && baseline_gap <= (font_height * 2.25).max(22.0)
                     && x_delta <= (font_height * 2.5).max(24.0)
             });
 
