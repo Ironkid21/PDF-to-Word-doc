@@ -1,0 +1,609 @@
+//! Shared intermediate document-layout model for both Word conversion paths.
+//!
+//! The model is deliberately page-oriented. A conversion worker can construct
+//! one PageLayoutModel, append its OCR results, write that page to a document
+//! generator or a temporary page spool, and then release it before continuing.
+//! This avoids forcing an entire long PDF and all its OCR images into RAM.
+
+use crate::engine::{
+    ocr::OcrPageResult,
+    pdf_reader::{ExtractedPage, PageContentKind, PageGeometry, PdfInspectionSummary},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+pub const DOCUMENT_MODEL_SCHEMA_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoordinateSpace {
+    PdfPoints,
+    RasterPixels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub coordinate_space: CoordinateSpace,
+}
+
+impl LayoutRect {
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn union(self, other: Self) -> Option<Self> {
+        if self.coordinate_space != other.coordinate_space {
+            return None;
+        }
+
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+
+        Some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+            coordinate_space: self.coordinate_space,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgbColor {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    pub font_family: Option<String>,
+    pub font_size_points: Option<f32>,
+    pub color: Option<RgbColor>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextOrigin {
+    PdfTextLayer,
+    Ocr,
+    UserPlaceholder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextBlockKind {
+    Paragraph,
+    Heading,
+    ListItem,
+    Caption,
+    Header,
+    Footer,
+    Footnote,
+    TextBox,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub text: String,
+    pub style: TextStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextBlock {
+    pub block_id: u64,
+    pub kind: TextBlockKind,
+    pub origin: TextOrigin,
+    pub spans: Vec<TextSpan>,
+    pub bounds: Option<LayoutRect>,
+    /// Increasing page-local reading-order index; not a source line number.
+    pub reading_order: u32,
+    pub column_index: Option<u16>,
+    /// Mean OCR confidence for an OCR-generated block, if available.
+    pub confidence: Option<f32>,
+}
+
+impl TextBlock {
+    pub fn plain_text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageOrigin {
+    EmbeddedPdfImage,
+    RenderedPageFallback,
+    GeneratedPlaceholder,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageElement {
+    pub image_id: u64,
+    pub origin: ImageOrigin,
+    pub width_pixels: Option<u32>,
+    pub height_pixels: Option<u32>,
+    pub color_space: Option<String>,
+    pub bits_per_component: Option<u8>,
+    /// Optional path into a job-managed image asset store.
+    pub asset_reference: Option<String>,
+    pub bounds: Option<LayoutRect>,
+    pub reading_order: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub row: u32,
+    pub column: u32,
+    pub row_span: u16,
+    pub column_span: u16,
+    pub text: Vec<TextSpan>,
+    pub bounds: Option<LayoutRect>,
+    pub background: Option<RgbColor>,
+    pub vertical_alignment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableElement {
+    pub table_id: u64,
+    pub bounds: Option<LayoutRect>,
+    pub row_count: u32,
+    pub column_count: u32,
+    pub cells: Vec<TableCell>,
+    pub reading_order: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnRegion {
+    pub column_index: u16,
+    pub bounds: LayoutRect,
+    pub reading_order: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageLayoutModel {
+    pub page_number: u32,
+    pub content_kind: PageContentKind,
+    pub geometry: PageGeometry,
+    pub text_blocks: Vec<TextBlock>,
+    pub images: Vec<ImageElement>,
+    pub tables: Vec<TableElement>,
+    pub columns: Vec<ColumnRegion>,
+    pub warnings: Vec<String>,
+    next_block_id: u64,
+    next_image_id: u64,
+}
+
+impl PageLayoutModel {
+    /// Creates the first-pass page model from the PDF reader result.
+    ///
+    /// lopdf text extraction currently supplies page text without glyph
+    /// coordinates or character-level font spans. Those properties remain
+    /// explicitly unknown here; later positioned-text extraction can populate
+    /// them without changing the downstream document generators.
+    pub fn from_extracted_page(page: ExtractedPage) -> Self {
+        let mut model = Self {
+            page_number: page.page_number,
+            content_kind: page.content_kind,
+            geometry: page.geometry,
+            text_blocks: Vec::new(),
+            images: Vec::new(),
+            tables: Vec::new(),
+            columns: Vec::new(),
+            warnings: page.warnings,
+            next_block_id: 1,
+            next_image_id: 1,
+        };
+
+        if let Some(text) = page.extracted_text {
+            model.add_pdf_text(&text);
+        }
+
+        for image in page.images {
+            let image_id = model.next_image_id;
+            model.next_image_id += 1;
+            model.images.push(ImageElement {
+                image_id,
+                origin: ImageOrigin::EmbeddedPdfImage,
+                width_pixels: u32::try_from(image.width).ok(),
+                height_pixels: u32::try_from(image.height).ok(),
+                color_space: image.color_space,
+                bits_per_component: u8::try_from(image.bits_per_component.unwrap_or_default()).ok(),
+                asset_reference: None,
+                bounds: None,
+                reading_order: u32::try_from(model.images.len()).unwrap_or(u32::MAX),
+            });
+        }
+
+        model
+    }
+
+    /// Adds selectable PDF text as ordered fallback paragraphs.
+    ///
+    /// Text is not translated, corrected, or normalized. Empty visual lines
+    /// are skipped, while every non-empty line remains in the original order.
+    pub fn add_pdf_text(&mut self, text: &str) {
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            self.text_blocks.push(TextBlock {
+                block_id: self.next_block_id,
+                kind: TextBlockKind::Unknown,
+                origin: TextOrigin::PdfTextLayer,
+                spans: vec![TextSpan {
+                    text: line.to_string(),
+                    style: TextStyle::default(),
+                }],
+                bounds: None,
+                reading_order,
+                column_index: None,
+                confidence: None,
+            });
+            self.next_block_id = self.next_block_id.saturating_add(1);
+        }
+    }
+
+    /// Adds OCR lines with raster-pixel bounding boxes.
+    ///
+    /// OCR is appended only when an equivalent line is not already present in
+    /// the PDF text layer. Duplicate matching is conservative and used only
+    /// for suppression: the original text is never replaced by normalized text.
+    pub fn append_ocr_result(
+        &mut self,
+        result: &OcrPageResult,
+        raster_width_px: u32,
+        raster_height_px: u32,
+    ) -> OcrMergeSummary {
+        let existing_keys = self
+            .text_blocks
+            .iter()
+            .filter(|block| block.origin == TextOrigin::PdfTextLayer)
+            .map(|block| duplicate_key(&block.plain_text()))
+            .collect::<HashSet<_>>();
+
+        let mut words_by_line = BTreeMap::<(u32, u32, u32, u32), Vec<_>>::new();
+        for word in &result.words {
+            words_by_line
+                .entry((
+                    word.page_number,
+                    word.block_number,
+                    word.paragraph_number,
+                    word.line_number,
+                ))
+                .or_default()
+                .push(word);
+        }
+
+        let mut summary = OcrMergeSummary::default();
+        for words in words_by_line.into_values() {
+            if words.is_empty() {
+                continue;
+            }
+
+            let text = words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            if text.trim().is_empty() {
+                continue;
+            }
+
+            let key = duplicate_key(&text);
+            if existing_keys.contains(&key) {
+                summary.duplicate_lines_suppressed += 1;
+                continue;
+            }
+
+            // Avoid adding the exact same OCR line twice if a malformed or
+            // unusual TSV stream repeats a line inside the same OCR result.
+            if !summary.seen_ocr_lines.insert(key) {
+                summary.duplicate_lines_suppressed += 1;
+                continue;
+            }
+
+            let left = words.iter().map(|word| word.left).min().unwrap_or_default();
+            let top = words.iter().map(|word| word.top).min().unwrap_or_default();
+            let right = words
+                .iter()
+                .map(|word| word.left.saturating_add(word.width))
+                .max()
+                .unwrap_or_default();
+            let bottom = words
+                .iter()
+                .map(|word| word.top.saturating_add(word.height))
+                .max()
+                .unwrap_or_default();
+
+            let confidence = words.iter().map(|word| word.confidence).sum::<f32>()
+                / words.len() as f32;
+
+            let raster_bounds = if raster_width_px > 0 && raster_height_px > 0 {
+                Some(LayoutRect {
+                    x: f64::from(left),
+                    y: f64::from(top),
+                    width: f64::from(right.saturating_sub(left)),
+                    height: f64::from(bottom.saturating_sub(top)),
+                    coordinate_space: CoordinateSpace::RasterPixels,
+                })
+            } else {
+                summary.invalid_raster_dimensions += 1;
+                None
+            };
+
+            let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            self.text_blocks.push(TextBlock {
+                block_id: self.next_block_id,
+                kind: TextBlockKind::Unknown,
+                origin: TextOrigin::Ocr,
+                spans: vec![TextSpan {
+                    text,
+                    style: TextStyle {
+                        language: result.languages.first().cloned(),
+                        ..TextStyle::default()
+                    },
+                }],
+                bounds: raster_bounds,
+                reading_order,
+                column_index: None,
+                confidence: Some(confidence),
+            });
+            self.next_block_id = self.next_block_id.saturating_add(1);
+            summary.ocr_lines_added += 1;
+        }
+
+        if summary.duplicate_lines_suppressed > 0 {
+            self.warnings.push(format!(
+                "{} OCR line(s) were suppressed because the same text was already available from the PDF text layer or appeared more than once in the OCR result.",
+                summary.duplicate_lines_suppressed
+            ));
+        }
+
+        if !result.warnings.is_empty() {
+            self.warnings.extend(result.warnings.iter().cloned());
+        }
+
+        summary
+    }
+
+    pub fn all_plain_text(&self) -> String {
+        let mut blocks = self.text_blocks.iter().collect::<Vec<_>>();
+        blocks.sort_by_key(|block| block.reading_order);
+        blocks
+            .into_iter()
+            .map(TextBlock::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OcrMergeSummary {
+    pub ocr_lines_added: usize,
+    pub duplicate_lines_suppressed: usize,
+    pub invalid_raster_dimensions: usize,
+    seen_ocr_lines: HashSet<String>,
+}
+
+fn duplicate_key(text: &str) -> String {
+    text.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentMetadata {
+    pub source_file_name: String,
+    pub source_file_size_bytes: u64,
+    pub pdf_version: String,
+    pub page_count: usize,
+    pub content_kind: crate::engine::pdf_reader::DocumentContentKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentLayoutModel {
+    pub schema_version: u16,
+    pub metadata: DocumentMetadata,
+}
+
+impl DocumentLayoutModel {
+    pub fn from_inspection(summary: &PdfInspectionSummary) -> Self {
+        Self {
+            schema_version: DOCUMENT_MODEL_SCHEMA_VERSION,
+            metadata: DocumentMetadata {
+                source_file_name: summary.source_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("document.pdf")
+                    .to_string(),
+                source_file_size_bytes: summary.file_size_bytes,
+                pdf_version: summary.pdf_version.clone(),
+                page_count: summary.page_count,
+                content_kind: summary.document_kind,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::ocr::OcrWordBox;
+    use crate::engine::pdf_reader::{PdfImageInfo};
+    use std::path::PathBuf;
+
+    fn pdf_page(text: Option<&str>, kind: PageContentKind) -> ExtractedPage {
+        ExtractedPage {
+            page_number: 1,
+            content_kind: kind,
+            extracted_text: text.map(str::to_string),
+            geometry: PageGeometry {
+                media_box: Some([0.0, 0.0, 595.0, 842.0]),
+                crop_box: Some([0.0, 0.0, 595.0, 842.0]),
+                rotation_degrees: Some(0),
+            },
+            images: vec![PdfImageInfo {
+                width: 100,
+                height: 80,
+                color_space: Some("DeviceRGB".into()),
+                bits_per_component: Some(8),
+                filters: vec!["DCTDecode".into()],
+            }],
+            warnings: Vec::new(),
+        }
+    }
+
+    fn ocr_result(words: Vec<OcrWordBox>) -> OcrPageResult {
+        OcrPageResult {
+            text: words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
+            words,
+            languages: vec!["eng".into()],
+            engine_version: "Tesseract 5".into(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn word(text: &str, line: u32, word_num: u32, left: i32, top: i32) -> OcrWordBox {
+        OcrWordBox {
+            page_number: 1,
+            block_number: 1,
+            paragraph_number: 1,
+            line_number: line,
+            word_number: word_num,
+            left,
+            top,
+            width: 20,
+            height: 10,
+            confidence: 95.0,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn creates_pdf_text_blocks_in_original_line_order() {
+        let page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("First line\nSecond line\n\nThird line"),
+            PageContentKind::DigitalText,
+        ));
+
+        assert_eq!(page.text_blocks.len(), 3);
+        assert_eq!(page.text_blocks[0].origin, TextOrigin::PdfTextLayer);
+        assert_eq!(
+            page.all_plain_text(),
+            "First line\nSecond line\nThird line"
+        );
+    }
+
+    #[test]
+    fn keeps_image_inventory_and_geometry_without_inventing_image_positions() {
+        let page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("Caption"),
+            PageContentKind::MixedContent,
+        ));
+
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(page.images[0].width_pixels, Some(100));
+        assert_eq!(page.images[0].height_pixels, Some(80));
+        assert!(page.images[0].bounds.is_none());
+        assert_eq!(page.geometry.media_box, Some([0.0, 0.0, 595.0, 842.0]));
+    }
+
+    #[test]
+    fn appends_ocr_text_with_raster_bounds_and_language() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("Existing selectable text"),
+            PageContentKind::MixedContent,
+        ));
+        let result = ocr_result(vec![
+            word("Scanned", 1, 1, 10, 20),
+            word("sentence.", 1, 2, 35, 20),
+        ]);
+
+        let merged = page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(merged.ocr_lines_added, 1);
+        assert_eq!(merged.duplicate_lines_suppressed, 0);
+
+        let ocr_block = page.text_blocks.iter()
+            .find(|block| block.origin == TextOrigin::Ocr)
+            .unwrap();
+        assert_eq!(ocr_block.plain_text(), "Scanned sentence.");
+        assert_eq!(ocr_block.bounds.unwrap().coordinate_space, CoordinateSpace::RasterPixels);
+        assert_eq!(ocr_block.bounds.unwrap().x, 10.0);
+        assert_eq!(ocr_block.bounds.unwrap().width, 45.0);
+        assert_eq!(ocr_block.spans[0].style.language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn suppresses_ocr_lines_already_present_in_pdf_text_layer() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("Invoice Number 12345"),
+            PageContentKind::MixedContent,
+        ));
+        let result = ocr_result(vec![
+            word("invoice", 1, 1, 10, 10),
+            word("number", 1, 2, 80, 10),
+            word("12345", 1, 3, 150, 10),
+            word("new", 2, 1, 10, 40),
+            word("line", 2, 2, 50, 40),
+        ]);
+
+        let merged = page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(merged.duplicate_lines_suppressed, 1);
+        assert_eq!(merged.ocr_lines_added, 1);
+        assert!(page.all_plain_text().contains("Invoice Number 12345"));
+        assert!(page.all_plain_text().contains("new line"));
+    }
+
+    #[test]
+    fn rejects_union_of_bounds_from_different_coordinate_spaces() {
+        let pdf = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            coordinate_space: CoordinateSpace::PdfPoints,
+        };
+        let raster = LayoutRect {
+            coordinate_space: CoordinateSpace::RasterPixels,
+            ..pdf
+        };
+        assert!(pdf.union(raster).is_none());
+    }
+
+    #[test]
+    fn document_metadata_is_built_from_pdf_inspection() {
+        let summary = PdfInspectionSummary {
+            source_path: PathBuf::from("sample.pdf"),
+            file_size_bytes: 1024,
+            pdf_version: "1.7".into(),
+            page_count: 4,
+            document_kind: crate::engine::pdf_reader::DocumentContentKind::Mixed,
+            pages: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let model = DocumentLayoutModel::from_inspection(&summary);
+        assert_eq!(model.schema_version, DOCUMENT_MODEL_SCHEMA_VERSION);
+        assert_eq!(model.metadata.source_file_name, "sample.pdf");
+        assert_eq!(model.metadata.page_count, 4);
+    }
+}
