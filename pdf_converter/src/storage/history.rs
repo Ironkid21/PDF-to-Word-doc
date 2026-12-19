@@ -378,9 +378,13 @@ impl JobHistoryStore {
             _ => anyhow::bail!("Unknown conversion method in history: {name}"),
         }).collect::<Result<Vec<_>>>()?;
         let mut output_statement = self.connection.prepare(
-            "SELECT file_index, method, output_path FROM job_method_runs
-             WHERE job_id = ?1 AND status = 'Completed' AND output_path IS NOT NULL
-             ORDER BY file_index, method"
+            "SELECT r.file_index, r.method, r.output_path
+             FROM job_method_runs r
+             INNER JOIN job_methods m
+                ON m.job_id = r.job_id AND m.method = r.method
+             WHERE r.job_id = ?1 AND r.status = 'Completed'
+               AND r.output_path IS NOT NULL
+             ORDER BY r.file_index, r.method"
         )?;
         let output_rows = output_statement.query_map(params![job_id], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
@@ -389,15 +393,17 @@ impl JobHistoryStore {
         for row in output_rows {
             let (index, name, path) = row?;
             let output_path = PathBuf::from(path);
-            if output_path.is_file() {
+            if output_path.is_file() && output_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
                 let method = match name.as_str() {
                     "Color_Table" => ConversionMethod::BilingualTable,
                     "Color_Source" => ConversionMethod::WordConversion,
                     _ => continue,
                 };
-                completed.push(CompletedMethodOutput {
-                    file_index: index.max(1) as usize, method, output_path,
-                });
+                if index > 0 && index as usize <= items.len() {
+                    completed.push(CompletedMethodOutput {
+                        file_index: index as usize, method, output_path,
+                    });
+                }
             }
         }
         Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed, settings })
