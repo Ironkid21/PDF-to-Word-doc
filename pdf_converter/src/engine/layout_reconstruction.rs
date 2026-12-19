@@ -150,7 +150,7 @@ pub fn reconstruct_positioned_pdf_layout(
             if !should_join && !paragraph_lines.is_empty() {
                 let block = build_paragraph(
                     std::mem::take(&mut paragraph_lines),
-                    column_index,
+                    use_columns.then_some(column_index),
                 );
                 reconstructed.push(block);
                 summary.paragraphs_created += 1;
@@ -159,23 +159,28 @@ pub fn reconstruct_positioned_pdf_layout(
         }
 
         if !paragraph_lines.is_empty() {
-            reconstructed.push(build_paragraph(paragraph_lines, column_index));
+            reconstructed.push(build_paragraph(
+                paragraph_lines,
+                use_columns.then_some(column_index),
+            ));
             summary.paragraphs_created += 1;
         }
 
-        let column_blocks = reconstructed
-            .iter()
-            .filter(|block| block.column_index == Some(column_index as u16))
-            .filter_map(|block| block.bounds);
-        let region = column_blocks.fold(None, |current: Option<LayoutRect>, bounds| {
-            Some(current.map_or(bounds, |rect| rect.union(bounds).unwrap_or(rect)))
-        });
-        if let Some(bounds) = region {
-            column_regions.push(ColumnRegion {
-                column_index: u16::try_from(column_index).unwrap_or(u16::MAX),
-                bounds,
-                reading_order: u32::try_from(column_index).unwrap_or(u32::MAX),
+        if use_columns {
+            let column_blocks = reconstructed
+                .iter()
+                .filter(|block| block.column_index == Some(column_index as u16))
+                .filter_map(|block| block.bounds);
+            let region = column_blocks.fold(None, |current: Option<LayoutRect>, bounds| {
+                Some(current.map_or(bounds, |rect| rect.union(bounds).unwrap_or(rect)))
             });
+            if let Some(bounds) = region {
+                column_regions.push(ColumnRegion {
+                    column_index: u16::try_from(column_index).unwrap_or(u16::MAX),
+                    bounds,
+                    reading_order: u32::try_from(column_index).unwrap_or(u32::MAX),
+                });
+            }
         }
     }
 
@@ -194,7 +199,7 @@ pub fn reconstruct_positioned_pdf_layout(
     summary
 }
 
-fn build_paragraph(lines: Vec<TextBlock>, column_index: usize) -> TextBlock {
+fn build_paragraph(lines: Vec<TextBlock>, column_index: Option<usize>) -> TextBlock {
     let first = &lines[0];
     let mut spans = Vec::new();
     let mut bounds = first.bounds;
@@ -220,7 +225,7 @@ fn build_paragraph(lines: Vec<TextBlock>, column_index: usize) -> TextBlock {
         spans,
         bounds,
         reading_order: first.reading_order,
-        column_index: Some(u16::try_from(column_index).unwrap_or(u16::MAX)),
+        column_index: column_index.map(|index| u16::try_from(index).unwrap_or(u16::MAX)),
         confidence: None,
     }
 }
@@ -325,6 +330,7 @@ mod tests {
         assert_eq!(summary.columns_detected, 0);
         assert!(page.columns.is_empty());
         assert_eq!(page.text_blocks.len(), 1);
+        assert_eq!(page.text_blocks[0].column_index, None);
         assert_eq!(
             page.text_blocks[0].plain_text(),
             "First line Second line Third line"
