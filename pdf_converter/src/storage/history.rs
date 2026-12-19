@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, Transaction};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -619,7 +619,10 @@ mod tests {
     #[test]
     fn deleting_history_record_does_not_delete_generated_output() {
         let db_path = temporary_database_path();
-        let output = env::temp_dir().join(format!("history-output-{:.0}.doc", 1.0));
+        let output = env::temp_dir().join(format!(
+            "history-output-{}.doc",
+            uuid::Uuid::new_v4()
+        ));
         fs::write(&output, b"real output placeholder").unwrap();
         let mut history = JobHistoryStore::open(&db_path).unwrap();
         history
