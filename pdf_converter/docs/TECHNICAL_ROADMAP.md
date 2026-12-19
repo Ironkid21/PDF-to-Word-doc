@@ -4,7 +4,7 @@
 - GUI: egui + eframe.
 - PDF structure and first-pass extraction: lopdf 0.48 with default features disabled for sequential parsing, page text extraction, inherited page boxes/rotation and image XObject metadata.
 - PDF rendering and richer visual extraction: evaluate PDFium via pdfium-render. The native PDFium DLL is not bundled or downloaded; it will require an explicit, user-approved setup path.
-- OCR: Tesseract 5, initially invoked as a managed external process.
+- OCR: Tesseract 5 through a Rust-managed external process. Detect existing installs and installed language packs; never download or install OCR resources without explicit user permission. The first adapter accepts a rendered page image and returns TSV word boxes.
 - Archive: zip crate plus custom safe recursive archive manager.
 - Hashing: SHA-256.
 - Storage: SQLite via rusqlite.
