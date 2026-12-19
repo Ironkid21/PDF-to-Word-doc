@@ -103,6 +103,13 @@ impl JobHistoryStore {
                AND job_id IN (SELECT job_id FROM jobs WHERE status = 'Interrupted')",
             params![now],
         )?;
+        transaction.execute(
+            "UPDATE job_method_runs
+             SET status = 'Interrupted', completed_at = ?1
+             WHERE status = 'Running'
+               AND job_id IN (SELECT job_id FROM jobs WHERE status = 'Interrupted')",
+            params![now],
+        )?;
         transaction.commit()?;
         Ok(affected)
     }
@@ -251,6 +258,63 @@ impl JobHistoryStore {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Records the durable state of one file/method conversion unit.
+    /// Completed records are retained when a job is later marked Interrupted.
+    pub fn record_method_started(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        method: ConversionMethod,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        self.connection.execute(
+            "INSERT INTO job_method_runs (job_id, file_index, method, status, started_at)
+             VALUES (?1, ?2, ?3, 'Running', ?4)
+             ON CONFLICT(job_id, file_index, method) DO UPDATE SET
+                 status = 'Running', started_at = excluded.started_at,
+                 completed_at = NULL, output_path = NULL",
+            params![job_id, file_index as i64, method_name(method), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_method_finished(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        method: ConversionMethod,
+        status: &str,
+        output_path: Option<&Path>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let path = output_path.map(|value| value.to_string_lossy().to_string());
+        self.connection.execute(
+            "INSERT INTO job_method_runs
+                (job_id, file_index, method, status, completed_at, output_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(job_id, file_index, method) DO UPDATE SET
+                status = excluded.status, completed_at = excluded.completed_at,
+                output_path = excluded.output_path",
+            params![job_id, file_index as i64, method_name(method), status, now, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn completed_methods_for_file(
+        &self,
+        job_id: &str,
+        file_index: usize,
+    ) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT method FROM job_method_runs
+             WHERE job_id = ?1 AND file_index = ?2 AND status = 'Completed'
+             ORDER BY method",
+        )?;
+        let rows = statement.query_map(params![job_id, file_index as i64], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<String>, _>>()
+            .context("Could not read completed conversion checkpoints")
     }
 
     pub fn record_file_finished(
@@ -559,6 +623,18 @@ fn create_schema(connection: &Connection) -> Result<()> {
             job_id TEXT NOT NULL,
             method TEXT NOT NULL,
             PRIMARY KEY(job_id, method),
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS job_method_runs (
+            job_id TEXT NOT NULL,
+            file_index INTEGER NOT NULL,
+            method TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Queued',
+            started_at TEXT,
+            completed_at TEXT,
+            output_path TEXT,
+            PRIMARY KEY(job_id, file_index, method),
             FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
         );
 
