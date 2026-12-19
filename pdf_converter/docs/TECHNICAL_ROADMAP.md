@@ -23,7 +23,7 @@
 2. OCR: Tesseract adapter and page renderer are connected; next validate real scanned/mixed multilingual PDFs, image-text deduplication and 8 GB memory behaviour.
 3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present; next validate output with Microsoft Word/LibreOffice, bounded memory on dense pages, tables, styles, images and page sections.
 4. DOCX-to-DOC: the LibreOffice-backed exporter and unified method-to-output API are connected to the standalone in-process worker; header checks reject invalid/renamed DOCX packages. Next validate on Windows with an existing LibreOffice installation and representative PDFs, then confirm opening/round-trip in Microsoft Word.
-5. Worker and history: the standalone wizard uses an in-process FIFO background thread, reports progress/results/errors, and persists jobs/events/output references in SQLite. Previous-session Running jobs are marked Interrupted on app startup, protected by a session lock. Outputs are separated by job and conversion method. Cooperative cancellation is now available at safe file/method checkpoints and is persisted as Cancelled in history. Next separate the worker into an independent process, add timeout/retry and resumable queue state.
+5. Worker and history: the standalone wizard uses an in-process FIFO background thread, reports progress/results/errors, and persists jobs/events/output references in SQLite. Previous-session Running jobs are marked Interrupted on app startup, protected by a session lock. Outputs are separated by job and conversion method. Cooperative cancellation is available at safe file/method checkpoints and is persisted as Cancelled in history. Failed document-export operations now receive one bounded retry, with retry events recorded in SQLite. Windows session-lock contention is normalized as an already-held lock. The worker executable entry point and JSON Lines request/event protocol are now implemented and covered by serialization tests. Remaining work: have the GUI launch and supervise this process, add process-level cancellation/timeouts and durable per-method resume state.
 6. LAN: the local worker refuses LAN mode so it cannot silently process a LAN-selected job on the wrong machine. Discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour remain to be implemented.
 
 ## Development phases
@@ -36,3 +36,11 @@
 6. Color_Table and Color_Source document generation, memory-bounded serialization and genuine DOC export.
 7. Independent background worker and LAN host/client.
 8. Validation, performance, security and Windows packaging.
+
+## Worker process integration
+
+- [x] Launch conversion through a supervised `--worker` child process.
+- [x] Forward JSON Lines worker events to the existing GUI event receiver.
+- [x] Send cooperative cancellation to the child over stdin.
+- [ ] Add durable job checkpoints and resume after an unexpected process exit.
+- [ ] Add bounded worker restart policy and explicit timeout handling.

@@ -21,13 +21,17 @@ use crate::{
     },
 };
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, BufReader, Write};
 use std::{
+    process::{Command, Stdio},
+    time::Duration,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender, TryRecvError}, Arc},
     thread::{self, JoinHandle},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerEvent {
     FileStarted {
         file_index: usize,
@@ -60,61 +64,148 @@ pub enum WorkerEvent {
     },
 }
 
-/// Receiver-side handle owned by the desktop app.
+/// Serializable request accepted by the dedicated worker-process entry point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerProcessRequest {
+    pub job_id: String,
+    pub mode: AppMode,
+    pub items: Vec<JobItem>,
+    pub methods: Vec<ConversionMethod>,
+    pub settings: AppSettings,
+}
+
+/// Runs one conversion request in worker-process mode. The parent sends one
+/// JSON request followed by optional JSON control lines on stdin. Events are
+/// streamed as JSON Lines on stdout.
+pub fn run_worker_process() -> Result<()> {
+    let stdin = io::stdin();
+    let mut request_line = String::new();
+    stdin.lock().read_line(&mut request_line).context("Could not read worker request from stdin")?;
+    if request_line.trim().is_empty() { return Err(anyhow!("Worker request was empty")); }
+    let request: WorkerProcessRequest = serde_json::from_str(&request_line)
+        .context("Worker request was not valid JSON")?;
+    let (sender, receiver) = mpsc::channel();
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let control_cancel = Arc::clone(&cancel_requested);
+    let _control_thread = thread::Builder::new().name("pdf-converter-worker-control".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines().flatten() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if value.get("type").and_then(|v| v.as_str()) == Some("cancel") {
+                        control_cancel.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }).context("Could not start worker control reader")?;
+    let worker = thread::Builder::new().name("pdf-converter-process-worker".into())
+        .spawn(move || run_worker(request.job_id, request.mode, request.items,
+            request.methods, request.settings, sender, cancel_requested))
+        .context("Could not start conversion inside worker process")?;
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    while let Ok(event) = receiver.recv() {
+        serde_json::to_writer(&mut output, &event).context("Could not serialize worker event")?;
+        output.write_all(b"\n").context("Could not write worker event")?;
+        output.flush().context("Could not flush worker event")?;
+    }
+    worker.join().map_err(|_| anyhow!("Worker execution thread panicked"))?;
+    Ok(())
+}
+
+/// Receiver-side handle owned by the desktop app. Conversion runs in a
+/// separate process so an OCR/export crash cannot take down the GUI.
 pub struct WorkerHandle {
     receiver: Receiver<WorkerEvent>,
-    cancel_requested: Arc<AtomicBool>,
-    _thread: JoinHandle<()>,
+    cancel_sender: Sender<()>,
+    _supervisor: JoinHandle<()>,
 }
 
 impl WorkerHandle {
-    pub fn spawn(
-        job_id: String,
-        mode: AppMode,
-        items: Vec<JobItem>,
-        methods: Vec<ConversionMethod>,
-        settings: AppSettings,
-    ) -> Result<Self> {
+    pub fn spawn(job_id: String, mode: AppMode, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
         if mode != AppMode::Standalone {
-            return Err(anyhow!(
-                "LAN processing is not available in this build. Select Standalone mode to run a local conversion."
-            ));
+            return Err(anyhow!("LAN processing is not available in this build. Select Standalone mode to run a local conversion."));
         }
-        if items.is_empty() {
-            return Err(anyhow!("The conversion queue is empty."));
-        }
-        if methods.is_empty() {
-            return Err(anyhow!("No conversion method was selected."));
-        }
-        if job_id.trim().is_empty() {
-            return Err(anyhow!("A job identifier is required."));
-        }
+        if items.is_empty() { return Err(anyhow!("The conversion queue is empty.")); }
+        if methods.is_empty() { return Err(anyhow!("No conversion method was selected.")); }
+        if job_id.trim().is_empty() { return Err(anyhow!("A job identifier is required.")); }
 
-        let (sender, receiver) = mpsc::channel();
-        let cancel_requested = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel_requested);
-        let thread = thread::Builder::new()
-            .name("pdf-converter-worker".to_string())
-            .spawn(move || run_worker(job_id, mode, items, methods, settings, sender, worker_cancel))
-            .context("Could not start the background conversion worker")?;
+        let executable = std::env::current_exe().context("Could not locate the desktop executable")?;
+        let request = WorkerProcessRequest { job_id, mode, items, methods, settings };
+        let mut child = Command::new(executable).arg("--worker")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+            .spawn().context("Could not launch the conversion worker process")?;
+        let mut child_stdin = child.stdin.take().ok_or_else(|| anyhow!("Worker stdin was unavailable"))?;
+        let child_stdout = child.stdout.take().ok_or_else(|| anyhow!("Worker stdout was unavailable"))?;
+        serde_json::to_writer(&mut child_stdin, &request).context("Could not send conversion request")?;
+        child_stdin.write_all(b"\n")?;
+        child_stdin.flush()?;
 
-        Ok(Self {
-            receiver,
-            cancel_requested,
-            _thread: thread,
-        })
+        let (event_sender, receiver) = mpsc::channel();
+        let (cancel_sender, cancel_receiver) = mpsc::channel();
+        let supervisor = thread::Builder::new().name("pdf-converter-process-supervisor".into())
+            .spawn(move || {
+                let finished = Arc::new(AtomicBool::new(false));
+                let reader_finished = Arc::clone(&finished);
+                let reader_sender = event_sender.clone();
+                let reader = thread::Builder::new().name("pdf-converter-event-reader".into())
+                    .spawn(move || {
+                        for line in BufReader::new(child_stdout).lines().flatten() {
+                            match serde_json::from_str::<WorkerEvent>(&line) {
+                                Ok(event) => {
+                                    if matches!(event, WorkerEvent::Finished { .. }) {
+                                        reader_finished.store(true, Ordering::Release);
+                                    }
+                                    if reader_sender.send(event).is_err() { break; }
+                                }
+                                Err(error) => { let _ = reader_sender.send(WorkerEvent::Warning {
+                                    input_name: "Worker process".into(),
+                                    message: format!("Ignored malformed worker event: {error}"),
+                                }); }
+                            }
+                        }
+                    });
+                let mut cancel_sent = false;
+                let status = loop {
+                    if !cancel_sent && cancel_receiver.try_recv().is_ok() {
+                        if serde_json::to_writer(&mut child_stdin, &serde_json::json!({"type":"cancel"})).is_ok()
+                            && child_stdin.write_all(b"\n").is_ok() {
+                            let _ = child_stdin.flush();
+                            cancel_sent = true;
+                        }
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(40)),
+                        Err(error) => {
+                            let _ = event_sender.send(WorkerEvent::Error { input_name: None,
+                                method: None, message: format!("Could not monitor worker process: {error}") });
+                            break None;
+                        }
+                    }
+                };
+                drop(child_stdin);
+                if let Ok(reader) = reader { let _ = reader.join(); }
+                if !finished.load(Ordering::Acquire) {
+                    let message = match status {
+                        Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
+                        None => "Worker process monitoring stopped before completion.".to_string(),
+                    };
+                    let _ = event_sender.send(WorkerEvent::Error { input_name: None, method: None, message });
+                    let _ = event_sender.send(WorkerEvent::Finished {
+                        outputs_created: 0, failed_operations: 1, cancelled: false,
+                    });
+                }
+            }).context("Could not start worker-process supervisor")?;
+        Ok(Self { receiver, cancel_sender, _supervisor: supervisor })
     }
 
     pub fn try_recv(&self) -> std::result::Result<WorkerEvent, TryRecvError> {
         self.receiver.try_recv()
     }
 
-    /// Requests cooperative cancellation. The worker stops at the next safe
-    /// checkpoint; an active PDF inspection, OCR page, or LibreOffice process
-    /// is allowed to finish before the request is honoured.
-    pub fn cancel(&self) {
-        self.cancel_requested.store(true, Ordering::Release);
-    }
+    /// Requests cooperative cancellation at the worker's next safe checkpoint.
+    pub fn cancel(&self) { let _ = self.cancel_sender.send(()); }
 }
 
 fn run_worker(
@@ -416,13 +507,47 @@ fn run_worker(
                 continue;
             }
 
-            let output_path = unique_output_path(
-                &method_directory,
-                &item.display_name,
-                *method,
-            );
+            const MAX_CONVERSION_ATTEMPTS: usize = 2;
+            let mut conversion_result = None;
 
-            match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
+            for attempt in 1..=MAX_CONVERSION_ATTEMPTS {
+                let output_path = unique_output_path(
+                    &method_directory,
+                    &item.display_name,
+                    *method,
+                );
+
+                match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
+                    Ok(report) => {
+                        conversion_result = Some(Ok(report));
+                        break;
+                    }
+                    Err(error) if attempt < MAX_CONVERSION_ATTEMPTS => {
+                        let message = format!(
+                            "{} conversion attempt {attempt} failed; retrying once: {error:#}",
+                            method.label()
+                        );
+                        let _ = sender.send(WorkerEvent::Warning {
+                            input_name: item.display_name.clone(),
+                            message: message.clone(),
+                        });
+                        record_history_event(
+                            &sender,
+                            &mut history,
+                            &job_id,
+                            Some(one_based_file_index),
+                            "retry",
+                            Some(*method),
+                            &message,
+                        );
+                    }
+                    Err(error) => {
+                        conversion_result = Some(Err(error));
+                    }
+                }
+            }
+
+            match conversion_result.expect("conversion loop always records a result") {
                 Ok(report) => {
                     outputs_created += 1;
                     let final_path = report.legacy_doc_report.output_path;
@@ -443,7 +568,10 @@ fn run_worker(
                 }
                 Err(error) => {
                     failed_operations += 1;
-                    let message = format!("{} output failed: {error:#}", method.label());
+                    let message = format!(
+                        "{} output failed after {MAX_CONVERSION_ATTEMPTS} attempts: {error:#}",
+                        method.label()
+                    );
                     let _ = sender.send(WorkerEvent::Error {
                         input_name: Some(item.display_name.clone()),
                         method: Some(*method),
@@ -795,6 +923,47 @@ fn send_history_warning(sender: &mpsc::Sender<WorkerEvent>, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_process_request_round_trips_through_json() {
+        let request = WorkerProcessRequest {
+            job_id: "worker-protocol-test".to_string(),
+            mode: AppMode::Standalone,
+            items: vec![JobItem {
+                path: PathBuf::from("input/sample.pdf"),
+                display_name: "sample.pdf".to_string(),
+                sha256: Some("test-hash".to_string()),
+                source_kind: "PDF".to_string(),
+            }],
+            methods: vec![ConversionMethod::WordConversion],
+            settings: AppSettings::default(),
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        let decoded: WorkerProcessRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.job_id, request.job_id);
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].path, request.items[0].path);
+        assert_eq!(decoded.methods, request.methods);
+    }
+
+    #[test]
+    fn worker_events_are_json_line_serializable() {
+        let event = WorkerEvent::Finished {
+            outputs_created: 2,
+            failed_operations: 1,
+            cancelled: false,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        let decoded: WorkerEvent = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            WorkerEvent::Finished { outputs_created, failed_operations, cancelled } => {
+                assert_eq!(outputs_created, 2);
+                assert_eq!(failed_operations, 1);
+                assert!(!cancelled);
+            }
+            _ => panic!("Expected Finished event"),
+        }
+    }
 
     #[test]
     fn candidate_page_detection_includes_only_ocr_relevant_classes() {
