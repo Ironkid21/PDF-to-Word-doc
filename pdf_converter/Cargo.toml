@@ -2,6 +2,7 @@
 name = "pdf_converter"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Offline-first Rust desktop PDF to editable Word conversion application"
 license = "MIT"
 
@@ -28,6 +29,7 @@ hex = "0.4"
 zip = { version = "2.3.0", default-features = false, features = ["deflate", "aes-crypto"] }
 lopdf = { version = "0.48.0", default-features = false }
 pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8179", "image_025", "thread_safe"] }
+docx-rs = "0.4.22"
 zeroize = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }

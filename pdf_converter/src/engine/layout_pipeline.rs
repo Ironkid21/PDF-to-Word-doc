@@ -17,7 +17,7 @@ use crate::engine::{
 };
 use anyhow::{bail, Context, Result};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };

@@ -1,58 +1,78 @@
 # PDF Converter (Rust / Windows)
 
-An offline-first Windows desktop application project for converting digital, scanned and mixed PDFs into editable Word documents using two methods: Bilingual Table (`Color_Table`) and Word Conversion (`Color_Source`).
+An offline-first Windows desktop application project for converting digital, scanned and mixed PDFs into editable Word documents using two methods: Bilingual Table (Color_Table) and Word Conversion (Color_Source).
 
 ## Current implementation status
 
-This repository is the **initial application foundation**, not the completed converter. It currently includes:
+This repository is under active development. It is **not yet a completed PDF-to-Word converter**.
 
-- Rust desktop window using egui + eframe.
-- Five-stage wizard shell and dark visual theme.
+Implemented foundation and engine components:
+
+- Rust desktop window using egui + eframe, with a five-stage wizard and dark theme.
 - Standalone/LAN mode selection UI.
-- PDF file selection, folder selection and drag/drop.
+- File selection, drag-and-drop, recursive folder selection and one-ZIP submission validation.
 - Submission-item accounting: each selected PDF, folder or ZIP counts as one item toward the 30-item limit; only one ZIP is accepted per submission.
-- Recursive folder scanning that expands nested PDFs into the processing list without counting each discovered PDF as a separate selected item.
+- Recursive folder and nested ZIP discovery, preserving deterministic processing order and ZIP archive order.
+- Safe ZIP extraction with path/link checks, disk-space checks, damaged nested-archive handling, traditional ZIP and AES password prompts, retry, skip and cancel flows.
 - SHA-256 duplicate detection across discovered PDFs.
-- Initial pure-Rust PDF inspection module using lopdf: page-by-page selectable-text extraction with a per-page decompression bound, inherited MediaBox/CropBox/rotation inspection, and embedded image XObject metadata.
-- The PDF reader reports digital-text, image-based OCR-candidate, mixed and uncertain page classifications, and streams one extracted page at a time to a callback.
-- Initial OCR adapter detects an existing Tesseract installation, inventories installed language packs, and can OCR a supplied page image into text plus word bounding boxes using TSV output. It does not download or install Tesseract or language packs.
-- Optional PDFium renderer binds to a user-selected native DLL at runtime, renders pages sequentially into short-lived temporary PNGs and allows only selected OCR-candidate pages to be rasterized.
-- OCR pipeline connects the PDF page classifier to PDFium and Tesseract: image-based, mixed, uncertain and no-extractable-text pages are candidates; digital-text-only pages are skipped.
-- Shared page-oriented document-layout model for both output methods, with text spans/styles, source provenance, page geometry, image inventory, table/cell and column structures, reading-order fields and OCR bounds.
-- Disk-backed page-layout spool: each page model is written to temporary JSON and reloaded one page at a time for OCR enrichment, rather than retaining every page's extracted content in RAM.
-- Resilient OCR reporting: individual page rendering or recognition failures can create a visible page warning placeholder and continue processing later pages. Missing OCR language packs remain configuration errors requiring user action.
-- Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
-- ZIP safeguards for unsafe entry paths, symbolic links, damaged entries and low free disk space. Unsupported archive file types are skipped and reported.
-- ZIP password prompt and decryption for encrypted entries using traditional ZIP encryption and AES; wrong-password retry, skip-protected-archive and cancel actions.
-- Separate password prompts for protected nested ZIPs. Passwords are held temporarily in zeroizing memory buffers and are never saved to disk, job history or logs.
-- Conversion-method selection UI.
-- Initial job/result screen placeholders.
+- First-pass PDF inspection with lopdf: selectable-text extraction page by page, inherited MediaBox/CropBox/rotation, embedded image XObject inventory and digital/image-based/mixed/uncertain page classification.
+- Optional PDFium renderer that binds to a user-selected native DLL, rasterizes selected pages one at a time and does not download or install native libraries.
+- Tesseract adapter that detects an existing installation, inventories installed language packs and returns OCR text and word boxes from TSV output. No automatic downloads or installations.
+- Candidate-page OCR pipeline that targets image-based, mixed and uncertain pages while skipping pages confidently identified as digital-text-only.
+- Shared page-oriented document-layout model for text spans/styles, provenance, geometry, image inventory, tables, columns, reading-order fields and OCR bounds.
+- Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
+- Resilient page-level OCR/render failure handling, including a visible placeholder and continuation with later pages.
+- Settings window for selecting an existing PDFium DLL and Tesseract executable, viewing detected language packs, setting fallback OCR language codes and changing the output directory. Settings store paths and preferences only.
+- Initial editable OOXML/DOCX generators:
+  - Color_Table: one-column Word table with one row per detected sentence, retaining styled text spans available in the layout model.
+  - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, text-run formatting and modelled tables.
+- DOCX package validation checks for required OOXML package entries.
 
-Not implemented yet: settings UI for selecting and validating the PDFium DLL/Tesseract executable, automatic page-level language detection, OCR language-pack permission/download workflow, PDF glyph/text coordinates and character-level font/colour extraction, reliable digital/OCR interleaving in natural reading order, mapping raster OCR coordinates back into PDF coordinates including rotated pages, vector-shape analysis, table and column detection, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+## Important output distinction
+
+The current generators create **intermediate .docx files**, not legacy Word 97–2003 .doc files. The application deliberately rejects a .doc extension at this stage; it never renames a DOCX file and presents it as a DOC file.
+
+The genuine .doc export stage still needs to be implemented and tested against locally available office-conversion software. That software must not be downloaded or installed without the user's explicit permission.
+
+## Not implemented yet
+
+- Production integration of the DOCX generators into the Processing/Results wizard flow.
+- Genuine legacy Word 97–2003 .doc export and its compatibility tests.
+- PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
+- Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
+- Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
+- Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
+- Automatic page-level language detection and user-approved OCR language-pack installation flow.
+- SQLite Job History, persistent queue, worker process, full cancellation/retry lifecycle and LAN discovery/election/authentication/transfer.
+- A complete conversion workflow in the desktop UI. Processing and Results remain prototype screens.
 
 ## Prerequisites
 
 - Windows 10/11 (64-bit)
-- Rust stable toolchain (rustup)
+- Rust stable toolchain (Rust 1.88 or later)
 - Visual Studio Build Tools with the C++ workload (required by some native dependencies)
-- Rust stable 1.85 or later (required by the current PDF parser dependency)
+- An existing compatible 64-bit PDFium DLL for PDF page rendering (select it in Settings; no DLL is bundled)
+- An existing Tesseract installation with the required language data for OCR (select/detect it in Settings)
+
+The application does not install or download PDFium, Tesseract or language packs automatically.
 
 ## Build
 
 ```powershell
 rustup update stable
-cargo check
+cargo check --all-targets
+cargo test --all-targets
 cargo run
 cargo build --release
 ```
 
 ## Notes
 
-The PDF/OCR and document-export dependencies must be selected and validated before integrating them. In particular, genuine Word 97–2003 `.doc` output must be verified with representative documents before claiming compatibility. Do not treat a renamed `.docx` as a `.doc` file.
+Both Word generators use an editable DOCX intermediate. Exact visual reproduction is not guaranteed yet: the current PDF extraction stage does not provide all element coordinates, font runs, image bytes or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
 
 ## Project decisions
 
-See `docs/PRODUCT_REQUIREMENTS.md`, `docs/ARCHITECTURE.md`, `docs/TECHNICAL_ROADMAP.md` and `docs/KNOWN_LIMITATIONS.md`.
+See docs/PRODUCT_REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/TECHNICAL_ROADMAP.md and docs/KNOWN_LIMITATIONS.md.
 
 ## Publish to GitHub
 
