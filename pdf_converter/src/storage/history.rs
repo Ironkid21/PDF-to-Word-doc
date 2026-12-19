@@ -1160,6 +1160,98 @@ mod tests {
     }
 
     #[test]
+    fn resume_rejects_modified_input_content() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-modified-{}.pdf", uuid::Uuid::new_v4()));
+        fs::write(&input, b"original PDF bytes").unwrap();
+        let mut item = sample_item(&input, "resume-modified.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-modified",
+                AppMode::Standalone,
+                &[item],
+                &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-modified'",
+                [],
+            ).unwrap();
+        }
+        fs::write(&input, b"replaced PDF bytes").unwrap();
+        let history = JobHistoryStore::open(&db_path).unwrap();
+        let error = history.load_resume_data("resume-modified").unwrap_err();
+        assert!(error.to_string().contains("has changed since the original job"));
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn resume_uses_saved_settings_and_marks_only_incomplete_runs_queued() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-state-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("resume-state-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"state PDF").unwrap();
+        fs::write(&output, b"existing output").unwrap();
+        let mut item = sample_item(&input, "resume-state.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        let mut settings = crate::storage::settings::AppSettings::default();
+        settings.output_directory = env::temp_dir().join("resume-original-output");
+        settings.ocr_languages = vec!["eng".to_string(), "deu".to_string()];
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-state",
+                AppMode::Standalone,
+                &[item],
+                &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &settings,
+            ).unwrap();
+            history.record_method_finished(
+                "resume-state", 1, ConversionMethod::BilingualTable, "Completed", Some(&output),
+            ).unwrap();
+            history.record_method_started(
+                "resume-state", 1, ConversionMethod::WordConversion,
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-state'",
+                [],
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE job_method_runs SET status = 'Interrupted' WHERE job_id = 'resume-state' AND method = 'Color_Source'",
+                [],
+            ).unwrap();
+        }
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        let resume = history.load_resume_data("resume-state").unwrap();
+        assert_eq!(resume.settings.output_directory, settings.output_directory);
+        assert_eq!(resume.settings.ocr_languages, settings.ocr_languages);
+        assert_eq!(resume.completed.len(), 1);
+        history.mark_job_resuming("resume-state").unwrap();
+        let table_status: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'resume-state' AND method = 'Color_Table'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let source_status: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'resume-state' AND method = 'Color_Source'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(table_status, "Completed");
+        assert_eq!(source_status, "Queued");
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
     fn resume_data_rejects_missing_original_inputs_and_keeps_existing_outputs() {
         let db_path = temporary_database_path();
         let input = env::temp_dir().join(format!("resume-input-{}.pdf", uuid::Uuid::new_v4()));
