@@ -1,0 +1,26 @@
+name: Windows Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check formatting-independent compilation
+        run: cargo check --all-targets
+        working-directory: pdf_converter
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+        working-directory: pdf_converter
