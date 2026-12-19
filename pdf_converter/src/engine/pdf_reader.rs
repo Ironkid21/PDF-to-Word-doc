@@ -167,7 +167,9 @@ where
         };
 
         let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
-        let positioned_text = if geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0 {
+        let positioned_text = if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
+        {
             match crate::engine::positioned_text::extract_positioned_text(
                 &document,
                 page_id,
@@ -189,8 +191,12 @@ where
                     None
                 }
             }
-        } else {
+        } else if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) != 0
+        {
             page_warnings.push("Position-aware extraction is deferred for rotated PDF pages; retained standard text extraction.".to_string());
+            None
+        } else {
             None
         };
         let content_kind = classify_page(extracted_text.as_deref(), images.len());
