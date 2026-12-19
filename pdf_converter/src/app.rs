@@ -257,12 +257,16 @@ impl PdfConverterApp {
 
     fn poll_worker(&mut self) {
         let mut events = Vec::new();
+        let mut worker_disconnected = false;
         if let Some(worker) = self.worker.as_ref() {
             loop {
                 match worker.try_recv() {
                     Ok(event) => events.push(event),
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker_disconnected = true;
+                        break;
+                    }
                 }
             }
         }
@@ -336,6 +340,14 @@ impl PdfConverterApp {
                     finished = true;
                 }
             }
+        }
+
+        if worker_disconnected && !finished {
+            self.worker_failure_count += 1;
+            self.worker_messages.push(
+                "The background worker stopped unexpectedly before reporting completion.".into()
+            );
+            finished = true;
         }
 
         if finished {
