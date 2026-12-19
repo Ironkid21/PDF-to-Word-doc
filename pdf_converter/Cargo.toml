@@ -25,7 +25,8 @@ fs2 = "0.4"
 tempfile = "3"
 sha2 = "0.10"
 hex = "0.4"
-zip = { version = "2.3.0", default-features = false, features = ["deflate"] }
+zip = { version = "2.3.0", default-features = false, features = ["deflate", "aes-crypto"] }
+zeroize = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
