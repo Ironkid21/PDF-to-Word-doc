@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use anyhow::{anyhow, Context, Result};
 use docx_rs::{
-    BreakType, Docx, PageOrientationType, PageSize, Paragraph, Run, RunFonts,
+    Docx, PageOrientationType, PageSize, Paragraph, Run, RunFonts,
     RunProperty, Section, Table, TableCell as WordTableCell, TableRow,
     VertAlignType,
 };
@@ -186,7 +186,17 @@ fn paragraph_from_spans(spans: &[TextSpan], page_break_before: bool) -> Paragrap
 
 fn run_from_span(span: &TextSpan) -> Run {
     let style = &span.style;
-    let mut run = Run::new().add_text(span.text.clone());
+    let mut run = Run::new();
+
+    if style.superscript || style.subscript {
+        let alignment = if style.superscript {
+            VertAlignType::SuperScript
+        } else {
+            VertAlignType::SubScript
+        };
+        run.run_property = RunProperty::new().vert_align(alignment);
+    }
+    run = run.add_text(span.text.clone());
 
     if style.bold {
         run = run.bold();
@@ -220,15 +230,6 @@ fn run_from_span(span: &TextSpan) -> Run {
             .east_asia(font)
             .cs(font);
         run = run.fonts(fonts);
-    }
-
-    if style.superscript || style.subscript {
-        let alignment = if style.superscript {
-            VertAlignType::SuperScript
-        } else {
-            VertAlignType::SubScript
-        };
-        run.run_property = RunProperty::new().vert_align(alignment);
     }
 
     run
