@@ -40,17 +40,19 @@ pub fn show(
             ui.separator();
             ui.heading("PDF rendering engine");
             ui.label("PDFium is used to render scanned and image-containing PDF pages for OCR.");
-            ui.horizontal(|ui| {
-                ui.label("PDFium DLL");
-                ui.add(egui::TextEdit::singleline(pdfium_path).desired_width(360.0));
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PDFium DLL", &["dll"])
-                        .pick_file()
-                    {
-                        *pdfium_path = path.display().to_string();
+            ui.add_enabled_ui(!pdfium_loaded, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("PDFium DLL");
+                    ui.add(egui::TextEdit::singleline(pdfium_path).desired_width(360.0));
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PDFium DLL", &["dll"])
+                            .pick_file()
+                        {
+                            *pdfium_path = path.display().to_string();
+                        }
                     }
-                }
+                });
             });
 
             if pdfium_loaded {
