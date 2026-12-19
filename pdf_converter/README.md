@@ -23,10 +23,10 @@ Implemented foundation and engine components:
 - Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
 - Resilient page-level OCR/render failure handling, including a visible placeholder and continuation with later pages.
 - Settings window for selecting an existing PDFium DLL and Tesseract executable, viewing detected language packs, setting fallback OCR language codes and changing the output directory. Settings store paths and preferences only.
-- Initial editable OOXML/DOCX generators:
-  - Color_Table: one-column Word table with one row per detected sentence, retaining styled text spans available in the layout model.
-  - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, text-run formatting and modelled tables.
-- DOCX package validation checks for required OOXML package entries.
+- Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree.
+  - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
+  - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting and modelled tables; page models are loaded one at a time.
+- DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
 
 ## Important output distinction
 
@@ -49,7 +49,7 @@ The genuine .doc export stage still needs to be implemented and tested against l
 ## Prerequisites
 
 - Windows 10/11 (64-bit)
-- Rust stable toolchain (Rust 1.88 or later)
+- Rust stable toolchain (Rust 1.85 or later)
 - Visual Studio Build Tools with the C++ workload (required by some native dependencies)
 - An existing compatible 64-bit PDFium DLL for PDF page rendering (select it in Settings; no DLL is bundled)
 - An existing Tesseract installation with the required language data for OCR (select/detect it in Settings)
@@ -68,7 +68,7 @@ cargo build --release
 
 ## Notes
 
-Both Word generators use an editable DOCX intermediate. Exact visual reproduction is not guaranteed yet: the current PDF extraction stage does not provide all element coordinates, font runs, image bytes or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
+Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table still materializes the current page's spans and sentence list while segmenting that page, so unusually dense single pages can temporarily use more memory than ordinary pages. Exact visual reproduction is not guaranteed yet: the current PDF extraction stage does not provide all element coordinates, font runs, image bytes or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
 
 ## Project decisions
 

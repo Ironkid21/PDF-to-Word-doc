@@ -8,7 +8,7 @@
 - OCR: Tesseract through a Rust-managed external process. Existing installations and installed language packs are detected. The resilient page OCR pipeline reports individual page failures and continues; missing language resources remain user-action errors.
 - Shared intermediate model: page-oriented document model with text spans/styles, source provenance, page geometry, image inventory, tables, columns, reading-order fields and OCR boxes.
 - Layout storage: one JSON page model at a time in a temporary disk-backed workspace.
-- Initial Word generation: docx-rs 0.4.22 produces editable DOCX intermediate packages for Color_Table and Color_Source. This is not legacy DOC export.
+- Word generation: in-repository streaming OOXML writer builds editable DOCX package parts with zip::ZipWriter. It emits document XML directly to the temporary ZIP file and loads one page model at a time. Color_Table segments the current page's spans into sentence rows; Color_Source emits page sections, text runs and modelled tables. This is not legacy DOC export.
 - Archive: zip crate plus custom safe recursive archive manager.
 - Hashing: SHA-256.
 - Storage candidates: SQLite via rusqlite.
@@ -21,7 +21,7 @@
 
 1. PDF extraction: page text, page geometry and image inventory are present; next validate glyph coordinates, fonts, colours, vector objects, rotated-page mapping and reading order.
 2. OCR: Tesseract adapter and page renderer are connected; next validate real scanned/mixed multilingual PDFs, image-text deduplication and 8 GB memory behaviour.
-3. DOCX generation: first Color_Table and Color_Source DOCX writers are present; next validate output with Microsoft Word/LibreOffice, streaming memory usage, tables, styles, images and page sections.
+3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present; next validate output with Microsoft Word/LibreOffice, bounded memory on dense pages, tables, styles, images and page sections.
 4. DOCX-to-DOC: genuine Word 97–2003 output, not renamed DOCX. Validate with representative Word-compatible documents and round-trip opening.
 5. Worker: processing must continue after the LAN Host GUI exits.
 6. LAN: discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour.

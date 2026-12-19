@@ -1,27 +1,47 @@
-//! First-stage editable DOCX generators.
+//! Streaming OOXML DOCX generators.
 //!
-//! These functions create genuine OOXML .docx packages from the page-oriented
-//! model. They do not label a DOCX file as a legacy .doc file. A later exporter
-//! must convert the generated DOCX using a verified local office suite.
+//! Word's DOCX format is an OPC ZIP package. This module writes the small
+//! package parts directly and streams word/document.xml through ZipWriter.
+//! It loads one PageLayoutModel at a time from PageLayoutStore and does not
+//! build a document-wide DOCX object tree in memory.
+//!
+//! A DOCX is an intermediate editable OOXML document, not a legacy .doc file.
+//! The .doc exporter is a separate conversion stage.
 
 use crate::engine::{
-    document_model::{
-        PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle,
-    },
+    document_model::{PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},
     layout_pipeline::PageLayoutStore,
 };
 use anyhow::{anyhow, Context, Result};
-use docx_rs::{
-    Docx, PageOrientationType, PageSize, Paragraph, Run, RunFonts,
-    RunProperty, Section, Table, TableCell as WordTableCell, TableRow,
-    VertAlignType,
-};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::File,
+    io::{Read, Write},
     path::Path,
 };
-use zip::ZipArchive;
+use tempfile::NamedTempFile;
+use zip::{
+    write::SimpleFileOptions,
+    CompressionMethod, ZipArchive, ZipWriter,
+};
+
+const CONTENT_TYPES_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+
+const ROOT_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+const DOCUMENT_XML_START: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>"#;
+
+const DOCUMENT_XML_END: &[u8] = br#"</w:body></w:document>"#;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocxGenerationReport {
@@ -31,6 +51,7 @@ pub struct DocxGenerationReport {
     pub sentence_row_count: usize,
     pub image_assets_not_embedded: usize,
     pub merged_table_cells_not_reconstructed: usize,
+    pub invalid_xml_characters_replaced: usize,
     pub warning_count: usize,
 }
 
@@ -39,289 +60,201 @@ impl DocxGenerationReport {
         self.image_assets_not_embedded > 0
             || self.merged_table_cells_not_reconstructed > 0
             || self.warning_count > 0
+            || self.invalid_xml_characters_replaced > 0
     }
 }
 
-/// Creates a single-column sentence-by-sentence table DOCX.
+/// Creates a single-column sentence-by-sentence Word table.
 ///
-/// Every page's source text is loaded one page at a time from the disk-backed
-/// layout store. Line blocks are joined with a space before segmentation so a
-/// PDF's visual line wrapping does not automatically create a new table row.
+/// The page model and the spans for one page are the largest in-memory
+/// document-specific objects held by this function. After writing that page's
+/// sentence rows to the output ZIP stream, the page model and page spans are
+/// released before the next page is loaded.
 pub fn generate_bilingual_table_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
     ensure_docx_path(output_path)?;
-    let mut all_spans = Vec::<TextSpan>::new();
+
     let mut report = DocxGenerationReport {
         page_count: store.document().metadata.page_count,
         ..DocxGenerationReport::default()
     };
 
-    store.for_each_page(|page| {
-        let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
-        blocks.sort_by_key(|block| block.reading_order);
+    write_streaming_package(output_path, |writer| {
+        writer.write_all(DOCUMENT_XML_START)?;
 
-        for block in blocks {
-            if !all_spans.is_empty() {
-                all_spans.push(TextSpan {
-                    text: " ".to_string(),
-                    style: TextStyle::default(),
-                });
+        write_table_start(writer)?;
+        let mut any_sentence = false;
+
+        store.for_each_page(|page| {
+            report.image_assets_not_embedded += page.images.len();
+            report.warning_count += page.warnings.len();
+
+            let page_spans = page_spans_for_sentence_table(&page);
+            let sentences =
+                super::sentence_splitter::split_styled_spans_into_sentences(&page_spans);
+
+            for sentence in &sentences {
+                write_table_row(writer, sentence, &mut report)?;
+                report.sentence_row_count += 1;
+                report.paragraph_count += 1;
+                any_sentence = true;
             }
-            all_spans.extend(block.spans.iter().cloned());
+            Ok(())
+        })?;
+
+        if !any_sentence {
+            write_table_row(
+                writer,
+                &[TextSpan {
+                    text: "[No extractable text was found in this PDF.]".to_string(),
+                    style: TextStyle::default(),
+                }],
+                &mut report,
+            )?;
+            report.paragraph_count = 1;
         }
 
-        report.image_assets_not_embedded += page.images.len();
-        report.warning_count += page.warnings.len();
+        write_table_end(writer)?;
+        write_default_section_properties(writer)?;
+        writer.write_all(DOCUMENT_XML_END)?;
+        report.table_count = 1;
         Ok(())
     })?;
 
-    let sentences = super::sentence_splitter::split_styled_spans_into_sentences(&all_spans);
-    report.sentence_row_count = sentences.len();
-
-    let rows = if sentences.is_empty() {
-        vec![TableRow::new(vec![
-            WordTableCell::new().add_paragraph(
-                Paragraph::new().add_run(Run::new().add_text(
-                    "[No extractable text was found in this PDF.]",
-                )),
-            ),
-        ])]
-    } else {
-        sentences
-            .iter()
-            .map(|sentence| {
-                TableRow::new(vec![WordTableCell::new().add_paragraph(
-                    paragraph_from_spans(sentence, false),
-                )])
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let document = Docx::new().add_table(Table::new(rows));
-    write_docx(document, output_path)?;
-    report.table_count = 1;
-    report
-        .paragraph_count = if sentences.is_empty() { 1 } else { report.sentence_row_count };
+    validate_docx_package(output_path)?;
     Ok(report)
 }
 
-/// Creates an editable page-based DOCX approximation from the model.
+/// Creates an editable page-based Word document.
 ///
-/// It uses one Word section per PDF page and applies the source page size when
-/// that geometry is available. Text spans retain any formatting already
-/// present in the model. The current parser does not yet provide reliable glyph
-/// positions, original font runs, image bytes or inferred table geometry, so
-/// this first writer cannot promise a visually exact reconstruction.
+/// One page model is loaded and written at a time. Each source page becomes a
+/// Word section with source page dimensions and orientation where available.
+/// Text blocks and populated table models are written as editable Word
+/// paragraphs and tables. Elements that the current PDF extraction stage has
+/// not recovered (such as image bytes or precise positions) are not invented.
 pub fn generate_word_conversion_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
     ensure_docx_path(output_path)?;
 
-    let mut document = Some(Docx::new());
     let mut report = DocxGenerationReport {
         page_count: store.document().metadata.page_count,
         ..DocxGenerationReport::default()
     };
 
-    store.for_each_page(|page| {
-        let mut section = Section::new();
-        if let Some((width_twips, height_twips, orientation)) = page_size_twips(&page) {
-            section = section
-                .page_size(PageSize::new().size(width_twips, height_twips))
-                .page_orient(orientation);
-        }
+    write_streaming_package(output_path, |writer| {
+        writer.write_all(DOCUMENT_XML_START)?;
+        let page_numbers = store.page_numbers();
 
-        let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
-        blocks.sort_by_key(|block| block.reading_order);
+        for (page_index, page_number) in page_numbers.iter().enumerate() {
+            let page = store.load_page(*page_number)?;
+            let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
+            blocks.sort_by_key(|block| block.reading_order);
 
-        if blocks.is_empty() {
-            section = section.add_paragraph(
-                Paragraph::new().add_run(Run::new().add_text(" ")),
-            );
-            report.paragraph_count += 1;
-        } else {
             for block in blocks {
-                section = section.add_paragraph(paragraph_from_block(block));
+                write_paragraph(writer, &block.spans, &mut report)?;
+                report.paragraph_count += 1;
+            }
+
+            for table in &page.tables {
+                write_model_table(writer, table, &mut report)?;
+                report.table_count += 1;
+            }
+
+            report.image_assets_not_embedded += page.images.len();
+            report.warning_count += page.warnings.len();
+
+            let is_last_page = page_index + 1 == page_numbers.len();
+            if is_last_page {
+                write_page_section_properties(writer, &page, false)?;
+            } else {
+                // An empty paragraph carrying sectPr closes this page's Word
+                // section and starts the next page with the next source page's
+                // dimensions/orientation. The XML section break is required
+                // for documents with mixed page sizes or orientations.
+                write_page_section_break(writer, &page)?;
+            }
+
+            if page.text_blocks.is_empty() && page.tables.is_empty() {
+                write_paragraph(writer, &[], &mut report)?;
                 report.paragraph_count += 1;
             }
         }
 
-        for table in &page.tables {
-            section = section.add_table(table_from_model(table, &mut report)?);
-            report.table_count += 1;
+        if page_numbers.is_empty() {
+            write_paragraph(writer, &[], &mut report)?;
+            report.paragraph_count = 1;
+            write_default_section_properties(writer)?;
         }
 
-        report.image_assets_not_embedded += page.images.len();
-        report.warning_count += page.warnings.len();
-        let current_document = document
-            .take()
-            .ok_or_else(|| anyhow!("DOCX document builder was already consumed"))?;
-        document = Some(current_document.add_section(section));
+        writer.write_all(DOCUMENT_XML_END)?;
         Ok(())
     })?;
 
-    let document = document
-        .ok_or_else(|| anyhow!("DOCX document builder produced no document"))?;
-    write_docx(document, output_path)?;
+    validate_docx_package(output_path)?;
     Ok(report)
 }
 
-fn paragraph_from_block(block: &TextBlock) -> Paragraph {
-    paragraph_from_spans(&block.spans, false)
-}
 
-fn paragraph_from_spans(spans: &[TextSpan], page_break_before: bool) -> Paragraph {
-    let mut paragraph = Paragraph::new();
-    if page_break_before {
-        paragraph = paragraph.page_break_before(true);
-    }
+fn page_spans_for_sentence_table(page: &PageLayoutModel) -> Vec<TextSpan> {
+    let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
+    blocks.sort_by_key(|block| block.reading_order);
 
-    for span in spans {
-        if span.text.is_empty() {
+    let mut page_spans = Vec::new();
+    for block in blocks {
+        if block.spans.is_empty() {
             continue;
         }
-        paragraph = paragraph.add_run(run_from_span(span));
+        if !page_spans.is_empty() {
+            page_spans.push(TextSpan {
+                text: " ".to_string(),
+                style: TextStyle::default(),
+            });
+        }
+        page_spans.extend(block.spans.iter().cloned());
     }
-
-    paragraph
+    page_spans
 }
 
-fn run_from_span(span: &TextSpan) -> Run {
-    let style = &span.style;
-    let mut run = Run::new();
+fn write_streaming_package<F>(output_path: &Path, write_document: F) -> Result<()>
+where
+    F: FnOnce(&mut ZipWriter<NamedTempFile>) -> Result<()>,
+{
+    ensure_docx_path(output_path)?;
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not create temporary DOCX in '{}'", parent.display()))?;
+    let mut zip = ZipWriter::new(temporary);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated);
 
-    if style.superscript || style.subscript {
-        let alignment = if style.superscript {
-            VertAlignType::SuperScript
-        } else {
-            VertAlignType::SubScript
-        };
-        run.run_property = RunProperty::new().vert_align(alignment);
-    }
-    run = run.add_text(span.text.clone());
+    zip.start_file("[Content_Types].xml", options)?;
+    zip.write_all(CONTENT_TYPES_XML)?;
 
-    if style.bold {
-        run = run.bold();
-    }
-    if style.italic {
-        run = run.italic();
-    }
-    if style.underline {
-        run = run.underline("single");
-    }
-    if style.strikethrough {
-        run = run.strike();
-    }
-    if let Some(size_points) = style.font_size_points {
-        if size_points.is_finite() && size_points > 0.0 {
-            // Word stores run font sizes in half-points.
-            let half_points = (size_points * 2.0).round().clamp(1.0, 3276.0) as usize;
-            run = run.size(half_points);
-        }
-    }
-    if let Some(color) = style.color {
-        run = run.color(format!(
-            "{:02X}{:02X}{:02X}",
-            color.red, color.green, color.blue
-        ));
-    }
-    if let Some(font) = style.font_family.as_deref() {
-        let fonts = RunFonts::new()
-            .ascii(font)
-            .hi_ansi(font)
-            .east_asia(font)
-            .cs(font);
-        run = run.fonts(fonts);
-    }
+    zip.start_file("_rels/.rels", options)?;
+    zip.write_all(ROOT_RELS_XML)?;
 
-    run
-}
+    zip.start_file("word/document.xml", options)?;
+    write_document(&mut zip)?;
 
-fn table_from_model(
-    model: &TableElement,
-    report: &mut DocxGenerationReport,
-) -> Result<Table> {
-    let mut rows_by_index: BTreeMap<u32, Vec<&crate::engine::document_model::TableCell>> =
-        BTreeMap::new();
-
-    for cell in &model.cells {
-        rows_by_index.entry(cell.row).or_default().push(cell);
-        if cell.row_span > 1 {
-            report.merged_table_cells_not_reconstructed += 1;
-        }
-    }
-
-    let mut rows = Vec::new();
-    for row_index in 0..model.row_count {
-        let mut cells = Vec::new();
-        let mut row_cells = rows_by_index.remove(&row_index).unwrap_or_default();
-        row_cells.sort_by_key(|cell| cell.column);
-        let mut next_column = 0u32;
-
-        for cell in row_cells {
-            while next_column < cell.column {
-                cells.push(WordTableCell::new().add_paragraph(Paragraph::new()));
-                next_column += 1;
-            }
-
-            let mut word_cell = WordTableCell::new()
-                .add_paragraph(paragraph_from_spans(&cell.text, false));
-            if cell.column_span > 1 {
-                word_cell = word_cell.grid_span(usize::from(cell.column_span));
-            }
-            cells.push(word_cell);
-            next_column = cell.column.saturating_add(u32::from(cell.column_span.max(1)));
-        }
-
-        while next_column < model.column_count {
-            cells.push(WordTableCell::new().add_paragraph(Paragraph::new()));
-            next_column += 1;
-        }
-
-        if cells.is_empty() {
-            cells.push(WordTableCell::new().add_paragraph(Paragraph::new()));
-        }
-        rows.push(TableRow::new(cells));
-    }
-
-    if rows.is_empty() {
-        return Err(anyhow!("A table element with no rows cannot be exported."));
-    }
-
-    Ok(Table::new(rows))
-}
-
-fn page_size_twips(page: &PageLayoutModel) -> Option<(u32, u32, PageOrientationType)> {
-    let [left, bottom, right, top] = page.geometry.crop_box
-        .or(page.geometry.media_box)?;
-
-    let mut width_points = (right - left).abs();
-    let mut height_points = (top - bottom).abs();
-    if !width_points.is_finite()
-        || !height_points.is_finite()
-        || width_points <= 0.0
-        || height_points <= 0.0
-    {
-        return None;
-    }
-
-    if page.geometry.rotation_degrees.unwrap_or(0).rem_euclid(180) == 90 {
-        std::mem::swap(&mut width_points, &mut height_points);
-    }
-
-    // PDF points are 1/72 inch; Word's section page size uses twips (1/1440 inch).
-    let width_twips = (width_points * 20.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
-    let height_twips = (height_points * 20.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
-    let orientation = if width_twips > height_twips {
-        PageOrientationType::Landscape
-    } else {
-        PageOrientationType::Portrait
-    };
-
-    Some((width_twips, height_twips, orientation))
+    let temporary = zip.finish()
+        .context("Could not finish the streaming DOCX package")?;
+    temporary
+        .persist_noclobber(output_path)
+        .map_err(|error| {
+            anyhow!(
+                "Could not move the validated temporary DOCX into '{}': {}",
+                output_path.display(),
+                error.error
+            )
+        })?;
+    Ok(())
 }
 
 fn ensure_docx_path(path: &Path) -> Result<()> {
@@ -333,25 +266,360 @@ fn ensure_docx_path(path: &Path) -> Result<()> {
         ));
     }
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Could not create output directory '{}'", parent.display()))?;
-        }
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create output directory '{}'", parent.display()))?;
+    }
+    if path.exists() {
+        return Err(anyhow!(
+            "The DOCX output already exists; it will not be overwritten: {}",
+            path.display()
+        ));
     }
     Ok(())
 }
 
-fn write_docx(document: Docx, output_path: &Path) -> Result<()> {
-    let file = File::create(output_path)
-        .with_context(|| format!("Could not create DOCX output '{}'", output_path.display()))?;
-    document
-        .pack(file)
-        .context("Could not create the editable Word DOCX package")?;
+fn write_paragraph<W: Write>(
+    writer: &mut W,
+    spans: &[TextSpan],
+    report: &mut DocxGenerationReport,
+) -> Result<()> {
+    writer.write_all(b"<w:p>")?;
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        write_run(writer, span, report)?;
+    }
+    writer.write_all(b"</w:p>")?;
     Ok(())
 }
 
-/// Performs a light package-integrity check after generation.
+fn write_run<W: Write>(
+    writer: &mut W,
+    span: &TextSpan,
+    report: &mut DocxGenerationReport,
+) -> Result<()> {
+    let style = &span.style;
+    writer.write_all(b"<w:r>")?;
+
+    let has_properties = style.bold
+        || style.italic
+        || style.underline
+        || style.strikethrough
+        || style.superscript
+        || style.subscript
+        || style.font_size_points.is_some()
+        || style.color.is_some()
+        || style.font_family.is_some()
+        || style.language.as_deref().and_then(word_locale_code).is_some();
+
+    if has_properties {
+        writer.write_all(b"<w:rPr>")?;
+
+        if style.bold {
+            writer.write_all(b"<w:b/>")?;
+        }
+        if style.italic {
+            writer.write_all(b"<w:i/>")?;
+        }
+        if style.underline {
+            writer.write_all(b"<w:u w:val=\"single\"/>")?;
+        }
+        if style.strikethrough {
+            writer.write_all(b"<w:strike/>")?;
+        }
+        if let Some(size) = style.font_size_points {
+            if size.is_finite() && size > 0.0 {
+                let half_points = (size * 2.0).round().clamp(1.0, 3276.0) as u32;
+                write!(writer, "<w:sz w:val=\"{half_points}\"/>")?;
+                write!(writer, "<w:szCs w:val=\"{half_points}\"/>")?;
+            }
+        }
+        if let Some(color) = style.color {
+            write!(
+                writer,
+                "<w:color w:val=\"{:02X}{:02X}{:02X}\"/>",
+                color.red,
+                color.green,
+                color.blue
+            )?;
+        }
+        if let Some(font) = style.font_family.as_deref() {
+            let (font, replaced) = xml_escape(font);
+            report.invalid_xml_characters_replaced += replaced;
+            write!(
+                writer,
+                "<w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:eastAsia=\"{font}\" w:cs=\"{font}\"/>"
+            )?;
+        }
+        if style.superscript {
+            writer.write_all(b"<w:vertAlign w:val=\"superscript\"/>")?;
+        } else if style.subscript {
+            writer.write_all(b"<w:vertAlign w:val=\"subscript\"/>")?;
+        }
+        if let Some(language) = style.language.as_deref().and_then(word_locale_code) {
+            let (language, replaced) = xml_escape(&language);
+            report.invalid_xml_characters_replaced += replaced;
+            write!(writer, "<w:lang w:val=\"{language}\"/>")?;
+        }
+        writer.write_all(b"</w:rPr>")?;
+    }
+
+    let (text, replaced) = xml_escape(&span.text);
+    report.invalid_xml_characters_replaced += replaced;
+    write!(writer, "<w:t xml:space=\"preserve\">{text}</w:t>")?;
+    writer.write_all(b"</w:r>")?;
+    Ok(())
+}
+
+/// Tesseract model labels (eng, fra, chi_sim) are not Word proofing locales.
+/// Keep actual locale-like tags, normalizing underscore to the XML locale form.
+fn word_locale_code(value: &str) -> Option<String> {
+    let normalized = value.trim().replace('_', "-");
+    let mut parts = normalized.split('-');
+    let language = parts.next()?;
+    let region = parts.next()?;
+
+    if language.len() < 2
+        || language.len() > 3
+        || region.is_empty()
+        || region.len() > 8
+        || !language.chars().all(|character| character.is_ascii_alphabetic())
+        || !region.chars().all(|character| character.is_ascii_alphanumeric())
+        || parts.next().is_some()
+    {
+        return None;
+    }
+
+    Some(format!(
+        "{}-{}",
+        language.to_ascii_lowercase(),
+        region.to_ascii_uppercase()
+    ))
+}
+
+fn xml_escape(value: &str) -> (String, usize) {
+    let mut escaped = String::with_capacity(value.len());
+    let mut replaced = 0usize;
+
+    for character in value.chars() {
+        if !is_valid_xml10_character(character) {
+            escaped.push('\u{FFFD}');
+            replaced += 1;
+            continue;
+        }
+
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(character),
+        }
+    }
+
+    (escaped, replaced)
+}
+
+fn is_valid_xml10_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x9 | 0xA | 0xD
+            | 0x20..=0xD7FF
+            | 0xE000..=0xFFFD
+            | 0x10000..=0x10FFFF
+    )
+}
+
+fn write_table_start<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(
+        br#"<w:tbl>
+<w:tblPr>
+<w:tblW w:w="0" w:type="auto"/>
+<w:tblLayout w:type="autofit"/>
+<w:tblBorders>
+<w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+<w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+<w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+<w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+</w:tblBorders>
+</w:tblPr>
+<w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>"#,
+    )?;
+    Ok(())
+}
+
+fn write_table_row<W: Write>(
+    writer: &mut W,
+    spans: &[TextSpan],
+    report: &mut DocxGenerationReport,
+) -> Result<()> {
+    writer.write_all(br#"<w:tr><w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>"#)?;
+    write_paragraph(writer, spans, report)?;
+    writer.write_all(b"</w:tc></w:tr>")?;
+    Ok(())
+}
+
+fn write_table_end<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(b"</w:tbl>")?;
+    Ok(())
+}
+
+fn write_model_table<W: Write>(
+    writer: &mut W,
+    model: &TableElement,
+    report: &mut DocxGenerationReport,
+) -> Result<()> {
+    let mut rows_by_index: BTreeMap<u32, Vec<&crate::engine::document_model::TableCell>> =
+        BTreeMap::new();
+    for cell in &model.cells {
+        rows_by_index.entry(cell.row).or_default().push(cell);
+        if cell.row_span > 1 {
+            report.merged_table_cells_not_reconstructed += 1;
+        }
+    }
+
+    writer.write_all(br#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="autofit"/></w:tblPr>"#)?;
+    writer.write_all(b"<w:tblGrid>")?;
+    for _ in 0..model.column_count.max(1) {
+        writer.write_all(br#"<w:gridCol w:w="2400"/>"#)?;
+    }
+    writer.write_all(b"</w:tblGrid>")?;
+
+    for row_index in 0..model.row_count {
+        writer.write_all(b"<w:tr>")?;
+        let mut row_cells = rows_by_index.remove(&row_index).unwrap_or_default();
+        row_cells.sort_by_key(|cell| cell.column);
+        let mut next_column = 0u32;
+
+        for cell in row_cells {
+            while next_column < cell.column {
+                write_empty_table_cell(writer)?;
+                next_column += 1;
+            }
+
+            writer.write_all(b"<w:tc><w:tcPr>")?;
+            if cell.column_span > 1 {
+                write!(
+                    writer,
+                    "<w:gridSpan w:val=\"{}\"/>",
+                    cell.column_span
+                )?;
+            }
+            if let Some(background) = cell.background {
+                write!(
+                    writer,
+                    "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{:02X}{:02X}{:02X}\"/>",
+                    background.red,
+                    background.green,
+                    background.blue
+                )?;
+            }
+            if let Some(alignment) = cell.vertical_alignment.as_deref() {
+                let alignment = match alignment.to_ascii_lowercase().as_str() {
+                    "center" | "middle" => Some("center"),
+                    "bottom" => Some("bottom"),
+                    "top" => Some("top"),
+                    _ => None,
+                };
+                if let Some(alignment) = alignment {
+                    write!(writer, "<w:vAlign w:val=\"{alignment}\"/>")?;
+                }
+            }
+            writer.write_all(b"</w:tcPr>")?;
+            write_paragraph(writer, &cell.text, report)?;
+            writer.write_all(b"</w:tc>")?;
+            next_column = cell.column.saturating_add(u32::from(cell.column_span.max(1)));
+        }
+
+        while next_column < model.column_count {
+            write_empty_table_cell(writer)?;
+            next_column += 1;
+        }
+
+        if next_column == 0 {
+            write_empty_table_cell(writer)?;
+        }
+        writer.write_all(b"</w:tr>")?;
+    }
+
+    if model.row_count == 0 {
+        return Err(anyhow!("A table element with no rows cannot be exported."));
+    }
+    writer.write_all(b"</w:tbl>")?;
+    Ok(())
+}
+
+fn write_empty_table_cell<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(br#"<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr><w:p/></w:tc>"#)?;
+    Ok(())
+}
+
+fn page_size_twips(page: &PageLayoutModel) -> (u32, u32, &'static str) {
+    let dimensions = page.geometry.crop_box.or(page.geometry.media_box);
+    let Some([left, bottom, right, top]) = dimensions else {
+        return (11906, 16838, "portrait"); // A4 fallback
+    };
+
+    let mut width_points = (right - left).abs();
+    let mut height_points = (top - bottom).abs();
+    if !width_points.is_finite()
+        || !height_points.is_finite()
+        || width_points <= 0.0
+        || height_points <= 0.0
+    {
+        return (11906, 16838, "portrait");
+    }
+
+    if page.geometry.rotation_degrees.unwrap_or(0).rem_euclid(180) == 90 {
+        std::mem::swap(&mut width_points, &mut height_points);
+    }
+
+    // PDF points are 1/72 inch; Word section size uses twips (1/1440 inch).
+    let width = (width_points * 20.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let height = (height_points * 20.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let orientation = if width > height { "landscape" } else { "portrait" };
+    (width, height, orientation)
+}
+
+fn write_page_section_properties<W: Write>(
+    writer: &mut W,
+    page: &PageLayoutModel,
+    include_next_page_type: bool,
+) -> Result<()> {
+    writer.write_all(b"<w:sectPr>")?;
+    if include_next_page_type {
+        writer.write_all(br#"<w:type w:val="nextPage"/>"#)?;
+    }
+    let (width, height, orientation) = page_size_twips(page);
+    write!(
+        writer,
+        "<w:pgSz w:w=\"{width}\" w:h=\"{height}\" w:orient=\"{orientation}\"/>"
+    )?;
+    writer.write_all(
+        br#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
+    )?;
+    writer.write_all(b"</w:sectPr>")?;
+    Ok(())
+}
+
+fn write_page_section_break<W: Write>(writer: &mut W, page: &PageLayoutModel) -> Result<()> {
+    writer.write_all(b"<w:p><w:pPr>")?;
+    write_page_section_properties(writer, page, true)?;
+    writer.write_all(b"</w:pPr></w:p>")?;
+    Ok(())
+}
+
+fn write_default_section_properties<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(br#"<w:sectPr><w:pgSz w:w="11906" w:h="16838" w:orient="portrait"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#)?;
+    Ok(())
+}
+
+/// Performs a package integrity check after generation.
 pub fn validate_docx_package(path: &Path) -> Result<()> {
     if !path.is_file() {
         return Err(anyhow!("The generated DOCX file does not exist."));
@@ -374,24 +642,18 @@ pub fn validate_docx_package(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes, validates, and retains a DOCX only after the package passes checks.
 pub fn generate_and_validate_bilingual_table_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
-    let report = generate_bilingual_table_docx(store, output_path)?;
-    validate_docx_package(output_path)?;
-    Ok(report)
+    generate_bilingual_table_docx(store, output_path)
 }
 
-/// Writes, validates, and retains a DOCX only after the package passes checks.
 pub fn generate_and_validate_word_conversion_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
-    let report = generate_word_conversion_docx(store, output_path)?;
-    validate_docx_package(output_path)?;
-    Ok(report)
+    generate_word_conversion_docx(store, output_path)
 }
 
 #[cfg(test)]
@@ -405,9 +667,9 @@ mod tests {
     use uuid::Uuid;
 
     fn make_store_pdf(text: &str) -> PathBuf {
-        use lopdf::{dictionary, content::{Content, Operation}, Document, Object};
+        use lopdf::{content::{Content, Operation}, dictionary, Document, Object};
 
-        let path = std::env::temp_dir().join(format!("docx-generator-{}.pdf", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("stream-docx-{}.pdf", Uuid::new_v4()));
         let mut document = Document::with_version("1.5");
         let pages_id = document.new_object_id();
         let font_id = document.add_object(dictionary! {
@@ -456,8 +718,19 @@ mod tests {
         std::env::temp_dir().join(format!("{}-{}.docx", name, Uuid::new_v4()))
     }
 
+    fn document_xml(path: &Path) -> String {
+        let file = File::open(path).unwrap();
+        let mut zip = ZipArchive::new(file).unwrap();
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        xml
+    }
+
     #[test]
-    fn bilingual_table_creates_editable_docx_with_sentence_rows() {
+    fn bilingual_table_streams_sentence_rows_into_editable_docx() {
         let pdf_path = make_store_pdf("First sentence. Second sentence. Value 3.14.");
         let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
         let output = output_path("bilingual-table");
@@ -467,12 +740,18 @@ mod tests {
         assert_eq!(report.sentence_row_count, 3);
         assert!(output.is_file());
 
-        fs::remove_file(pdf_path).unwrap();
-        fs::remove_file(output).unwrap();
+        let xml = document_xml(&output);
+        assert_eq!(xml.matches("<w:tr>").count(), 3);
+        assert!(xml.contains("First sentence."));
+        assert!(xml.contains("Second sentence."));
+        assert!(xml.contains("Value 3.14."));
+
+        std::fs::remove_file(pdf_path).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 
     #[test]
-    fn word_conversion_creates_a_valid_editable_docx() {
+    fn word_conversion_streams_editable_paragraphs_and_page_size() {
         let pdf_path = make_store_pdf("This document can be edited.");
         let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
         let output = output_path("word-conversion");
@@ -480,10 +759,13 @@ mod tests {
         let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
         assert_eq!(report.page_count, 1);
         assert_eq!(report.paragraph_count, 1);
+        let xml = document_xml(&output);
+        assert!(xml.contains("<w:pgSz"));
+        assert!(xml.contains("This document can be edited."));
         validate_docx_package(&output).unwrap();
 
-        fs::remove_file(pdf_path).unwrap();
-        fs::remove_file(output).unwrap();
+        std::fs::remove_file(pdf_path).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 
     #[test]
@@ -507,8 +789,22 @@ mod tests {
             warnings: Vec::new(),
         });
 
-        let (width, height, orientation) = page_size_twips(&page).unwrap();
+        let (width, height, orientation) = page_size_twips(&page);
         assert!(width > height);
-        assert_eq!(orientation, PageOrientationType::Landscape);
+        assert_eq!(orientation, "landscape");
+    }
+
+    #[test]
+    fn xml_escaping_replaces_invalid_controls_and_escapes_markup() {
+        let (escaped, replaced) = xml_escape("A&B <C> \u{0001}");
+        assert_eq!(escaped, "A&amp;B &lt;C&gt; \u{FFFD}");
+        assert_eq!(replaced, 1);
+    }
+
+    #[test]
+    fn word_locale_rejects_tesseract_model_codes_and_accepts_bcp47_like_tags() {
+        assert_eq!(word_locale_code("eng"), None);
+        assert_eq!(word_locale_code("en_GB"), Some("en-GB".into()));
+        assert_eq!(word_locale_code("fr-FR"), Some("fr-FR".into()));
     }
 }
