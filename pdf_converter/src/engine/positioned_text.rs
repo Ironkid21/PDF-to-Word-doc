@@ -205,11 +205,12 @@ pub fn extract_positioned_text(
             // Graphics-state transforms, text rise, horizontal scaling and
             // character/word spacing alter glyph placement. Do not claim exact
             // positions when they are present until they are modelled.
-            "cm" | "q" | "Q" | "Ts" | "Tz" | "Tc" | "Tw" => {
-                if !current_text.is_empty() {
-                    return Err(anyhow!("PDF graphics/text transform affects positioned text"));
-                }
+            "cm" | "q" | "Q" | "Ts" => {
+                return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
+            // These operators change glyph advance, not the line-origin anchor
+            // recorded here. Glyph-level widths are deliberately not emitted.
+            "Tz" | "Tc" | "Tw" => {}
             _ => {}
         }
     }
