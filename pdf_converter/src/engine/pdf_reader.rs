@@ -67,6 +67,9 @@ pub struct ExtractedPage {
     /// None means extraction failed; Some("") means extraction succeeded
     /// but no selectable text was found.
     pub extracted_text: Option<String>,
+    /// Positioned line-level text when the page uses supported text operators.
+    /// None means the established text-only fallback must be used.
+    pub positioned_text: Option<Vec<crate::engine::positioned_text::PositionedTextLine>>,
     pub geometry: PageGeometry,
     pub images: Vec<PdfImageInfo>,
     pub warnings: Vec<String>,
@@ -164,6 +167,38 @@ where
         };
 
         let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
+        let positioned_text = if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
+        {
+            match crate::engine::positioned_text::extract_positioned_text(
+                &document,
+                page_id,
+                MAX_PAGE_DECOMPRESSED_BYTES,
+            ) {
+                Ok(lines) => {
+                    let positioned_plain = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                    let fallback_plain = extracted_text.as_deref().unwrap_or_default();
+                    let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if normalize(&positioned_plain) == normalize(fallback_plain) {
+                        Some(lines)
+                    } else {
+                        page_warnings.push("Position-aware extraction did not match the standard text extraction; retained the standard text-only fallback.".to_string());
+                        None
+                    }
+                }
+                Err(error) => {
+                    page_warnings.push(format!("Position-aware extraction was unavailable; retained standard text extraction: {error}"));
+                    None
+                }
+            }
+        } else if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
+            && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) != 0
+        {
+            page_warnings.push("Position-aware extraction is deferred for rotated PDF pages; retained standard text extraction.".to_string());
+            None
+        } else {
+            None
+        };
         let content_kind = classify_page(extracted_text.as_deref(), images.len());
 
         let text_character_count = extracted_text
@@ -183,6 +218,7 @@ where
             page_number,
             content_kind,
             extracted_text,
+            positioned_text,
             geometry,
             images,
             warnings: page_warnings,
@@ -400,7 +436,7 @@ mod tests {
     };
     use std::fs;
 
-    fn build_test_pdf(path: &Path, include_text: bool, include_image: bool) {
+    fn build_test_pdf(path: &Path, include_text: bool, include_image: bool, rotation: i64) {
         let mut document = Document::with_version("1.5");
         let pages_id = document.new_object_id();
 
@@ -475,7 +511,7 @@ mod tests {
             "Count" => 1,
             "Resources" => resources_id,
             "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
-            "Rotate" => 90,
+            "Rotate" => rotation,
         };
         document.objects.insert(pages_id, Object::Dictionary(pages));
 
@@ -497,7 +533,7 @@ mod tests {
     #[test]
     fn extracts_selectable_text_and_inherited_page_geometry() {
         let path = temporary_pdf("digital");
-        build_test_pdf(&path, true, false);
+        build_test_pdf(&path, true, false, 90);
 
         let mut captured_text = String::new();
         let summary = inspect_pdf(&path, |page| {
@@ -519,7 +555,7 @@ mod tests {
     #[test]
     fn identifies_an_image_only_page_as_an_ocr_candidate() {
         let path = temporary_pdf("image-only");
-        build_test_pdf(&path, false, true);
+        build_test_pdf(&path, false, true, 90);
 
         let summary = inspect_pdf(&path, |page| {
             assert_eq!(page.content_kind, PageContentKind::ImageBasedCandidate);
@@ -536,7 +572,7 @@ mod tests {
     #[test]
     fn identifies_a_page_with_text_and_an_image_as_mixed() {
         let path = temporary_pdf("mixed");
-        build_test_pdf(&path, true, true);
+        build_test_pdf(&path, true, true, 90);
 
         let summary = inspect_pdf(&path, |page| {
             assert_eq!(page.content_kind, PageContentKind::MixedContent);
@@ -554,4 +590,42 @@ mod tests {
         let result = inspect_pdf(&path, |_| Ok(()));
         assert!(result.is_err());
     }
+    #[test]
+    fn extracts_pdf_text_line_origin_when_page_uses_supported_geometry() {
+        let path = temporary_pdf("positioned");
+        build_test_pdf(&path, true, false, 0);
+
+        let mut positioned = None;
+        let summary = inspect_pdf(&path, |page| {
+            positioned = page.positioned_text;
+            Ok(())
+        }).unwrap();
+
+        let lines = positioned.expect("supported horizontal text should have positions");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello PDF");
+        assert_eq!(lines[0].x, 72.0);
+        assert_eq!(lines[0].y, 720.0);
+        assert_eq!(lines[0].font_size_points, 12.0);
+        assert!(summary.warnings.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rotated_page_keeps_text_fallback_without_claiming_positions() {
+        let path = temporary_pdf("rotated-position-fallback");
+        build_test_pdf(&path, true, false, 90);
+
+        let mut captured = None;
+        inspect_pdf(&path, |page| {
+            assert!(page.positioned_text.is_none());
+            assert!(page.warnings.iter().any(|warning| warning.contains("rotated PDF pages")));
+            captured = page.extracted_text;
+            Ok(())
+        }).unwrap();
+
+        assert!(captured.unwrap_or_default().contains("Hello PDF"));
+        fs::remove_file(path).unwrap();
+    }
+
 }

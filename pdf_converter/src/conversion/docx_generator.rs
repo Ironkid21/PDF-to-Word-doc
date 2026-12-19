@@ -780,6 +780,7 @@ mod tests {
             page_number: 1,
             content_kind: PageContentKind::DigitalText,
             extracted_text: None,
+            positioned_text: None,
             geometry: PageGeometry {
                 media_box: Some([0.0, 0.0, 612.0, 792.0]),
                 crop_box: Some([0.0, 0.0, 612.0, 792.0]),

@@ -192,10 +192,9 @@ pub struct PageLayoutModel {
 impl PageLayoutModel {
     /// Creates the first-pass page model from the PDF reader result.
     ///
-    /// lopdf text extraction currently supplies page text without glyph
-    /// coordinates or character-level font spans. Those properties remain
-    /// explicitly unknown here; later positioned-text extraction can populate
-    /// them without changing the downstream document generators.
+    /// Supported PDF text operators now provide line-origin anchors and font
+    /// height. Glyph widths, character-level styles and unsupported transforms
+    /// remain unknown rather than being estimated as measured geometry.
     pub fn from_extracted_page(page: ExtractedPage) -> Self {
         let mut model = Self {
             page_number: page.page_number,
@@ -210,8 +209,13 @@ impl PageLayoutModel {
             next_image_id: 1,
         };
 
-        if let Some(text) = page.extracted_text {
-            model.add_pdf_text(&text);
+        match page.positioned_text {
+            Some(lines) if !lines.is_empty() => model.add_positioned_pdf_text(&lines),
+            _ => {
+                if let Some(text) = page.extracted_text {
+                    model.add_pdf_text(&text);
+                }
+            }
         }
 
         for image in page.images {
@@ -252,6 +256,48 @@ impl PageLayoutModel {
                     style: TextStyle::default(),
                 }],
                 bounds: None,
+                reading_order,
+                column_index: None,
+                confidence: None,
+            });
+            self.next_block_id = self.next_block_id.saturating_add(1);
+        }
+    }
+
+    /// Adds selectable PDF text with line-origin anchors in PDF user space.
+    ///
+    /// The current extraction phase knows each line's baseline origin and font
+    /// height, but not trustworthy glyph widths. A zero-width anchor is used
+    /// intentionally: downstream code can use its x/y location without treating
+    /// an estimated text width as measured geometry.
+    fn add_positioned_pdf_text(
+        &mut self,
+        lines: &[crate::engine::positioned_text::PositionedTextLine],
+    ) {
+        for line in lines {
+            if line.text.is_empty() {
+                continue;
+            }
+            let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            let height = f64::from(line.font_size_points.max(0.0));
+            self.text_blocks.push(TextBlock {
+                block_id: self.next_block_id,
+                kind: TextBlockKind::Unknown,
+                origin: TextOrigin::PdfTextLayer,
+                spans: vec![TextSpan {
+                    text: line.text.clone(),
+                    style: TextStyle {
+                        font_size_points: Some(line.font_size_points),
+                        ..TextStyle::default()
+                    },
+                }],
+                bounds: Some(LayoutRect {
+                    x: line.x,
+                    y: line.y - height,
+                    width: 0.0,
+                    height,
+                    coordinate_space: CoordinateSpace::PdfPoints,
+                }),
                 reading_order,
                 column_index: None,
                 confidence: None,
@@ -582,6 +628,7 @@ mod tests {
             page_number: 1,
             content_kind: kind,
             extracted_text: text.map(str::to_string),
+            positioned_text: None,
             geometry: PageGeometry {
                 media_box: Some([0.0, 0.0, 595.0, 842.0]),
                 crop_box: Some([0.0, 0.0, 595.0, 842.0]),
@@ -820,4 +867,27 @@ mod tests {
         assert_eq!(model.metadata.source_file_name, "sample.pdf");
         assert_eq!(model.metadata.page_count, 4);
     }
+    #[test]
+    fn uses_pdf_line_anchors_and_font_size_when_available() {
+        let mut source = pdf_page(None, PageContentKind::DigitalText);
+        source.positioned_text = Some(vec![
+            crate::engine::positioned_text::PositionedTextLine {
+                text: "Positioned source".to_string(),
+                x: 72.0,
+                y: 720.0,
+                font_size_points: 12.0,
+            },
+        ]);
+
+        let page = PageLayoutModel::from_extracted_page(source);
+        assert_eq!(page.text_blocks.len(), 1);
+        let block = &page.text_blocks[0];
+        assert_eq!(block.plain_text(), "Positioned source");
+        assert_eq!(block.bounds.unwrap().coordinate_space, CoordinateSpace::PdfPoints);
+        assert_eq!(block.bounds.unwrap().x, 72.0);
+        assert_eq!(block.bounds.unwrap().y, 708.0);
+        assert_eq!(block.bounds.unwrap().width, 0.0);
+        assert_eq!(block.spans[0].style.font_size_points, Some(12.0));
+    }
+
 }

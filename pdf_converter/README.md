@@ -16,6 +16,7 @@ Implemented foundation and engine components:
 - Safe ZIP extraction with path/link checks, disk-space checks, damaged nested-archive handling, traditional ZIP and AES password prompts, retry, skip and cancel flows.
 - SHA-256 duplicate detection across discovered PDFs.
 - First-pass PDF inspection with lopdf: selectable-text extraction page by page, inherited MediaBox/CropBox/rotation, embedded image XObject inventory and digital/image-based/mixed/uncertain page classification.
+- Conservative position-aware PDF text extraction for supported horizontal text operators, using lopdf's font encodings/ToUnicode maps and retaining line-origin anchors plus font height in PDF user space. The positioned text is accepted only when its decoded content matches the standard extractor; otherwise the established text-only fallback is retained.
 - Optional PDFium renderer that binds to a user-selected native DLL, rasterizes selected pages one at a time and does not download or install native libraries.
 - Tesseract adapter that detects an existing installation, inventories installed language packs and returns OCR text and word boxes from TSV output. No automatic downloads or installations.
 - Candidate-page OCR pipeline that targets image-based, mixed and uncertain pages while skipping pages confidently identified as digital-text-only.
@@ -43,7 +44,7 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 ## Not implemented yet
 
 - The standalone Processing/Results flow uses an in-process FIFO worker thread. It does not survive application exit, and the local worker rejects LAN mode rather than falling back to standalone.
-- PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
+- Character/glyph-level coordinates and font/colour extraction, measured text widths, rotated-page coordinate mapping and precise element positioning. Current positioned text records line-origin anchors only; unsupported transforms and rotated pages deliberately use the standard text-only fallback.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.

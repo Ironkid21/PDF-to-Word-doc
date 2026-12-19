@@ -1,0 +1,251 @@
+//! Conservative extraction of selectable PDF text with line-origin geometry.
+//!
+//! This module deliberately records line anchors rather than inventing glyph
+//! widths. It uses lopdf's own font encodings (including ToUnicode CMaps) so
+//! decoded source text follows the same rules as lopdf's text extractor.
+//! Unsupported text operators or non-horizontal text matrices cause the caller
+//! to retain the established text-only fallback instead of emitting guessed
+//! geometry.
+
+use anyhow::{anyhow, Context, Result};
+use lopdf::{content::Content, Document, Encoding, Object, ObjectId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionedTextLine {
+    pub text: String,
+    /// PDF user-space coordinates, measured from the page's bottom-left origin.
+    pub x: f64,
+    /// Baseline origin in PDF user space.
+    pub y: f64,
+    /// Effective font height in PDF points.
+    pub font_size_points: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextState {
+    matrix: [f64; 6],
+    font_size: f64,
+    leading: f64,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0 }
+    }
+}
+
+impl TextState {
+    fn translate(&mut self, tx: f64, ty: f64) {
+        let [a, b, c, d, e, f] = self.matrix;
+        self.matrix[4] = tx * a + ty * c + e;
+        self.matrix[5] = tx * b + ty * d + f;
+    }
+
+    fn line_height(&self) -> f64 {
+        self.font_size * self.matrix[2].hypot(self.matrix[3])
+    }
+
+    fn horizontal_baseline(&self) -> bool {
+        let [a, b, c, d, _, _] = self.matrix;
+        a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()
+            && b.abs() <= 1e-6 && c.abs() <= 1e-6
+            && a.abs() > 1e-9 && d.abs() > 1e-9
+    }
+}
+
+fn floats<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
+    if operands.len() != N { return None; }
+    let mut values = [0.0; N];
+    for (value, operand) in values.iter_mut().zip(operands) {
+        *value = operand.as_float_f64().ok()?;
+    }
+    Some(values)
+}
+
+fn append_decoded(
+    output: &mut String,
+    encoding: &Encoding<'_>,
+    operands: &[Object],
+) -> Result<()> {
+    for operand in operands {
+        match operand {
+            Object::String(bytes, _) => encoding.write_to_string(bytes, output)?,
+            Object::Array(items) => append_decoded(output, encoding, items)?,
+            Object::Integer(_) | Object::Real(_) => {}
+            _ => return Err(anyhow!("Unsupported operand in PDF text-showing operator")),
+        }
+    }
+    Ok(())
+}
+
+/// Extracts decoded text and its line origin for a single page.
+///
+/// The function is intentionally all-or-nothing: if a page uses an unsupported
+/// font/operator or rotated text matrix, it returns an error so the caller can
+/// keep lopdf's established text-only result without mixing partial geometry.
+pub fn extract_positioned_text(
+    document: &Document,
+    page_id: ObjectId,
+    max_decompressed_bytes: usize,
+) -> Result<Vec<PositionedTextLine>> {
+    let fonts = document.get_page_fonts(page_id)
+        .context("Could not resolve PDF page fonts for positioned extraction")?;
+    let mut encodings: BTreeMap<Vec<u8>, Encoding<'_>> = BTreeMap::new();
+    for (name, font) in fonts {
+        let encoding = font.get_font_encoding_with_limit(document, max_decompressed_bytes)
+            .with_context(|| format!("Could not decode PDF font '{}'", String::from_utf8_lossy(&name)))?;
+        encodings.insert(name, encoding);
+    }
+
+    let content_bytes = document.get_page_content_with_limit(page_id, max_decompressed_bytes)
+        .context("Could not read bounded PDF page content")?;
+    let content = Content::decode(&content_bytes)
+        .context("Could not decode PDF page content operators")?;
+
+    let mut state = TextState::default();
+    let mut active_encoding: Option<&Encoding<'_>> = None;
+    let mut lines = Vec::new();
+    let mut current_text = String::new();
+    let mut in_text_object = false;
+    let mut current_origin: Option<(f64, f64)> = None;
+
+    let finish_line = |text: &mut String,
+                       origin: &mut Option<(f64, f64)>,
+                       lines: &mut Vec<PositionedTextLine>,
+                       state: TextState| {
+        if !text.is_empty() {
+            if let Some((x, y)) = *origin {
+                lines.push(PositionedTextLine {
+                    text: std::mem::take(text),
+                    x,
+                    y,
+                    font_size_points: state.line_height().max(state.font_size).max(0.0) as f32,
+                });
+            } else {
+                text.clear();
+            }
+        }
+        *origin = None;
+    };
+
+    for operation in &content.operations {
+        match operation.operator.as_ref() {
+            "BT" => {
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                state = TextState::default();
+                current_origin = None;
+                in_text_object = true;
+            }
+            "ET" => {
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                in_text_object = false;
+            }
+            "Tf" => {
+                let font_name = operation.operands.first()
+                    .ok_or_else(|| anyhow!("PDF Tf operator is missing its font name"))?
+                    .as_name()
+                    .context("PDF Tf font name is malformed")?;
+                state.font_size = operation.operands.get(1)
+                    .ok_or_else(|| anyhow!("PDF Tf operator is missing its font size"))?
+                    .as_float_f64()
+                    .context("PDF Tf font size is malformed")?;
+                active_encoding = Some(encodings.get(font_name)
+                    .ok_or_else(|| anyhow!("PDF text uses an unresolved font encoding"))?);
+            }
+            "TL" => {
+                state.leading = operation.operands.first()
+                    .ok_or_else(|| anyhow!("PDF TL operator is missing its leading"))?
+                    .as_float_f64()?;
+            }
+            "Tm" => {
+                let matrix = floats::<6>(&operation.operands)
+                    .ok_or_else(|| anyhow!("PDF Tm operator has invalid operands"))?;
+                if !state.horizontal_baseline() && !current_text.is_empty() {
+                    return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
+                }
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                state.matrix = matrix;
+            }
+            "Td" | "TD" => {
+                let [tx, ty] = floats::<2>(&operation.operands)
+                    .ok_or_else(|| anyhow!("PDF Td/TD operator has invalid operands"))?;
+                if operation.operator == "TD" { state.leading = -ty; }
+                state.translate(tx, ty);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+            }
+            "T*" => {
+                state.translate(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+            }
+            "Tj" | "TJ" => {
+                let encoding = active_encoding
+                    .ok_or_else(|| anyhow!("PDF text is shown before a supported Tf font selection"))?;
+                if !state.horizontal_baseline() {
+                    return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
+                }
+                if current_origin.is_none() {
+                    current_origin = Some((state.matrix[4], state.matrix[5]));
+                }
+                append_decoded(&mut current_text, encoding, &operation.operands)?;
+            }
+            "'" => {
+                state.translate(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                let encoding = active_encoding
+                    .ok_or_else(|| anyhow!("PDF quote operator has no active font encoding"))?;
+                current_origin = Some((state.matrix[4], state.matrix[5]));
+                append_decoded(&mut current_text, encoding, &operation.operands)?;
+            }
+            "\"" => {
+                state.translate(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                let encoding = active_encoding
+                    .ok_or_else(|| anyhow!("PDF double-quote operator has no active font encoding"))?;
+                let string = operation.operands.get(2)
+                    .ok_or_else(|| anyhow!("PDF double-quote operator is missing its string"))?;
+                current_origin = Some((state.matrix[4], state.matrix[5]));
+                append_decoded(&mut current_text, encoding, std::slice::from_ref(string))?;
+            }
+            // Graphics-state transforms, text rise, horizontal scaling and
+            // character/word spacing alter glyph placement. Do not claim exact
+            // positions when they are present until they are modelled.
+            "cm" | "q" | "Q" | "Ts" if in_text_object => {
+                return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
+            }
+            "cm" | "q" | "Q" | "Ts" => {}
+            // These operators change glyph advance, not the line-origin anchor
+            // recorded here. Glyph-level widths are deliberately not emitted.
+            "Tz" | "Tc" | "Tw" => {}
+            _ => {}
+        }
+    }
+    finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_state_translation_respects_text_matrix() {
+        let mut state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 12.0, 40.0], ..TextState::default() };
+        state.translate(8.0, -5.0);
+        assert_eq!(state.matrix[4], 20.0);
+        assert_eq!(state.matrix[5], 35.0);
+    }
+
+    #[test]
+    fn text_state_rejects_rotated_or_skewed_baselines() {
+        let state = TextState { matrix: [0.0, 1.0, -1.0, 0.0, 10.0, 20.0], ..TextState::default() };
+        assert!(!state.horizontal_baseline());
+    }
+
+    #[test]
+    fn text_state_accepts_horizontal_baselines() {
+        let state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0], ..TextState::default() };
+        assert!(state.horizontal_baseline());
+    }
+}
