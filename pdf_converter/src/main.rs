@@ -11,6 +11,14 @@ mod conversion;
 
 fn main() -> eframe::Result<()> {
     infrastructure::logging::init();
+    if std::env::args().any(|argument| argument == "--worker") {
+        if let Err(error) = worker::run_worker_process() {
+            eprintln!("Worker process failed: {error:#}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PDF Converter")
