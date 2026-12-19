@@ -103,7 +103,7 @@ pub fn generate_bilingual_table_docx(
     write_docx(document, output_path)?;
     report.table_count = 1;
     report
-        .paragraph_count = report.sentence_row_count.max(usize::from(sentences.is_empty()));
+        .paragraph_count = if sentences.is_empty() { 1 } else { report.sentence_row_count };
     Ok(report)
 }
 
