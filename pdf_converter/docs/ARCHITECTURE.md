@@ -11,7 +11,7 @@ One shared conversion engine serves both Standalone and LAN modes. GUI, orchestr
 5. Document model: coordinate-aware intermediate representation shared by both generators.
 6. Conversion: Color_Table and Color_Source generators, DOCX intermediate generation and legacy DOC export.
 7. Execution adapters: standalone executor and LAN host/client adapter.
-8. Worker: managed background process and local IPC.
+8. Worker: the standalone wizard currently uses an in-process FIFO thread and mpsc events; LAN host mode will require a separate managed worker process and local IPC.
 9. Storage: SQLite metadata/history and filesystem input/temp/output storage.
 
 ## Document Layout Model
@@ -24,4 +24,4 @@ Proposed Tokio + Axum + Rustls transport, mDNS/DNS-SD discovery with manual IP f
 Separate worker executable is preferred for LAN host mode. GUI communicates through local IPC. Worker persists queue state while the host computer remains running.
 
 ## Storage
-SQLite stores job metadata, statuses, history and references. Filesystem stores source files, extracted content, temporary artifacts and output documents. Passwords must not be persisted or logged.
+SQLite currently stores job metadata, statuses, per-file events and output references. The History UI deletes metadata without deleting generated outputs. Filesystem stores source files, extracted content, temporary artifacts and output documents. PDF contents, OCR text and passwords must not be persisted or logged.
