@@ -23,7 +23,7 @@ use crate::{
 use anyhow::{anyhow, Context, Result};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}, Arc},
     thread::{self, JoinHandle},
 };
 
@@ -56,12 +56,14 @@ pub enum WorkerEvent {
     Finished {
         outputs_created: usize,
         failed_operations: usize,
+        cancelled: bool,
     },
 }
 
 /// Receiver-side handle owned by the desktop app.
 pub struct WorkerHandle {
     receiver: Receiver<WorkerEvent>,
+    cancel_requested: Arc<AtomicBool>,
     _thread: JoinHandle<()>,
 }
 
@@ -89,19 +91,29 @@ impl WorkerHandle {
         }
 
         let (sender, receiver) = mpsc::channel();
+        let cancel_requested = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel_requested);
         let thread = thread::Builder::new()
             .name("pdf-converter-worker".to_string())
-            .spawn(move || run_worker(job_id, mode, items, methods, settings, sender))
+            .spawn(move || run_worker(job_id, mode, items, methods, settings, sender, worker_cancel))
             .context("Could not start the background conversion worker")?;
 
         Ok(Self {
             receiver,
+            cancel_requested,
             _thread: thread,
         })
     }
 
     pub fn try_recv(&self) -> std::result::Result<WorkerEvent, TryRecvError> {
         self.receiver.try_recv()
+    }
+
+    /// Requests cooperative cancellation. The worker stops at the next safe
+    /// checkpoint; an active PDF inspection, OCR page, or LibreOffice process
+    /// is allowed to finish before the request is honoured.
+    pub fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
     }
 }
 
@@ -112,6 +124,7 @@ fn run_worker(
     methods: Vec<ConversionMethod>,
     settings: AppSettings,
     sender: mpsc::Sender<WorkerEvent>,
+    cancel_requested: Arc<AtomicBool>,
 ) {
     let mut history = match JobHistoryStore::open_default() {
         Ok(mut store) => match store.create_job(&job_id, mode, &items, &methods) {
@@ -142,6 +155,7 @@ fn run_worker(
             let _ = sender.send(WorkerEvent::Finished {
                 outputs_created: 0,
                 failed_operations: items.len().saturating_mul(methods.len()),
+                cancelled: false,
             });
             return;
         }
@@ -164,6 +178,7 @@ fn run_worker(
         let _ = sender.send(WorkerEvent::Finished {
             outputs_created: 0,
             failed_operations,
+            cancelled: false,
         });
         return;
     }
@@ -179,6 +194,9 @@ fn run_worker(
     let mut failed_operations = 0usize;
 
     for (file_index, item) in items.iter().enumerate() {
+        if cancel_requested.load(Ordering::Acquire) {
+            break;
+        }
         let one_based_file_index = file_index + 1;
         let _ = sender.send(WorkerEvent::FileStarted {
             file_index: one_based_file_index,
@@ -359,6 +377,9 @@ fn run_worker(
         }
 
         for method in &methods {
+            if cancel_requested.load(Ordering::Acquire) {
+                break;
+            }
             let method_directory = method_output_directory(
                 &settings.output_directory,
                 &job_id,
@@ -463,16 +484,28 @@ fn run_worker(
         );
     }
 
-    finish_history(
-        &sender,
-        &mut history,
-        &job_id,
-        outputs_created,
-        failed_operations,
-    );
+    let cancelled = cancel_requested.load(Ordering::Acquire);
+    if cancelled {
+        let message = "Cancellation requested; the worker stopped at a safe checkpoint.";
+        record_history_event(&sender, &mut history, &job_id, None, "cancelled", None, message);
+        if let Some(store) = history.as_mut() {
+            if let Err(error) = store.cancel_job(&job_id, outputs_created, failed_operations) {
+                send_history_warning(&sender, format!("Could not mark job as cancelled in history: {error:#}"));
+            }
+        }
+    } else {
+        finish_history(
+            &sender,
+            &mut history,
+            &job_id,
+            outputs_created,
+            failed_operations,
+        );
+    }
     let _ = sender.send(WorkerEvent::Finished {
         outputs_created,
         failed_operations,
+        cancelled,
     });
 }
 
