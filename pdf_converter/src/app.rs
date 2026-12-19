@@ -178,6 +178,11 @@ impl PdfConverterApp {
             self.status = "Select at least one conversion method.".into();
             return;
         }
+        if self.settings_output_directory.trim().is_empty() {
+            self.status = "Choose an output folder in Settings before starting conversion.".into();
+            self.settings_open = true;
+            return;
+        }
 
         let discovery = crate::intake::selection::discover_pdfs(
             &self.selected_items,
