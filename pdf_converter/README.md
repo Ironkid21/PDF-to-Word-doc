@@ -41,14 +41,14 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 
 ## Not implemented yet
 
-- The standalone Processing/Results flow is connected to an in-process background thread. The worker is not yet an independent process and does not survive application exit. LAN mode is not implemented; selecting it produces an explicit worker error instead of local fallback.
-- The standalone Processing/Results flow invokes the unified output API through an in-process worker thread. Each file is inspected, OCR is run for candidate pages when configured, and the selected method(s) create final legacy .doc outputs through the configured LibreOffice executable.
+- The standalone Processing/Results flow uses an in-process FIFO worker thread. It does not survive application exit, and the local worker rejects LAN mode rather than falling back to standalone.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
 - Persistent queue resume/recovery, independent worker process, cancellation/pause/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
+- Method-specific Bilingual Table and Word Conversion output subfolders are not implemented yet; outputs currently go into the configured output directory.
 - The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The in-process worker has no cancellation control and closing the app interrupts in-progress work.
 
 ## Prerequisites
