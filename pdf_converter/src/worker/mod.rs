@@ -242,7 +242,7 @@ fn run_worker(
             Err(error) => {
                 send_history_warning(
                     &sender,
-                    format!("Could not create the SQLite job-history record: {error:#}"),
+                    format!("Could not initialize the SQLite job-history record: {error:#}"),
                 );
                 None
             }
@@ -322,16 +322,34 @@ fn run_worker(
         }
         let one_based_file_index = file_index + 1;
         let completed_for_file = completed_checkpoints.get(file_index).cloned().unwrap_or_default();
-        let pending_methods = methods.iter().copied().filter(|method| {
+        let mut valid_completed_methods = Vec::new();
+        let mut pending_methods = Vec::new();
+        for method in methods.iter().copied() {
             let checkpoint_name = match method {
                 ConversionMethod::BilingualTable => "Color_Table",
                 ConversionMethod::WordConversion => "Color_Source",
             };
-            !completed_for_file.iter().any(|saved| saved == checkpoint_name)
-        }).collect::<Vec<_>>();
+            if completed_for_file.iter().any(|saved| saved == checkpoint_name) {
+                let checkpoint_valid = history.as_ref().and_then(|store| {
+                    store.completed_output_for_method(&job_id, one_based_file_index, method).ok().flatten()
+                }).is_some_and(|path| path.is_file());
+                if checkpoint_valid {
+                    valid_completed_methods.push(method);
+                } else {
+                    pending_methods.push(method);
+                    if let Some(store) = history.as_mut() {
+                        let _ = store.record_method_finished(
+                            &job_id, one_based_file_index, method, "Interrupted", None,
+                        );
+                    }
+                }
+            } else {
+                pending_methods.push(method);
+            }
+        }
         if pending_methods.is_empty() {
             completed_units += methods.len();
-            skipped_completed += methods.len();
+            skipped_completed += valid_completed_methods.len();
             send_status_progress(&sender, completed_units, total_units,
                 format!("Retained all completed outputs for {}", item.display_name));
             continue;
