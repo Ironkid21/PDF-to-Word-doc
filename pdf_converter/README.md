@@ -31,6 +31,7 @@ Implemented foundation and engine components:
 - Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
 - A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI. LAN mode is explicitly rejected by the local worker rather than silently running as standalone.
 - SQLite Job History stores job IDs, selected mode/methods, input filenames and paths, per-file status/events, output paths, warnings/errors and final counts. It does not store PDF contents, OCR text or passwords.
+- Generated Word files are organised under `Job_<job-id>/Bilingual Table` and/or `Job_<job-id>/Word Conversion`, depending on the selected methods. Existing files are never overwritten; collisions receive a numeric suffix.
 - The Job History window shows recent jobs and event details. Deleting a history record leaves generated Word files untouched. Startup recovery marks unfinished jobs from a prior app session as Interrupted, protected by a single-instance recovery lock.
 
 ## Important output distinction
