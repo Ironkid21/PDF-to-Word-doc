@@ -33,4 +33,7 @@ pub struct JobItem {
     pub display_name: String,
     pub sha256: Option<String>,
     pub source_kind: String,
+    /// Original ZIP path for members extracted into a temporary workspace.
+    #[serde(default)]
+    pub archive_path: Option<PathBuf>,
 }
