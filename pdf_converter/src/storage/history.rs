@@ -9,7 +9,7 @@ use crate::{
     core::models::AppMode,
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use rusqlite::{params, Connection, Transaction};
 use std::{
     env, fs,
@@ -529,7 +529,7 @@ fn method_name(method: ConversionMethod) -> &'static str {
 }
 
 fn now_rfc3339() -> String {
-    DateTime::<Utc>::from(Utc::now()).to_rfc3339()
+    Utc::now().to_rfc3339()
 }
 
 #[cfg(test)]
