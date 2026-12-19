@@ -13,10 +13,12 @@ This repository is the **initial application foundation**, not the completed con
 - Submission-item accounting: each selected PDF, folder or ZIP counts as one item toward the 30-item limit; only one ZIP is accepted per submission.
 - Recursive folder scanning that expands nested PDFs into the processing list without counting each discovered PDF as a separate selected item.
 - SHA-256 duplicate detection across discovered PDFs.
+- Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
+- ZIP safeguards for unsafe entry paths, symbolic links, damaged entries, password-protected entries, and low free disk space. Unsupported archive file types are skipped and reported.
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: ZIP/nested ZIP extraction (ZIP selection and validation are in place, but archive contents are not yet extracted), OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: password prompts and decryption for protected ZIP entries, OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
