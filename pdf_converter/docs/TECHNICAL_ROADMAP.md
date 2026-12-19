@@ -46,5 +46,5 @@
 - [x] Add storage APIs to reconstruct interrupted-job inputs/methods and retain completed output references that still exist.
 - [x] Reject resume metadata when original input paths are missing or refer to temporary ZIP extraction paths.
 - [x] Add a user-facing resume action for eligible jobs, restore saved non-secret settings, verify SHA-256 input identity, and skip completed outputs whose checkpoint remains valid.
-- [ ] Add ZIP reselect-and-rebuild resume support and bounded worker restart policy / explicit timeout handling.
+- [ ] Add ZIP reselect-and-rebuild resume support.
 - [ ] Add bounded worker restart policy and explicit timeout handling.
