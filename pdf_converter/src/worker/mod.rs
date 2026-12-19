@@ -269,7 +269,7 @@ fn run_worker(
             return;
         }
     };
-    let mut initial_completed_outputs = if resume {
+    let initial_completed_outputs = if resume {
         match history.as_ref() {
             Some(store) => {
                 let mut count = 0usize;
@@ -333,7 +333,7 @@ fn run_worker(
 
     let total_units = items.len().saturating_mul(methods.len()).max(1);
     let mut completed_units = 0usize;
-    let mut outputs_created = 0usize;
+    let mut outputs_created = initial_completed_outputs;
     let mut skipped_completed = 0usize;
     let completed_checkpoints = if resume {
         match history.as_ref() {
@@ -735,7 +735,7 @@ fn run_worker(
         }
     }
 
-    outputs_created += skipped_completed;
+    outputs_created = outputs_created.max(skipped_completed);
     let cancelled = cancel_requested.load(Ordering::Acquire);
     if cancelled {
         let message = "Cancellation requested; the worker stopped at a safe checkpoint.";
