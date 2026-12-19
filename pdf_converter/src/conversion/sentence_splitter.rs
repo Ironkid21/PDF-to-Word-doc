@@ -104,16 +104,31 @@ fn is_sentence_full_stop(characters: &[StyledChar], index: usize) -> bool {
     }
 
     let abbreviation = preceding_token(characters, index);
-    if is_abbreviation(&abbreviation) {
-        return false;
-    }
 
-    // Suppress a one-letter initial before a capitalized surname/name. Skip
-    // the whitespace after the initial before inspecting the next letter.
+    // Move past whitespace and closing punctuation to inspect the next word.
     let mut next_word = after;
     while next_word < characters.len() && characters[next_word].character.is_whitespace() {
         next_word += 1;
     }
+
+    if is_abbreviation(&abbreviation) {
+        // Country initials and introductory abbreviations can also occur at
+        // sentence ends. Treat them as terminal when followed by a capitalized
+        // next sentence (or when they are the final token in the text).
+        let can_end_sentence = matches!(
+            abbreviation.as_str(),
+            "u.s" | "u.k" | "u.n" | "e.g" | "i.e" | "etc"
+        );
+        let next_word_starts_sentence = next_word >= characters.len()
+            || characters
+                .get(next_word)
+                .is_some_and(|value| value.character.is_ascii_uppercase());
+        if !can_end_sentence || !next_word_starts_sentence {
+            return false;
+        }
+    }
+
+    // Suppress a one-letter initial before a capitalized surname/name.
     if abbreviation.len() == 1
         && abbreviation.chars().next().is_some_and(|character| character.is_ascii_alphabetic())
         && characters
