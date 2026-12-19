@@ -14,11 +14,13 @@ This repository is the **initial application foundation**, not the completed con
 - Recursive folder scanning that expands nested PDFs into the processing list without counting each discovered PDF as a separate selected item.
 - SHA-256 duplicate detection across discovered PDFs.
 - Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
-- ZIP safeguards for unsafe entry paths, symbolic links, damaged entries, password-protected entries, and low free disk space. Unsupported archive file types are skipped and reported.
+- ZIP safeguards for unsafe entry paths, symbolic links, damaged entries and low free disk space. Unsupported archive file types are skipped and reported.
+- ZIP password prompt and decryption for encrypted entries using traditional ZIP encryption and AES; wrong-password retry, skip-protected-archive and cancel actions.
+- Separate password prompts for protected nested ZIPs. Passwords are held temporarily in zeroizing memory buffers and are never saved to disk, job history or logs.
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: password prompts and decryption for protected ZIP entries, OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
