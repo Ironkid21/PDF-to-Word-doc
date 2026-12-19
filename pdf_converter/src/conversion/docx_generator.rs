@@ -944,7 +944,7 @@ mod tests {
         ).unwrap();
         let xml = String::from_utf8(xml).unwrap();
         // The first baseline is 100 PDF points below the page top.
-        assert!(xml.contains("<w:spacing w:before=\\"2000\\"/>"));
+        assert!(xml.contains(r#"<w:spacing w:before="2000"/>"#));
     }
 
     #[test]
