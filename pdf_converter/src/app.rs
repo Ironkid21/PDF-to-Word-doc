@@ -6,6 +6,7 @@ use crate::{
     gui::settings::SettingsAction,
     intake::archive_manager::{ArchivePasswordRequest, ArchivePasswords, SkippedArchives},
     storage::settings::AppSettings,
+    worker::{WorkerEvent, WorkerHandle},
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -39,6 +40,12 @@ pub struct PdfConverterApp {
     pdfium_renderer: Option<PdfiumRenderer>,
     tesseract_engine: Option<TesseractEngine>,
     legacy_doc_exporter: Option<LegacyDocExporter>,
+    worker: Option<WorkerHandle>,
+    worker_progress: f32,
+    output_paths: Vec<PathBuf>,
+    worker_messages: Vec<String>,
+    worker_output_count: usize,
+    worker_failure_count: usize,
 }
 
 impl PdfConverterApp {
@@ -143,6 +150,12 @@ impl PdfConverterApp {
             pdfium_renderer,
             tesseract_engine,
             legacy_doc_exporter,
+            worker: None,
+            worker_progress: 0.0,
+            output_paths: Vec::new(),
+            worker_messages: Vec::new(),
+            worker_output_count: 0,
+            worker_failure_count: 0,
         }
     }
 
@@ -163,6 +176,11 @@ impl PdfConverterApp {
         }
         if self.methods.is_empty() {
             self.status = "Select at least one conversion method.".into();
+            return;
+        }
+        if self.settings_output_directory.trim().is_empty() {
+            self.status = "Choose an output folder in Settings before starting conversion.".into();
+            self.settings_open = true;
             return;
         }
 
@@ -213,8 +231,140 @@ impl PdfConverterApp {
             )
         };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
-        self.status.push_str(" Conversion worker integration is pending.");
-        self.stage = Stage::Processing;
+        self.output_paths.clear();
+        self.worker_messages.clear();
+        self.worker_progress = 0.0;
+        self.worker_output_count = 0;
+        self.worker_failure_count = 0;
+
+        let mut worker_settings = self.settings.clone();
+        worker_settings.output_directory = PathBuf::from(self.settings_output_directory.trim());
+        worker_settings.pdfium_library_path = non_empty_path(&self.settings_pdfium_path);
+        worker_settings.tesseract_executable_path = non_empty_path(&self.settings_tesseract_path);
+        worker_settings.libreoffice_executable_path = non_empty_path(&self.settings_libreoffice_path);
+        worker_settings.ocr_languages = parse_language_codes(&self.settings_languages);
+
+        match WorkerHandle::spawn(self.items.clone(), self.methods.clone(), worker_settings) {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.status = format!(
+                    "Background worker started. Processing {} PDF file(s) in FIFO order.",
+                    self.items.len()
+                );
+                self.stage = Stage::Processing;
+            }
+            Err(error) => {
+                self.status = format!("Could not start the conversion worker: {error:#}");
+                self.stage = Stage::Methods;
+            }
+        }
+    }
+
+    fn poll_worker(&mut self) {
+        let mut events = Vec::new();
+        let mut worker_disconnected = false;
+        if let Some(worker) = self.worker.as_ref() {
+            loop {
+                match worker.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut finished = false;
+        for event in events {
+            match event {
+                WorkerEvent::FileStarted {
+                    file_index,
+                    file_count,
+                    input_name,
+                } => {
+                    self.status = format!(
+                        "Processing file {file_index} of {file_count}: {input_name}"
+                    );
+                }
+                WorkerEvent::Progress {
+                    completed_units,
+                    total_units,
+                    message,
+                } => {
+                    self.worker_progress = if total_units == 0 {
+                        0.0
+                    } else {
+                        (completed_units as f32 / total_units as f32).clamp(0.0, 1.0)
+                    };
+                    self.status = message;
+                }
+                WorkerEvent::OutputCreated {
+                    input_name,
+                    method,
+                    output_path,
+                } => {
+                    self.output_paths.push(output_path.clone());
+                    self.status = format!(
+                        "{} output created for {}: {}",
+                        method.label(),
+                        input_name,
+                        output_path.display()
+                    );
+                }
+                WorkerEvent::Warning {
+                    input_name,
+                    message,
+                } => {
+                    let summary = format!("{input_name}: {message}");
+                    self.worker_messages.push(summary.clone());
+                    self.status = summary;
+                }
+                WorkerEvent::Error {
+                    input_name,
+                    method,
+                    message,
+                } => {
+                    let prefix = match (input_name, method) {
+                        (Some(name), Some(method)) => format!("{} — {}: ", name, method.label()),
+                        (Some(name), None) => format!("{name}: "),
+                        (None, Some(method)) => format!("{}: ", method.label()),
+                        (None, None) => String::new(),
+                    };
+                    let summary = format!("{prefix}{message}");
+                    self.worker_messages.push(summary.clone());
+                    self.status = summary;
+                }
+                WorkerEvent::Finished {
+                    outputs_created,
+                    failed_operations,
+                } => {
+                    self.worker_output_count = outputs_created;
+                    self.worker_failure_count = failed_operations;
+                    finished = true;
+                }
+            }
+        }
+
+        if worker_disconnected && !finished {
+            self.worker_failure_count += 1;
+            self.worker_messages.push(
+                "The background worker stopped unexpectedly before reporting completion.".into()
+            );
+            finished = true;
+        }
+
+        if finished {
+            self.worker_progress = 1.0;
+            self.worker = None;
+            self.status = format!(
+                "Conversion finished: {} output file(s) created, {} failed operation(s).",
+                self.worker_output_count,
+                self.worker_failure_count
+            );
+            self.stage = Stage::Results;
+        }
     }
 
     fn submit_archive_password(&mut self, request: &ArchivePasswordRequest) {
@@ -255,6 +405,12 @@ impl PdfConverterApp {
         self.password_input.clear();
         self.methods.clear();
         self.job_id = None;
+        self.worker = None;
+        self.worker_progress = 0.0;
+        self.output_paths.clear();
+        self.worker_messages.clear();
+        self.worker_output_count = 0;
+        self.worker_failure_count = 0;
         self.mode = None;
         self.status = "Ready for a new run.".into();
         self.stage = Stage::Welcome;
@@ -500,6 +656,36 @@ impl PdfConverterApp {
     }
 }
 
+fn non_empty_path(value: &str) -> Option<PathBuf> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn parse_language_codes(value: &str) -> Vec<String> {
+    let languages = value
+        .split(',')
+        .map(str::trim)
+        .filter(|language| {
+            !language.is_empty()
+                && language.len() <= 16
+                && language.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                })
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+    if languages.is_empty() {
+        vec!["eng".to_string()]
+    } else {
+        languages
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasswordPromptAction {
     None,
@@ -510,6 +696,7 @@ enum PasswordPromptAction {
 
 impl eframe::App for PdfConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker();
         gui::theme::apply(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -547,12 +734,25 @@ impl eframe::App for PdfConverterApp {
                     }
                 }
                 Stage::Processing => {
-                    if gui::processing::show(ui, &self.items, &self.methods, &self.status) {
-                        next_stage = Some(Stage::Results);
-                    }
+                    let _ = gui::processing::show(
+                        ui,
+                        &self.items,
+                        &self.methods,
+                        &self.status,
+                        self.worker_progress,
+                    );
                 }
                 Stage::Results => {
-                    if gui::results::show(ui, &self.job_id, &self.items, &self.methods) {
+                    if gui::results::show(
+                        ui,
+                        &self.job_id,
+                        &self.items,
+                        &self.methods,
+                        &self.output_paths,
+                        &self.worker_messages,
+                        self.worker_output_count,
+                        self.worker_failure_count,
+                    ) {
                         self.start_new_run();
                     }
                 }

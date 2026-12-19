@@ -15,15 +15,15 @@
 - Async/network candidates: Tokio, Axum, Rustls.
 - Discovery candidate: mDNS/DNS-SD with manual IP fallback.
 - Logging: tracing.
-- Legacy DOC export: implemented as a callable LibreOffice-backed module using the Writer filter named MS Word 97. The executable is selected/detected in Settings, conversion uses a unique headless user profile and temporary workspace, output is accepted only when OLE Compound File header fields are valid, and existing files are not overwritten. A unified method-to-output API now invokes Color_Table/Color_Source DOCX generation followed by DOC export and cleans the intermediate workspace. A live conversion/Word round-trip acceptance test is still outstanding. The application does not download or install LibreOffice.
+- Legacy DOC export: implemented as a callable LibreOffice-backed module using the Writer filter named MS Word 97. The executable is selected/detected in Settings, conversion uses a unique headless user profile and temporary workspace, output is accepted only when OLE Compound File header fields are valid, and existing files are not overwritten. The method-to-output API is now called by the standalone FIFO background worker for Color_Table and Color_Source. A live conversion/Word round-trip acceptance test is still outstanding. The application does not download or install LibreOffice.
 
 ## Validation gates
 
 1. PDF extraction: page text, page geometry and image inventory are present; next validate glyph coordinates, fonts, colours, vector objects, rotated-page mapping and reading order.
 2. OCR: Tesseract adapter and page renderer are connected; next validate real scanned/mixed multilingual PDFs, image-text deduplication and 8 GB memory behaviour.
 3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present; next validate output with Microsoft Word/LibreOffice, bounded memory on dense pages, tables, styles, images and page sections.
-4. DOCX-to-DOC: the LibreOffice-backed exporter and unified method-to-output API exist; header checks reject invalid/renamed DOCX packages. Next connect the API to the production job worker, validate on Windows with an existing LibreOffice installation and representative PDFs, then confirm opening/round-trip in Microsoft Word.
-5. Worker: processing must continue after the LAN Host GUI exits.
+4. DOCX-to-DOC: the LibreOffice-backed exporter and unified method-to-output API are connected to the standalone in-process worker; header checks reject invalid/renamed DOCX packages. Next validate on Windows with an existing LibreOffice installation and representative PDFs, then confirm opening/round-trip in Microsoft Word.
+5. Worker: the standalone wizard now uses an in-process FIFO background thread and reports progress/results/errors. Next separate it into an independent process that survives GUI exit, add cancellation/timeout/retry and persistent queue/history.
 6. LAN: discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour.
 
 ## Development phases

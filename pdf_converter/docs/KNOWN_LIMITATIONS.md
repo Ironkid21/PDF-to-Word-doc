@@ -34,7 +34,7 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 ## Not implemented or not yet production-ready
 
 - The generators create intermediate DOCX packages. A separate legacy exporter now invokes an existing LibreOffice installation with the Word 97–2003 Writer filter to produce binary .doc output. The exporter checks the OLE Compound File signature and size, but it does not yet parse the internal Word binary streams or perform a real-world Word round-trip acceptance test.
-- A unified output API now connects the selected Color_Table/Color_Source generator to the legacy DOC exporter and removes the temporary DOCX workspace after export. It is not yet connected to the Processing/Results UI or the real job queue. The Settings UI can select/detect LibreOffice, but the production app job does not yet call the output API.
+- A unified output API connects the selected Color_Table/Color_Source generator to the legacy DOC exporter and removes the temporary DOCX workspace after export. The standalone Processing/Results flow now calls this API through an in-process FIFO worker thread. The worker is not an independent process and will not survive application exit.
 - The DOCX writer now streams the ZIP package and document XML page by page, but Color_Table currently materializes one page's text spans and sentence list while splitting. An unusually dense page can still create a temporary memory spike; a character-by-character sentence writer would reduce this further.
 - Legacy DOC validation currently checks the OLE Compound File signature and minimum header size. This rejects a renamed DOCX ZIP, but it is not a full Compound File Binary parser and does not prove that all Word-specific internal streams are intact.
 - The current first-pass lopdf text extraction does not provide glyph coordinates, per-character fonts/colours or accurate paragraph and column geometry.
@@ -45,9 +45,9 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - Multi-column reading order, vector graphics/text, headers/footers, logos, backgrounds, watermarks, page decorations and high-fidelity visual positioning are not implemented.
 - Automatic page-level language detection and the UI permission flow for installing missing OCR language packs are not implemented. No resources are downloaded or installed automatically.
 - Password-protected PDF user prompts are not implemented.
-- Processing screen does not yet execute the full job; Results screen does not yet show final DOC files.
-- Cancellation execution, retry handling, SQLite Job History, persistent queue, output cleanup and the independent background worker are not yet implemented.
-- LibreOffice conversion currently runs as a synchronous child process without an application-level timeout/cancellation token. The production worker should execute it off the GUI thread and provide timeout/cancellation handling.
+- The standalone Processing/Results screens now display worker progress, output paths and warnings/errors. LAN mode still has no host/client execution path.
+- Cancellation execution, retry handling, SQLite Job History, persistent queue recovery and independent worker-process lifecycle are not implemented. The in-process thread has no pause/cancel/timeout control; closing the application ends the process and interrupts in-progress work.
+- LibreOffice conversion runs as a synchronous child process within the worker thread, so it does not block the GUI. It still has no application-level timeout or cancellation token.
 - LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented.
 
 ## Validation status
