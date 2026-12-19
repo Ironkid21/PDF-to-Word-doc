@@ -7,6 +7,7 @@
 use crate::{
     core::models::{ConversionMethod, JobItem},
     core::models::AppMode,
+    intake::archive_manager::{extract_zip_tree, ArchiveExtractionOutcome, ArchivePasswords, SkippedArchives},
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -45,7 +46,7 @@ pub struct JobHistoryEvent {
 }
 
 /// Reconstructed inputs and methods for a previously interrupted job.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResumeJobData {
     pub job_id: String,
     pub mode: AppMode,
@@ -53,6 +54,8 @@ pub struct ResumeJobData {
     pub methods: Vec<ConversionMethod>,
     pub completed: Vec<CompletedMethodOutput>,
     pub settings: crate::storage::settings::AppSettings,
+    /// Keeps re-extracted ZIP members alive for the resumed worker.
+    pub archive_workspace: Option<tempfile::TempDir>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +171,9 @@ impl JobHistoryStore {
             // Do not persist that ephemeral path as though it were a reusable
             // source path in history.
             let input_path = if item.source_kind.eq_ignore_ascii_case("ZIP") {
-                "(extracted from selected ZIP; temporary path not retained)".to_string()
+                item.archive_path.as_deref()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_default()
             } else {
                 item.path.to_string_lossy().to_string()
             };
@@ -322,9 +327,8 @@ impl JobHistoryStore {
         Ok(())
     }
 
-    /// Rebuilds a resumable job only when all original inputs still exist.
-    /// ZIP jobs are deliberately rejected because their extracted members are
-    /// temporary and cannot be reconstructed from history alone.
+    /// Rebuilds a resumable job from original PDFs and ZIP archives.
+    /// ZIP members are re-extracted and verified against their saved names and hashes.
     pub fn load_resume_data(&self, job_id: &str) -> Result<ResumeJobData> {
         let (mode, status, settings_json): (String, String, String) = self.connection.query_row(
             "SELECT mode, status, settings_json FROM jobs WHERE job_id = ?1",
@@ -349,15 +353,54 @@ impl JobHistoryStore {
                 path: PathBuf::from(row.get::<_, String>(1)?),
                 source_kind: row.get(2)?,
                 sha256: row.get(3)?,
+                archive_path: None,
             })
         })?;
         let items = item_rows.collect::<std::result::Result<Vec<_>, _>>()?;
         if items.is_empty() { anyhow::bail!("This job has no saved input files."); }
-        if items.iter().any(|item| item.source_kind.eq_ignore_ascii_case("ZIP")
-            || !item.path.is_file()) {
-            anyhow::bail!("One or more original inputs are unavailable. ZIP jobs must be selected again from the original archive.");
+        let mut archive_workspace = None;
+        let zip_items = items.iter().filter(|item| item.source_kind.eq_ignore_ascii_case("ZIP")).count();
+        if zip_items > 0 {
+            let archive_path = items.iter()
+                .find(|item| item.source_kind.eq_ignore_ascii_case("ZIP"))
+                .map(|item| item.path.clone())
+                .ok_or_else(|| anyhow::anyhow!("ZIP archive path is missing from job history"))?;
+            if !archive_path.is_file() {
+                anyhow::bail!("The original ZIP archive is missing: {}. Restore it to that location before resuming.", archive_path.display());
+            }
+            if items.iter().filter(|item| item.source_kind.eq_ignore_ascii_case("ZIP"))
+                .any(|item| item.path != archive_path) {
+                anyhow::bail!("This job contains inconsistent ZIP archive references and cannot be resumed safely.");
+            }
+            let extraction = extract_zip_tree(&archive_path, &ArchivePasswords::new(), &SkippedArchives::new())
+                .context("Could not re-open the original ZIP archive")?;
+            let extraction = match extraction {
+                ArchiveExtractionOutcome::Complete(value) => value,
+                ArchiveExtractionOutcome::PasswordRequired(request) => {
+                    anyhow::bail!("The original ZIP archive requires a password to resume (protected item: {}). Re-submit the archive and enter its password to rebuild this job.", request.entry_name);
+                }
+            };
+            if extraction.pdfs.len() != zip_items {
+                anyhow::bail!("The ZIP archive contents no longer match the saved job (PDF count changed). Resume was stopped to protect existing checkpoints.");
+            }
+            let mut extracted = extraction.pdfs.iter();
+            for item in items.iter_mut().filter(|item| item.source_kind.eq_ignore_ascii_case("ZIP")) {
+                let member = extracted.next().expect("ZIP member count checked");
+                if member.display_name != item.display_name {
+                    anyhow::bail!("The ZIP archive member order or names have changed. Resume was stopped to avoid applying checkpoints to the wrong PDF.");
+                }
+                let actual = sha256_file(&member.path)?;
+                if !item.sha256.as_deref().is_some_and(|expected| actual.eq_ignore_ascii_case(expected)) {
+                    anyhow::bail!("The ZIP member '{}' has changed since the original job. Resume was stopped.", item.display_name);
+                }
+                item.path = member.path.clone();
+            }
+            archive_workspace = Some(extraction.workspace);
         }
-        for item in &items {
+        for item in items.iter().filter(|item| !item.source_kind.eq_ignore_ascii_case("ZIP")) {
+            if !item.path.is_file() {
+                anyhow::bail!("Original input '{}' is unavailable: {}", item.display_name, item.path.display());
+            }
             if let Some(expected) = item.sha256.as_deref() {
                 let actual = sha256_file(&item.path)?;
                 if !actual.eq_ignore_ascii_case(expected) {
@@ -406,7 +449,7 @@ impl JobHistoryStore {
                 }
             }
         }
-        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed, settings })
+        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed, settings, archive_workspace })
     }
 
     /// Reopens an eligible history job while preserving its original inputs,
