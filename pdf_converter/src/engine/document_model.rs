@@ -210,7 +210,10 @@ impl PageLayoutModel {
         };
 
         match page.positioned_text {
-            Some(lines) if !lines.is_empty() => model.add_positioned_pdf_text(&lines),
+            Some(lines) if !lines.is_empty() => {
+                model.add_positioned_pdf_text(&lines);
+                crate::engine::layout_reconstruction::reconstruct_positioned_pdf_layout(&mut model);
+            },
             _ => {
                 if let Some(text) = page.extracted_text {
                     model.add_pdf_text(&text);
