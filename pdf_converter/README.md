@@ -40,14 +40,14 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 ## Not implemented yet
 
 - The standalone Processing/Results flow is now connected to an in-process background thread. The worker is not yet an independent process and does not survive application exit.
-- The DOCX-to-DOC exporter and unified method-to-output API are implemented, and LibreOffice Settings integration is present, but the API is not yet invoked by the Processing UI or a production background job.
+- The standalone Processing/Results flow invokes the unified output API through an in-process worker thread. Each file is inspected, OCR is run for candidate pages when configured, and the selected method(s) create final legacy .doc outputs through the configured LibreOffice executable.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
-- SQLite Job History, persistent queue recovery, independent worker process, cancellation/retry lifecycle and LAN discovery/election/authentication/transfer.
-- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips.
+- SQLite Job History, persistent queue recovery, independent worker process, cancellation/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
+- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The in-process worker has no cancellation control and closing the app interrupts in-progress work.
 
 ## Prerequisites
 
