@@ -330,9 +330,10 @@ fn run_worker(
                 ConversionMethod::WordConversion => "Color_Source",
             };
             if completed_for_file.iter().any(|saved| saved == checkpoint_name) {
-                let checkpoint_valid = history.as_ref().and_then(|store| {
+                let checkpoint_path = history.as_ref().and_then(|store| {
                     store.completed_output_for_method(&job_id, one_based_file_index, method).ok().flatten()
-                }).is_some_and(|path| path.is_file());
+                });
+                let checkpoint_valid = checkpoint_path.as_ref().is_some_and(|path| path.is_file());
                 if checkpoint_valid {
                     valid_completed_methods.push(method);
                 } else {
