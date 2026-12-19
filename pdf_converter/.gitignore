@@ -1,0 +1,27 @@
+# Rust build artefacts
+/target/
+
+# Local runtime data
+/Output/
+/output/
+/Temp/
+/temp/
+/logs/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.tmp
+*.part
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Editor / operating-system files
+.vs/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
