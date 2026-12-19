@@ -337,12 +337,11 @@ fn ensure_docx_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_docx<W>(document: Docx, writer: W) -> Result<()>
-where
-    W: std::io::Write + std::io::Seek,
-{
+fn write_docx(document: Docx, output_path: &Path) -> Result<()> {
+    let file = File::create(output_path)
+        .with_context(|| format!("Could not create DOCX output '{}'", output_path.display()))?;
     document
-        .pack(writer)
+        .pack(file)
         .context("Could not create the editable Word DOCX package")?;
     Ok(())
 }
