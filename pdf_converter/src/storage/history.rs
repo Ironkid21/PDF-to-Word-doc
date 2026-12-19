@@ -1038,6 +1038,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history.finish_job("job-global-failure", 0, 1).unwrap();
@@ -1072,6 +1073,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history.cancel_job("job-cancelled", 0, 0).unwrap();
@@ -1170,6 +1172,7 @@ mod tests {
             history.create_job(
                 "resume-test", AppMode::Standalone, &items,
                 &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &crate::storage::settings::AppSettings::default(),
             ).unwrap();
             history.record_method_finished(
                 "resume-test", 1, ConversionMethod::BilingualTable,
