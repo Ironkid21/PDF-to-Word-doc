@@ -120,7 +120,7 @@ pub fn generate_word_conversion_docx(
 ) -> Result<DocxGenerationReport> {
     ensure_docx_path(output_path)?;
 
-    let mut document = Docx::new();
+    let mut document = Some(Docx::new());
     let mut report = DocxGenerationReport {
         page_count: store.document().metadata.page_count,
         ..DocxGenerationReport::default()
@@ -156,10 +156,15 @@ pub fn generate_word_conversion_docx(
 
         report.image_assets_not_embedded += page.images.len();
         report.warning_count += page.warnings.len();
-        document = document.add_section(section);
+        let current_document = document
+            .take()
+            .ok_or_else(|| anyhow!("DOCX document builder was already consumed"))?;
+        document = Some(current_document.add_section(section));
         Ok(())
     })?;
 
+    let document = document
+        .ok_or_else(|| anyhow!("DOCX document builder produced no document"))?;
     write_docx(document, output_path)?;
     Ok(report)
 }
