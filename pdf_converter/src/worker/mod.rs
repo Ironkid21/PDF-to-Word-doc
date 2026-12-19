@@ -416,13 +416,47 @@ fn run_worker(
                 continue;
             }
 
-            let output_path = unique_output_path(
-                &method_directory,
-                &item.display_name,
-                *method,
-            );
+            const MAX_CONVERSION_ATTEMPTS: usize = 2;
+            let mut conversion_result = None;
 
-            match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
+            for attempt in 1..=MAX_CONVERSION_ATTEMPTS {
+                let output_path = unique_output_path(
+                    &method_directory,
+                    &item.display_name,
+                    *method,
+                );
+
+                match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
+                    Ok(report) => {
+                        conversion_result = Some(Ok(report));
+                        break;
+                    }
+                    Err(error) if attempt < MAX_CONVERSION_ATTEMPTS => {
+                        let message = format!(
+                            "{} conversion attempt {attempt} failed; retrying once: {error:#}",
+                            method.label()
+                        );
+                        let _ = sender.send(WorkerEvent::Warning {
+                            input_name: item.display_name.clone(),
+                            message: message.clone(),
+                        });
+                        record_history_event(
+                            &sender,
+                            &mut history,
+                            &job_id,
+                            Some(one_based_file_index),
+                            "retry",
+                            Some(*method),
+                            &message,
+                        );
+                    }
+                    Err(error) => {
+                        conversion_result = Some(Err(error));
+                    }
+                }
+            }
+
+            match conversion_result.expect("conversion loop always records a result") {
                 Ok(report) => {
                     outputs_created += 1;
                     let final_path = report.legacy_doc_report.output_path;
@@ -443,7 +477,10 @@ fn run_worker(
                 }
                 Err(error) => {
                     failed_operations += 1;
-                    let message = format!("{} output failed: {error:#}", method.label());
+                    let message = format!(
+                        "{} output failed after {MAX_CONVERSION_ATTEMPTS} attempts: {error:#}",
+                        method.label()
+                    );
                     let _ = sender.send(WorkerEvent::Error {
                         input_name: Some(item.display_name.clone()),
                         method: Some(*method),
