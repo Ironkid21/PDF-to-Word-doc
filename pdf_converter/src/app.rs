@@ -1,9 +1,13 @@
-use crate::core::models::{AppMode, ConversionMethod, JobItem, SubmissionItem};
-use crate::gui;
-use crate::intake::archive_manager::{
-    ArchivePasswordRequest, ArchivePasswords, SkippedArchives,
+use crate::{
+    core::models::{AppMode, ConversionMethod, JobItem, SubmissionItem},
+    engine::{ocr::TesseractEngine, pdf_renderer::PdfiumRenderer},
+    gui,
+    gui::settings::SettingsAction,
+    intake::archive_manager::{ArchivePasswordRequest, ArchivePasswords, SkippedArchives},
+    storage::settings::AppSettings,
 };
 use eframe::egui;
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,10 +26,68 @@ pub struct PdfConverterApp {
     methods: Vec<ConversionMethod>,
     status: String,
     job_id: Option<String>,
+
+    settings: AppSettings,
+    settings_open: bool,
+    settings_status: String,
+    settings_pdfium_path: String,
+    settings_tesseract_path: String,
+    settings_output_directory: String,
+    settings_languages: String,
+    pdfium_renderer: Option<PdfiumRenderer>,
+    tesseract_engine: Option<TesseractEngine>,
 }
 
 impl PdfConverterApp {
     pub fn new() -> Self {
+        let (settings, mut settings_status) = match AppSettings::load() {
+            Ok(settings) => (settings, "Settings loaded.".to_string()),
+            Err(error) => (
+                AppSettings::default(),
+                format!("Could not load saved settings; defaults are active: {error:#}"),
+            ),
+        };
+
+        let mut pdfium_renderer = None;
+        if let Some(path) = settings.pdfium_library_path.as_deref() {
+            match PdfiumRenderer::from_library_path(path) {
+                Ok(renderer) => {
+                    pdfium_renderer = Some(renderer);
+                    settings_status = "Saved PDFium library loaded.".into();
+                }
+                Err(error) => {
+                    settings_status = format!("Saved PDFium library could not be loaded: {error:#}");
+                }
+            }
+        }
+
+        let mut tesseract_engine = None;
+        if let Some(path) = settings.tesseract_executable_path.as_deref() {
+            match TesseractEngine::from_executable(path) {
+                Ok(engine) => tesseract_engine = Some(engine),
+                Err(error) => {
+                    settings_status = format!("Saved Tesseract executable could not be loaded: {error:#}");
+                }
+            }
+        }
+        if tesseract_engine.is_none() {
+            if let Ok(Some(engine)) = TesseractEngine::discover() {
+                tesseract_engine = Some(engine);
+            }
+        }
+
+        let settings_pdfium_path = settings.pdfium_library_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let settings_tesseract_path = tesseract_engine
+            .as_ref()
+            .map(|engine| engine.executable().display().to_string())
+            .or_else(|| settings.tesseract_executable_path.as_ref().map(|path| path.display().to_string()))
+            .unwrap_or_default();
+        let settings_output_directory = settings.output_directory.display().to_string();
+        let settings_languages = settings.ocr_languages.join(", ");
+
         Self {
             stage: Stage::Welcome,
             mode: None,
@@ -39,6 +101,16 @@ impl PdfConverterApp {
             methods: vec![],
             status: "Ready".into(),
             job_id: None,
+
+            settings,
+            settings_open: false,
+            settings_status,
+            settings_pdfium_path,
+            settings_tesseract_path,
+            settings_output_directory,
+            settings_languages,
+            pdfium_renderer,
+            tesseract_engine,
         }
     }
 
@@ -62,8 +134,6 @@ impl PdfConverterApp {
             return;
         }
 
-        // Folder traversal, archive extraction and content hashing happen only
-        // after the user chooses conversion methods and presses Process.
         let discovery = crate::intake::selection::discover_pdfs(
             &self.selected_items,
             &self.archive_passwords,
@@ -74,7 +144,6 @@ impl PdfConverterApp {
             Ok(result) => result,
             Err(request) => {
                 if request.password_rejected {
-                    // Remove the rejected password before displaying the retry prompt.
                     self.archive_passwords.remove(&request.archive_label);
                     self.password_input.clear();
                     self.status = "The password was not accepted. Please try again.".into();
@@ -112,7 +181,7 @@ impl PdfConverterApp {
             )
         };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
-        self.status.push_str(" Conversion engine integration is pending.");
+        self.status.push_str(" Conversion worker integration is pending.");
         self.stage = Stage::Processing;
     }
 
@@ -142,18 +211,126 @@ impl PdfConverterApp {
         self.status = "ZIP password request cancelled. No conversion was started.".into();
     }
 
-    fn start_new_run(&mut self) {
-        self.selected_items.clear();
-        self.items.clear();
-        self._archive_workspace = None;
-        self.archive_passwords.clear();
-        self.skipped_archives.clear();
-        self.password_request = None;
-        self.password_input.clear();
-        self.methods.clear();
-        self.job_id = None;
-        self.status = "Ready for a new run.".into();
-        self.stage = Stage::Welcome;
+    fn save_settings(&mut self) {
+        let output = self.settings_output_directory.trim();
+        if output.is_empty() {
+            self.settings_status = "Choose an output folder before saving.".into();
+            return;
+        }
+
+        let output_path = PathBuf::from(output);
+        if output_path.exists() && !output_path.is_dir() {
+            self.settings_status = "The selected output location is a file, not a folder.".into();
+            return;
+        }
+
+        let languages = self.settings_languages
+            .split(',')
+            .map(str::trim)
+            .filter(|language| {
+                !language.is_empty()
+                    && language.len() <= 16
+                    && language.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                    })
+            })
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+
+        self.settings.output_directory = output_path;
+        self.settings.ocr_languages = if languages.is_empty() {
+            vec!["eng".to_string()]
+        } else {
+            languages
+        };
+
+        if !self.settings_tesseract_path.trim().is_empty() {
+            self.settings.tesseract_executable_path =
+                Some(PathBuf::from(self.settings_tesseract_path.trim()));
+        }
+        if !self.settings_pdfium_path.trim().is_empty() {
+            self.settings.pdfium_library_path =
+                Some(PathBuf::from(self.settings_pdfium_path.trim()));
+        }
+
+        match self.settings.save() {
+            Ok(path) => {
+                self.settings_status = format!("Settings saved to {}.", path.display());
+            }
+            Err(error) => {
+                self.settings_status = format!("Could not save settings: {error:#}");
+            }
+        }
+    }
+
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::ValidatePdfium(path) => {
+                if self.pdfium_renderer.is_some() {
+                    self.settings_status = "A PDFium library is already loaded. Restart the application to change it.".into();
+                    return;
+                }
+                match PdfiumRenderer::from_library_path(&path) {
+                    Ok(renderer) => {
+                        self.settings_pdfium_path = path.display().to_string();
+                        self.settings.pdfium_library_path = Some(path);
+                        self.pdfium_renderer = Some(renderer);
+                        self.settings_status = "PDFium loaded successfully.".into();
+                        self.save_settings();
+                    }
+                    Err(error) => {
+                        self.settings_status = format!("PDFium validation failed: {error:#}");
+                    }
+                }
+            }
+            SettingsAction::ValidateTesseract(path) => {
+                let result = if let Some(path) = path {
+                    TesseractEngine::from_executable(&path)
+                } else {
+                    TesseractEngine::discover()
+                        .and_then(|engine| engine.ok_or_else(|| anyhow::anyhow!("Tesseract was not found in the standard Windows locations or PATH.")))
+                };
+
+                match result {
+                    Ok(engine) => {
+                        self.settings_tesseract_path = engine.executable().display().to_string();
+                        self.settings.tesseract_executable_path = Some(engine.executable().to_path_buf());
+                        let languages = engine.available_languages().iter().cloned().collect::<Vec<_>>().join(", ");
+                        self.tesseract_engine = Some(engine);
+                        self.settings_status = format!("Tesseract validated. Installed language packs: {languages}");
+                        self.save_settings();
+                    }
+                    Err(error) => {
+                        self.tesseract_engine = None;
+                        self.settings_status = format!("Tesseract validation failed: {error:#}");
+                    }
+                }
+            }
+            SettingsAction::Save => self.save_settings(),
+        }
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+
+        let action = gui::settings::show(
+            ctx,
+            &mut self.settings_open,
+            &self.settings,
+            self.pdfium_renderer.is_some(),
+            self.tesseract_engine.as_ref(),
+            &mut self.settings_pdfium_path,
+            &mut self.settings_tesseract_path,
+            &mut self.settings_output_directory,
+            &mut self.settings_languages,
+            &self.settings_status,
+        );
+
+        if let Some(action) = action {
+            self.apply_settings_action(action);
+        }
     }
 
     fn show_password_prompt(&mut self, ctx: &egui::Context) {
@@ -243,6 +420,9 @@ impl eframe::App for PdfConverterApp {
             ui.horizontal(|ui| {
                 ui.heading("PDF CONVERTER");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Settings").clicked() {
+                        self.settings_open = true;
+                    }
                     ui.label("RUST · OFFLINE FIRST");
                 });
             });
@@ -303,9 +483,9 @@ impl eframe::App for PdfConverterApp {
             });
         });
 
+        self.show_settings(ctx);
         self.show_password_prompt(ctx);
 
-        // Files/folders/ZIPs dropped onto the window become selected submission items.
         let dropped: Vec<_> = ctx.input(|input| {
             input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect()
         });
