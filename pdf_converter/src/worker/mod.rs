@@ -470,7 +470,10 @@ fn run_worker(
             );
         }
 
-        let file_status = if failed_operations > failures_before_file {
+        let file_cancelled = cancel_requested.load(Ordering::Acquire);
+        let file_status = if file_cancelled {
+            "Cancelled"
+        } else if failed_operations > failures_before_file {
             "CompletedWithErrors"
         } else {
             "Completed"
@@ -482,6 +485,9 @@ fn run_worker(
             one_based_file_index,
             file_status,
         );
+        if file_cancelled {
+            break;
+        }
     }
 
     let cancelled = cancel_requested.load(Ordering::Acquire);
