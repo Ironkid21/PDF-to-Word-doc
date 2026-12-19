@@ -52,6 +52,7 @@ pub struct ResumeJobData {
     pub items: Vec<JobItem>,
     pub methods: Vec<ConversionMethod>,
     pub completed: Vec<CompletedMethodOutput>,
+    pub settings: crate::storage::settings::AppSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +138,7 @@ impl JobHistoryStore {
         mode: AppMode,
         items: &[JobItem],
         methods: &[ConversionMethod],
+        settings: &crate::storage::settings::AppSettings,
     ) -> Result<()> {
         let now = now_rfc3339();
         let mode_label = match mode {
@@ -149,14 +151,15 @@ impl JobHistoryStore {
             "INSERT INTO jobs (
                 job_id, created_at, started_at, status, mode,
                 input_count, method_count, outputs_created, failed_operations,
-                summary
-             ) VALUES (?1, ?2, ?2, 'Running', ?3, ?4, ?5, 0, 0, '')",
+                summary, settings_json
+             ) VALUES (?1, ?2, ?2, 'Running', ?3, ?4, ?5, 0, 0, '', ?6)",
             params![
                 job_id,
                 now,
                 mode_label,
                 items.len() as i64,
                 methods.len() as i64,
+                serde_json::to_string(settings).context("Could not serialize job settings")?,
             ],
         )?;
 
@@ -323,10 +326,10 @@ impl JobHistoryStore {
     /// ZIP jobs are deliberately rejected because their extracted members are
     /// temporary and cannot be reconstructed from history alone.
     pub fn load_resume_data(&self, job_id: &str) -> Result<ResumeJobData> {
-        let (mode, status): (String, String) = self.connection.query_row(
-            "SELECT mode, status FROM jobs WHERE job_id = ?1",
+        let (mode, status, settings_json): (String, String, String) = self.connection.query_row(
+            "SELECT mode, status, settings_json FROM jobs WHERE job_id = ?1",
             params![job_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).context("Job history record was not found")?;
         if status != "Interrupted" && status != "Cancelled" && status != "Failed" && status != "CompletedWithErrors" {
             anyhow::bail!("Only interrupted, cancelled or unsuccessful jobs can be resumed (status: {status}).");
@@ -354,6 +357,16 @@ impl JobHistoryStore {
             || !item.path.is_file()) {
             anyhow::bail!("One or more original inputs are unavailable. ZIP jobs must be selected again from the original archive.");
         }
+        for item in &items {
+            if let Some(expected) = item.sha256.as_deref() {
+                let actual = sha256_file(&item.path)?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    anyhow::bail!("The source file '{}' has changed since the original job. Select the correct original PDF before resuming.", item.display_name);
+                }
+            }
+        }
+        let settings: crate::storage::settings::AppSettings = serde_json::from_str(&settings_json)
+            .context("The original conversion settings could not be restored from job history")?;
         let mut methods_statement = self.connection.prepare(
             "SELECT method FROM job_methods WHERE job_id = ?1 ORDER BY method"
         )?;
@@ -387,7 +400,37 @@ impl JobHistoryStore {
                 });
             }
         }
-        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed })
+        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed, settings })
+    }
+
+    /// Reopens an eligible history job while preserving its original inputs,
+    /// methods, settings and completed per-method checkpoints.
+    pub fn mark_job_resuming(&mut self, job_id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE jobs SET status = 'Running', started_at = ?1, completed_at = NULL,
+                    summary = 'Job resumed from saved checkpoints.'
+             WHERE job_id = ?2 AND status IN ('Interrupted', 'Cancelled', 'Failed', 'CompletedWithErrors')",
+            params![now, job_id],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("This job is no longer eligible for resume.");
+        }
+        transaction.execute(
+            "UPDATE job_items SET status = 'Queued', started_at = NULL, completed_at = NULL
+             WHERE job_id = ?1 AND status != 'Completed'",
+            params![job_id],
+        )?;
+        transaction.execute(
+            "UPDATE job_method_runs SET status = 'Queued', started_at = NULL, completed_at = NULL
+             WHERE job_id = ?1 AND status != 'Completed'",
+            params![job_id],
+        )?;
+        insert_event(&transaction, job_id, None, "job_resumed", None,
+            "Job resumed; existing completed outputs were retained.", &now)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn completed_methods_for_file(
@@ -755,6 +798,13 @@ fn create_schema(connection: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_job_outputs_job_id
             ON job_outputs(job_id, output_id);",
     )?;
+    let has_settings_column: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'settings_json')",
+        [], |row| row.get(0),
+    )?;
+    if !has_settings_column {
+        connection.execute("ALTER TABLE jobs ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'", [])?;
+    }
     Ok(())
 }
 
@@ -781,6 +831,20 @@ fn insert_event(
         ],
     )?;
     Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path).with_context(|| format!("Could not open source file '{}' for resume verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 { break; }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn method_name(method: ConversionMethod) -> &'static str {
