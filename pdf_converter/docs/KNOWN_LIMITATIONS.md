@@ -25,7 +25,7 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The page-oriented document-layout model contains text spans/styles, origin, image inventory, table/cell and column structures, page geometry, raster OCR bounds and reading-order fields. Unknown formatting/positions remain unset rather than guessed.
 - The page-layout pipeline writes one JSON page model at a time into a temporary disk-backed workspace, then reloads one page at a time when OCR is merged. The workspace is removed when the store is dropped.
 - The resilient OCR pipeline records a visible warning placeholder on pages where individual rendering or recognition fails and continues with later pages. Missing language models and invalid language configuration still return a configuration error for user action.
-- The Settings window supports local selection of PDFium, Tesseract and output directory. Settings contain paths/preferences only; they do not contain archive passwords.
+- The Settings window supports local selection of PDFium, Tesseract, LibreOffice and output directory. Settings contain paths/preferences only; they do not contain archive passwords.
 - The sentence splitter preserves existing TextStyle spans while splitting on likely sentence-ending full stops. It avoids selected decimals, versions, common abbreviations, initials, URLs/filenames and ellipses.
 - Color_Table has a streaming OOXML/DOCX writer that writes one sentence row at a time into the Word document ZIP part while loading only one source page model at a time.
 - Color_Source has a streaming OOXML/DOCX writer that emits editable paragraphs, supported character formatting, populated modelled tables and one Word section per source PDF page, using page size and rotation where known.
@@ -45,10 +45,12 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - Multi-column reading order, vector graphics/text, headers/footers, logos, backgrounds, watermarks, page decorations and high-fidelity visual positioning are not implemented.
 - Automatic page-level language detection and the UI permission flow for installing missing OCR language packs are not implemented. No resources are downloaded or installed automatically.
 - Password-protected PDF user prompts are not implemented.
-- The standalone Processing/Results screens now display worker progress, output paths and warnings/errors. LAN mode still has no host/client execution path.
-- Cancellation execution, retry handling, SQLite Job History, persistent queue recovery and independent worker-process lifecycle are not implemented. The in-process thread has no pause/cancel/timeout control; closing the application ends the process and interrupts in-progress work.
+- The standalone Processing/Results screens now display worker progress, output paths and warnings/errors. LAN mode is explicitly rejected by the local worker until a host/client execution path exists.
+- SQLite Job History persists job IDs, mode, file names/paths, source kind, methods, event timestamps, warnings/errors, output paths and final counts. Startup recovery marks jobs left Running by a previous session as Interrupted.
+- The Job History window lists recent records, shows per-job event details and deletes history metadata only; generated output files are not deleted.
+- Persistent queue resume/recovery, cancellation execution, pause, retry handling and independent worker-process lifecycle are not implemented. The in-process thread has no pause/cancel/timeout control; closing the application ends the process and interrupts in-progress work.
 - LibreOffice conversion runs as a synchronous child process within the worker thread, so it does not block the GUI. It still has no application-level timeout or cancellation token.
-- LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented.
+- LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented. The current UI offers a mode selection, but LAN jobs are not accepted by the local worker.
 
 ## Validation status
 
