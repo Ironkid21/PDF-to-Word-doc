@@ -1090,6 +1090,49 @@ mod tests {
     }
 
     #[test]
+    fn resume_data_rejects_missing_original_inputs_and_keeps_existing_outputs() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-input-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("resume-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"test PDF placeholder").unwrap();
+        fs::write(&output, b"test output placeholder").unwrap();
+        let items = vec![sample_item(&input, "resume-input.pdf")];
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-test", AppMode::Standalone, &items,
+                &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+            ).unwrap();
+            history.record_method_finished(
+                "resume-test", 1, ConversionMethod::BilingualTable,
+                "Completed", Some(&output),
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-test'",
+                [],
+            ).unwrap();
+        }
+        {
+            let history = JobHistoryStore::open(&db_path).unwrap();
+            let resume = history.load_resume_data("resume-test").unwrap();
+            assert_eq!(resume.items.len(), 1);
+            assert_eq!(resume.methods.len(), 2);
+            assert_eq!(resume.completed.len(), 1);
+            assert_eq!(resume.completed[0].method, ConversionMethod::BilingualTable);
+            assert_eq!(resume.completed[0].output_path, output);
+        }
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        {
+            let history = JobHistoryStore::open(&db_path).unwrap();
+            assert!(history.load_resume_data("resume-test").is_err());
+        }
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
     fn history_schema_does_not_have_password_or_pdf_content_columns() {
         let db_path = temporary_database_path();
         let history = JobHistoryStore::open(&db_path).unwrap();
