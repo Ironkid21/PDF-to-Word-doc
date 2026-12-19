@@ -1,16 +1,20 @@
 use anyhow::{bail, Context, Result};
 use fs2::available_space;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
-use zip::ZipArchive;
+use zeroize::Zeroizing;
+use zip::{result::ZipError, AesMode, ZipArchive};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_NESTED_ARCHIVE_DEPTH: usize = 64;
+
+pub type ArchivePasswords = HashMap<String, Zeroizing<String>>;
+pub type SkippedArchives = HashSet<String>;
 
 #[derive(Debug, Clone)]
 pub struct ExtractedPdf {
@@ -18,18 +22,35 @@ pub struct ExtractedPdf {
     pub display_name: String,
 }
 
-/// Owns temporary extracted files for the duration of a conversion job.
-/// Dropping this value removes its temporary workspace.
+#[derive(Debug, Clone)]
+pub struct ArchivePasswordRequest {
+    /// Stable label for the archive whose entries need this password.
+    pub archive_label: String,
+    pub entry_name: String,
+    pub password_rejected: bool,
+}
+
+pub enum ArchiveExtractionOutcome {
+    Complete(ArchiveExtraction),
+    PasswordRequired(ArchivePasswordRequest),
+}
+
+/// Owns extracted files for the duration of the conversion job.
+/// Dropping this value removes the temporary workspace.
 pub struct ArchiveExtraction {
     pub workspace: TempDir,
     pub pdfs: Vec<ExtractedPdf>,
     pub warnings: Vec<String>,
 }
 
-/// Extract only PDF entries and nested ZIPs, visiting nested archives
-/// depth-first at the position where each nested ZIP appears in its parent.
-/// Untrusted archive paths are never used as physical output paths.
-pub fn extract_zip_tree(archive_path: &Path) -> Result<ArchiveExtraction> {
+/// Extract only PDFs and nested ZIPs. Encrypted entries request a password
+/// from the UI and cause discovery to pause; the password is kept only in
+/// memory by the application and is never written to disk or logs.
+pub fn extract_zip_tree(
+    archive_path: &Path,
+    passwords: &ArchivePasswords,
+    skipped_archives: &SkippedArchives,
+) -> Result<ArchiveExtractionOutcome> {
     if !archive_path.is_file() {
         bail!("ZIP archive does not exist or is not a file: {}", archive_path.display());
     }
@@ -50,7 +71,7 @@ pub fn extract_zip_tree(archive_path: &Path) -> Result<ArchiveExtraction> {
         .unwrap_or("Selected ZIP")
         .to_string();
 
-    if let Err(error) = visit_archive(
+    let password_request = match visit_archive(
         archive_path,
         &label,
         output.workspace.path(),
@@ -58,11 +79,24 @@ pub fn extract_zip_tree(archive_path: &Path) -> Result<ArchiveExtraction> {
         &mut next_file_id,
         &mut output.pdfs,
         &mut output.warnings,
+        passwords,
+        skipped_archives,
     ) {
-        output.warnings.push(format!(
-            "Could not read ZIP archive '{}': {error:#}",
-            archive_path.display()
-        ));
+        Ok(request) => request,
+        Err(error) => {
+            output.warnings.push(format!(
+                "Could not read ZIP archive '{}': {error:#}",
+                archive_path.display()
+            ));
+            None
+        }
+    };
+
+    if let Some(request) = password_request {
+        // Dropping output cleans the partially extracted workspace. A retry
+        // starts from a clean state with the newly supplied password.
+        drop(output);
+        return Ok(ArchiveExtractionOutcome::PasswordRequired(request));
     }
 
     if output.pdfs.is_empty() && output.warnings.is_empty() {
@@ -72,9 +106,10 @@ pub fn extract_zip_tree(archive_path: &Path) -> Result<ArchiveExtraction> {
         ));
     }
 
-    Ok(output)
+    Ok(ArchiveExtractionOutcome::Complete(output))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_archive(
     archive_path: &Path,
     archive_label: &str,
@@ -83,13 +118,15 @@ fn visit_archive(
     next_file_id: &mut u64,
     pdfs: &mut Vec<ExtractedPdf>,
     warnings: &mut Vec<String>,
-) -> Result<()> {
+    passwords: &ArchivePasswords,
+    skipped_archives: &SkippedArchives,
+) -> Result<Option<ArchivePasswordRequest>> {
     if depth > MAX_NESTED_ARCHIVE_DEPTH {
         warnings.push(format!(
             "Nested ZIP '{}' was skipped because the nesting depth exceeds the safety limit of {}.",
             archive_label, MAX_NESTED_ARCHIVE_DEPTH
         ));
-        return Ok(());
+        return Ok(None);
     }
 
     let file = File::open(archive_path)
@@ -99,29 +136,40 @@ fn visit_archive(
     let mut skipped_types = BTreeMap::<String, usize>::new();
 
     for index in 0..archive.len() {
-        let mut entry = match archive.by_index(index) {
-            Ok(entry) => entry,
-            Err(error) => {
-                warnings.push(format!(
-                    "Entry {} in '{}' could not be read: {}",
-                    index + 1, archive_label, error
-                ));
-                continue;
-            }
+        // Read metadata without attempting to decrypt the entry.
+        let (entry_name, is_dir, is_symlink, is_file, encrypted, enclosed_name, expected_size) = {
+            let metadata = match archive.by_index_raw(index) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warnings.push(format!(
+                        "Entry {} in '{}' could not be read: {}",
+                        index + 1, archive_label, error
+                    ));
+                    continue;
+                }
+            };
+            (
+                metadata.name().to_string(),
+                metadata.is_dir(),
+                metadata.is_symlink(),
+                metadata.is_file(),
+                metadata.encrypted(),
+                metadata.enclosed_name(),
+                metadata.size(),
+            )
         };
 
-        let entry_name = entry.name().to_string();
-        if entry.is_dir() {
+        if is_dir {
             continue;
         }
-        if entry.is_symlink() {
+        if is_symlink {
             warnings.push(format!(
                 "Symbolic-link entry '{}' in '{}' was skipped.",
                 entry_name, archive_label
             ));
             continue;
         }
-        if !entry.is_file() {
+        if !is_file {
             warnings.push(format!(
                 "Non-regular archive entry '{}' in '{}' was skipped.",
                 entry_name, archive_label
@@ -129,22 +177,13 @@ fn visit_archive(
             continue;
         }
 
-        // Validate the archive's path, but never use it to create a disk path.
-        let Some(safe_relative_path) = entry.enclosed_name() else {
+        let Some(safe_relative_path) = enclosed_name else {
             warnings.push(format!(
                 "Unsafe archive path '{}' in '{}' was skipped.",
                 entry_name, archive_label
             ));
             continue;
         };
-
-        if entry.encrypted() {
-            warnings.push(format!(
-                "Password-protected entry '{}' in '{}' was skipped. Password entry support is not yet connected to the user interface.",
-                entry_name, archive_label
-            ));
-            continue;
-        }
 
         let extension = safe_relative_path
             .extension()
@@ -163,8 +202,54 @@ fn visit_archive(
             continue;
         }
 
+        if encrypted && skipped_archives.contains(archive_label) {
+            warnings.push(format!(
+                "Password-protected archive '{}' was skipped at the user's request.",
+                archive_label
+            ));
+            break;
+        }
+
+        let mut entry = if encrypted {
+            let Some(password) = passwords.get(archive_label) else {
+                return Ok(Some(ArchivePasswordRequest {
+                    archive_label: archive_label.to_string(),
+                    entry_name,
+                    password_rejected: false,
+                }));
+            };
+
+            match archive.by_index_decrypt(index, password.as_bytes()) {
+                Ok(entry) => entry,
+                Err(ZipError::InvalidPassword) => {
+                    return Ok(Some(ArchivePasswordRequest {
+                        archive_label: archive_label.to_string(),
+                        entry_name,
+                        password_rejected: true,
+                    }));
+                }
+                Err(error) => {
+                    warnings.push(format!(
+                        "Protected entry '{}' in '{}' could not be opened: {}",
+                        entry_name, archive_label, error
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            match archive.by_index(index) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warnings.push(format!(
+                        "Entry '{}' in '{}' could not be opened: {}",
+                        entry_name, archive_label, error
+                    ));
+                    continue;
+                }
+            }
+        };
+
         let is_nested_zip = extension == "zip";
-        let expected_size = entry.size();
         let file_id = *next_file_id;
         *next_file_id = (*next_file_id).saturating_add(1);
         let output_path = workspace.join(if is_nested_zip {
@@ -192,7 +277,7 @@ fn visit_archive(
 
         let source_name = format!("{archive_label} > {entry_name}");
         if is_nested_zip {
-            if let Err(error) = visit_archive(
+            if let Some(request) = visit_archive(
                 &output_path,
                 &source_name,
                 workspace,
@@ -200,11 +285,11 @@ fn visit_archive(
                 next_file_id,
                 pdfs,
                 warnings,
-            ) {
-                warnings.push(format!(
-                    "Nested ZIP '{}' could not be fully processed: {error:#}",
-                    source_name
-                ));
+                passwords,
+                skipped_archives,
+            )? {
+                let _ = fs::remove_file(&output_path);
+                return Ok(Some(request));
             }
             let _ = fs::remove_file(&output_path);
         } else {
@@ -227,7 +312,7 @@ fn visit_archive(
         ));
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn copy_entry_with_disk_guard<R: Read>(
@@ -287,7 +372,7 @@ fn copy_entry_with_disk_guard<R: Read>(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
-    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+    use zip::{write::SimpleFileOptions, AesMode, CompressionMethod, ZipWriter};
 
     fn make_zip(entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
         let cursor = Cursor::new(Vec::new());
@@ -302,6 +387,17 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn make_password_zip(name: &str, bytes: &[u8], password: &str) -> Vec<u8> {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(cursor);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .with_aes_encryption(AesMode::Aes256, password);
+        writer.start_file(name, options).unwrap();
+        writer.write_all(bytes).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
     fn write_temp_zip(bytes: &[u8], label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "pdf-converter-{}-{}.zip",
@@ -310,6 +406,14 @@ mod tests {
         ));
         fs::write(&path, bytes).unwrap();
         path
+    }
+
+    fn empty_passwords() -> ArchivePasswords {
+        HashMap::new()
+    }
+
+    fn empty_skips() -> SkippedArchives {
+        HashSet::new()
     }
 
     #[test]
@@ -321,7 +425,10 @@ mod tests {
         ]);
         let path = write_temp_zip(&bytes, "simple");
 
-        let result = extract_zip_tree(&path).unwrap();
+        let result = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("unexpected password prompt");
+        };
         assert_eq!(result.pdfs.len(), 2);
         assert!(result.pdfs[0].display_name.ends_with("one.pdf"));
         assert!(result.pdfs[1].display_name.ends_with("two.PDF"));
@@ -340,11 +447,103 @@ mod tests {
         ]);
         let path = write_temp_zip(&outer, "nested");
 
-        let result = extract_zip_tree(&path).unwrap();
+        let result = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("unexpected password prompt");
+        };
         assert_eq!(result.pdfs.len(), 3);
         assert!(result.pdfs[0].display_name.ends_with("first.pdf"));
         assert!(result.pdfs[1].display_name.ends_with("inside.pdf"));
         assert!(result.pdfs[2].display_name.ends_with("last.pdf"));
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn encrypted_archive_requests_password_then_rejects_wrong_password_and_accepts_right_password() {
+        let bytes = make_password_zip("secret.pdf", b"secret-pdf-data", "correct horse");
+        let path = write_temp_zip(&bytes, "encrypted");
+        let label = path.file_name().unwrap().to_string_lossy().to_string();
+
+        let first = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::PasswordRequired(request) = first else {
+            panic!("expected a password request");
+        };
+        assert_eq!(request.archive_label, label);
+        assert!(!request.password_rejected);
+
+        let mut wrong = empty_passwords();
+        wrong.insert(label.clone(), Zeroizing::new("not correct".to_string()));
+        let second = extract_zip_tree(&path, &wrong, &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::PasswordRequired(request) = second else {
+            panic!("expected incorrect password to be rejected");
+        };
+        assert!(request.password_rejected);
+
+        let mut correct = empty_passwords();
+        correct.insert(label, Zeroizing::new("correct horse".to_string()));
+        let third = extract_zip_tree(&path, &correct, &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(extraction) = third else {
+            panic!("correct password should unlock archive");
+        };
+        assert_eq!(extraction.pdfs.len(), 1);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn protected_nested_zip_uses_a_separate_password_request() {
+        let inner = make_password_zip("inside.pdf", b"nested-pdf", "inner-key");
+        let outer = make_zip(vec![("inner.zip", inner)]);
+        let path = write_temp_zip(&outer, "outer");
+        let outer_label = path.file_name().unwrap().to_string_lossy().to_string();
+
+        let first = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::PasswordRequired(request) = first else {
+            panic!("expected password for nested archive");
+        };
+        assert!(request.archive_label.starts_with(&outer_label));
+        assert!(request.entry_name.ends_with("inside.pdf"));
+
+        let mut passwords = empty_passwords();
+        passwords.insert(
+            request.archive_label.clone(),
+            Zeroizing::new("inner-key".to_string()),
+        );
+        let second = extract_zip_tree(&path, &passwords, &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(extraction) = second else {
+            panic!("nested password should unlock nested archive");
+        };
+        assert_eq!(extraction.pdfs.len(), 1);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skip_choice_skips_protected_archive_and_keeps_other_parent_pdfs() {
+        let protected = make_password_zip("private.pdf", b"private", "secret");
+        let outer = make_zip(vec![
+            ("before.pdf", b"before".to_vec()),
+            ("locked.zip", protected),
+            ("after.pdf", b"after".to_vec()),
+        ]);
+        let path = write_temp_zip(&outer, "skip");
+
+        let request = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::PasswordRequired(request) = request else {
+            panic!("expected a password request");
+        };
+
+        let mut skipped = empty_skips();
+        skipped.insert(request.archive_label);
+        let result = extract_zip_tree(&path, &empty_passwords(), &skipped).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("skipped archive should not ask for password again");
+        };
+        assert_eq!(result.pdfs.len(), 2);
+        assert!(result.pdfs[0].display_name.ends_with("before.pdf"));
+        assert!(result.pdfs[1].display_name.ends_with("after.pdf"));
+        assert!(result.warnings.iter().any(|warning| warning.contains("user's request")));
 
         fs::remove_file(path).unwrap();
     }
@@ -357,7 +556,10 @@ mod tests {
         ]);
         let path = write_temp_zip(&bytes, "traversal");
 
-        let result = extract_zip_tree(&path).unwrap();
+        let result = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("unexpected password prompt");
+        };
         assert_eq!(result.pdfs.len(), 1);
         assert!(result.pdfs[0].display_name.ends_with("safe.pdf"));
         assert!(result.warnings.iter().any(|warning| warning.contains("Unsafe archive path")));
@@ -374,7 +576,10 @@ mod tests {
         ]);
         let path = write_temp_zip(&outer, "broken-nested");
 
-        let result = extract_zip_tree(&path).unwrap();
+        let result = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("unexpected password prompt");
+        };
         assert_eq!(result.pdfs.len(), 2);
         assert!(result.pdfs[0].display_name.ends_with("first.pdf"));
         assert!(result.pdfs[1].display_name.ends_with("last.pdf"));
@@ -386,7 +591,10 @@ mod tests {
     #[test]
     fn invalid_outer_archive_returns_a_warning_and_keeps_workspace() {
         let path = write_temp_zip(b"this is not a zip archive", "invalid");
-        let result = extract_zip_tree(&path).unwrap();
+        let result = extract_zip_tree(&path, &empty_passwords(), &empty_skips()).unwrap();
+        let ArchiveExtractionOutcome::Complete(result) = result else {
+            panic!("unexpected password prompt");
+        };
         assert!(result.pdfs.is_empty());
         assert!(!result.warnings.is_empty());
         assert!(result.workspace.path().exists());
