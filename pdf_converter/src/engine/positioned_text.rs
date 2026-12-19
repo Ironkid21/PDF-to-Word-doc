@@ -9,9 +9,10 @@
 
 use anyhow::{anyhow, Context, Result};
 use lopdf::{content::Content, Document, Encoding, Object, ObjectId};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionedTextLine {
     pub text: String,
     /// PDF user-space coordinates, measured from the page's bottom-left origin.
