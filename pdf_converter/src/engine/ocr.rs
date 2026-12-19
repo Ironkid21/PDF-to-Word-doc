@@ -8,9 +8,14 @@
 use anyhow::{anyhow, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, ExitStatus, Stdio},
+    time::Duration,
 };
+use wait_timeout::ChildExt;
+
+const OCR_PROCESS_TIMEOUT_SECONDS: u64 = 300;
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -60,6 +65,8 @@ pub enum OcrError {
     ProcessFailed { status: String, stderr: String },
     #[error("Tesseract output was not valid UTF-8: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("Tesseract OCR exceeded the {seconds}-second time limit and was stopped.")]
+    ProcessTimeout { seconds: u64 },
     #[error("Tesseract process could not be started: {0}")]
     ProcessIo(#[from] std::io::Error),
 }
@@ -225,7 +232,16 @@ impl TesseractEngine {
         }
 
         let language_argument = requested_languages.join("+");
-        let output = Command::new(&self.executable)
+
+        // Capture to temporary files rather than pipes. A dense page can produce
+        // substantial TSV output; file-backed capture prevents a full pipe from
+        // blocking Tesseract while the parent waits for process completion.
+        let mut stdout_file = tempfile::tempfile()?;
+        let mut stderr_file = tempfile::tempfile()?;
+        let stdout_capture = stdout_file.try_clone()?;
+        let stderr_capture = stderr_file.try_clone()?;
+
+        let mut child = Command::new(&self.executable)
             .arg(image_path)
             .arg("-")
             .arg("-l")
@@ -235,16 +251,27 @@ impl TesseractEngine {
             .arg("--psm")
             .arg("3")
             .arg("tsv")
-            .output()?;
+            .stdout(Stdio::from(stdout_capture))
+            .stderr(Stdio::from(stderr_capture))
+            .spawn()?;
 
-        if !output.status.success() {
+        let status = wait_for_child(&mut child, OCR_PROCESS_TIMEOUT_SECONDS)?;
+
+        stdout_file.seek(SeekFrom::Start(0))?;
+        stderr_file.seek(SeekFrom::Start(0))?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        stdout_file.read_to_end(&mut stdout)?;
+        stderr_file.read_to_end(&mut stderr)?;
+
+        if !status.success() {
             return Err(OcrError::ProcessFailed {
-                status: output.status.to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                status: status.to_string(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
             });
         }
 
-        let tsv = String::from_utf8(output.stdout)?;
+        let tsv = String::from_utf8(stdout)?;
         let (text, words, warnings) = parse_tesseract_tsv(&tsv);
 
         Ok(OcrPageResult {
@@ -254,6 +281,27 @@ impl TesseractEngine {
             engine_version: self.version.clone(),
             warnings,
         })
+    }
+}
+
+/// Waits for Tesseract without allowing a single page to stall the worker
+/// indefinitely. On timeout, terminate and reap the direct child process.
+fn wait_for_child(
+    child: &mut Child,
+    timeout_seconds: u64,
+) -> std::result::Result<ExitStatus, OcrError> {
+    match child.wait_timeout(Duration::from_secs(timeout_seconds))? {
+        Some(status) => Ok(status),
+        None => {
+            // Reap the process after termination so it does not remain as a
+            // zombie/stranded child. This does not guarantee termination of
+            // any grandchildren spawned by a custom wrapper executable.
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(OcrError::ProcessTimeout {
+                seconds: timeout_seconds,
+            })
+        }
     }
 }
 
@@ -385,6 +433,33 @@ fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_a_tesseract_child_that_exceeds_its_time_limit() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .unwrap();
+
+        let result = wait_for_child(&mut child, 1);
+        assert!(matches!(result, Err(OcrError::ProcessTimeout { seconds: 1 })));
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stops_a_tesseract_child_that_exceeds_its_time_limit() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 6 127.0.0.1 > nul"])
+            .spawn()
+            .unwrap();
+
+        let result = wait_for_child(&mut child, 1);
+        assert!(matches!(result, Err(OcrError::ProcessTimeout { seconds: 1 })));
+        assert!(child.try_wait().unwrap().is_some());
+    }
 
     #[test]
     fn parses_word_boxes_and_reconstructs_line_breaks_from_tsv() {
