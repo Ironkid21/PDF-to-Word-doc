@@ -430,7 +430,7 @@ mod tests {
     };
     use std::fs;
 
-    fn build_test_pdf(path: &Path, include_text: bool, include_image: bool) {
+    fn build_test_pdf(path: &Path, include_text: bool, include_image: bool, rotation: i64) {
         let mut document = Document::with_version("1.5");
         let pages_id = document.new_object_id();
 
@@ -505,7 +505,7 @@ mod tests {
             "Count" => 1,
             "Resources" => resources_id,
             "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
-            "Rotate" => 90,
+            "Rotate" => rotation,
         };
         document.objects.insert(pages_id, Object::Dictionary(pages));
 
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn extracts_selectable_text_and_inherited_page_geometry() {
         let path = temporary_pdf("digital");
-        build_test_pdf(&path, true, false);
+        build_test_pdf(&path, true, false, 90);
 
         let mut captured_text = String::new();
         let summary = inspect_pdf(&path, |page| {
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn identifies_an_image_only_page_as_an_ocr_candidate() {
         let path = temporary_pdf("image-only");
-        build_test_pdf(&path, false, true);
+        build_test_pdf(&path, false, true, 90);
 
         let summary = inspect_pdf(&path, |page| {
             assert_eq!(page.content_kind, PageContentKind::ImageBasedCandidate);
@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn identifies_a_page_with_text_and_an_image_as_mixed() {
         let path = temporary_pdf("mixed");
-        build_test_pdf(&path, true, true);
+        build_test_pdf(&path, true, true, 90);
 
         let summary = inspect_pdf(&path, |page| {
             assert_eq!(page.content_kind, PageContentKind::MixedContent);
@@ -584,4 +584,42 @@ mod tests {
         let result = inspect_pdf(&path, |_| Ok(()));
         assert!(result.is_err());
     }
+    #[test]
+    fn extracts_pdf_text_line_origin_when_page_uses_supported_geometry() {
+        let path = temporary_pdf("positioned");
+        build_test_pdf(&path, true, false, 0);
+
+        let mut positioned = None;
+        let summary = inspect_pdf(&path, |page| {
+            positioned = page.positioned_text;
+            Ok(())
+        }).unwrap();
+
+        let lines = positioned.expect("supported horizontal text should have positions");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello PDF");
+        assert_eq!(lines[0].x, 72.0);
+        assert_eq!(lines[0].y, 720.0);
+        assert_eq!(lines[0].font_size_points, 12.0);
+        assert!(summary.warnings.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rotated_page_keeps_text_fallback_without_claiming_positions() {
+        let path = temporary_pdf("rotated-position-fallback");
+        build_test_pdf(&path, true, false, 90);
+
+        let mut captured = None;
+        inspect_pdf(&path, |page| {
+            assert!(page.positioned_text.is_none());
+            assert!(page.warnings.iter().any(|warning| warning.contains("rotated PDF pages")));
+            captured = page.extracted_text;
+            Ok(())
+        }).unwrap();
+
+        assert!(captured.unwrap_or_default().contains("Hello PDF"));
+        fs::remove_file(path).unwrap();
+    }
+
 }
