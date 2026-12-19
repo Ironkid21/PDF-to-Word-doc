@@ -38,19 +38,9 @@ impl PdfConverterApp {
         };
     }
 
-    fn prepare_selected_items(&mut self) {
-        let (pdfs, warnings) = crate::intake::selection::discover_pdfs(&self.selected_items);
-        self.items = pdfs;
-        self.status = if warnings.is_empty() {
-            format!("Discovered {} unique PDF file(s).", self.items.len())
-        } else {
-            warnings.join(" | ")
-        };
-    }
-
     fn start_job(&mut self) {
-        if self.items.is_empty() {
-            self.status = "No processable PDFs were found. ZIP extraction is not available in this prototype yet; choose a PDF or a folder containing PDFs.".into();
+        if self.selected_items.is_empty() {
+            self.status = "Select at least one PDF, folder or ZIP archive.".into();
             return;
         }
         if self.methods.is_empty() {
@@ -58,8 +48,35 @@ impl PdfConverterApp {
             return;
         }
 
+        // ZIPs are deliberately blocked until safe extraction is implemented.
+        // This prevents a mixed submission from silently processing only its PDFs.
+        if self.selected_items.iter().any(|item| item.kind == "ZIP") {
+            self.status = "This submission includes a ZIP archive. ZIP extraction is not implemented in this build, so no files were started. Remove the ZIP or wait for archive support.".into();
+            return;
+        }
+
+        // Folder traversal and content hashing happen only after the user chooses
+        // conversion methods and presses Process. No full-file hashing is done
+        // while the user is still selecting files or navigating the wizard.
+        let (pdfs, warnings) = crate::intake::selection::discover_pdfs(&self.selected_items);
+        self.items = pdfs;
+
+        if self.items.is_empty() {
+            self.status = if warnings.is_empty() {
+                "No processable PDF files were found in the selected items.".into()
+            } else {
+                warnings.join(" | ")
+            };
+            return;
+        }
+
+        self.status = if warnings.is_empty() {
+            format!("{} unique PDF file(s) queued.", self.items.len())
+        } else {
+            format!("{} unique PDF file(s) queued. {}", self.items.len(), warnings.join(" | "))
+        };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
-        self.status = "Job configuration locked. Conversion engine integration is pending.".into();
+        self.status.push_str(" Conversion engine integration is pending.");
         self.stage = Stage::Processing;
     }
 
@@ -100,7 +117,6 @@ impl eframe::App for PdfConverterApp {
                 }
                 Stage::Files => {
                     if gui::file_selection::show(ui, &mut self.selected_items, &mut self.status) {
-                        self.prepare_selected_items();
                         next_stage = Some(Stage::Methods);
                     }
                 }
