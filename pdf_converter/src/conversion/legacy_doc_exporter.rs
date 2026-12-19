@@ -338,7 +338,10 @@ mod tests {
 
     #[test]
     fn profile_directory_is_encoded_as_a_file_url() {
-        let path = std::env::temp_dir().join("LibreOffice Profile With Spaces");
+        let path = std::env::temp_dir().join(format!(
+            "LibreOffice Profile With Spaces {}",
+            Uuid::new_v4()
+        ));
         fs::create_dir_all(&path).unwrap();
         let url = Url::from_directory_path(&path).unwrap();
         assert!(url.as_str().starts_with("file:///"));
