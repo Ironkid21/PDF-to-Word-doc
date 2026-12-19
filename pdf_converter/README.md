@@ -10,12 +10,13 @@ This repository is the **initial application foundation**, not the completed con
 - Five-stage wizard shell and dark visual theme.
 - Standalone/LAN mode selection UI.
 - PDF file selection, folder selection and drag/drop.
-- Recursive folder scanning for PDFs.
-- SHA-256 duplicate detection for PDFs added to the selection.
+- Submission-item accounting: each selected PDF, folder or ZIP counts as one item toward the 30-item limit; only one ZIP is accepted per submission.
+- Recursive folder scanning that expands nested PDFs into the processing list without counting each discovered PDF as a separate selected item.
+- SHA-256 duplicate detection across discovered PDFs.
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: ZIP/nested ZIP extraction, OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: ZIP/nested ZIP extraction (ZIP selection and validation are in place, but archive contents are not yet extracted), OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
