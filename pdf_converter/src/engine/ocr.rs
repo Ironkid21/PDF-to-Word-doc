@@ -20,7 +20,7 @@ pub struct TesseractEngine {
     available_languages: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OcrWordBox {
     pub page_number: u32,
     pub block_number: u32,
