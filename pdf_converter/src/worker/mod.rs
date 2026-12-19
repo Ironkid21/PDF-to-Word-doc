@@ -507,6 +507,10 @@ fn run_worker(
                 continue;
             }
 
+            record_method_started(
+                &sender, &mut history, &job_id, one_based_file_index, *method,
+            );
+
             const MAX_CONVERSION_ATTEMPTS: usize = 2;
             let mut conversion_result = None;
 
@@ -565,6 +569,10 @@ fn run_worker(
                         *method,
                         &final_path,
                     );
+                    record_method_finished(
+                        &sender, &mut history, &job_id, one_based_file_index,
+                        *method, "Completed", Some(&final_path),
+                    );
                 }
                 Err(error) => {
                     failed_operations += 1;
@@ -585,6 +593,10 @@ fn run_worker(
                         "error",
                         Some(*method),
                         &message,
+                    );
+                    record_method_finished(
+                        &sender, &mut history, &job_id, one_based_file_index,
+                        *method, "Failed", None,
                     );
                 }
             }
@@ -826,6 +838,38 @@ fn record_output(
             output_path,
         ) {
             send_history_warning(sender, format!("Could not save output history: {error:#}"));
+        }
+    }
+}
+
+fn record_method_started(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    method: ConversionMethod,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_method_started(job_id, file_index, method) {
+            send_history_warning(sender, format!("Could not save conversion checkpoint: {error:#}"));
+        }
+    }
+}
+
+fn record_method_finished(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    method: ConversionMethod,
+    status: &str,
+    output_path: Option<&Path>,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_method_finished(
+            job_id, file_index, method, status, output_path,
+        ) {
+            send_history_warning(sender, format!("Could not finish conversion checkpoint: {error:#}"));
         }
     }
 }
