@@ -6,3 +6,4 @@ pub mod pdf_renderer;
 pub mod ocr_pipeline;
 pub mod document_model;
 pub mod layout_pipeline;
+pub mod layout_reconstruction;
