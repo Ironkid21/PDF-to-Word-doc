@@ -137,7 +137,7 @@ pub fn suggested_legacy_doc_path(
             }
         })
         .collect::<String>();
-    stem = stem.trim_matches([' ', '.']).to_string();
+    stem = stem.trim_matches(|character| character == ' ' || character == '.').to_string();
 
     if stem.is_empty() {
         stem = "converted-document".to_string();
