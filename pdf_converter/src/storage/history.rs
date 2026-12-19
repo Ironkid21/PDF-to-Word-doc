@@ -895,7 +895,7 @@ mod tests {
         {
             let mut history = JobHistoryStore::open(&db_path).unwrap();
             history
-                .create_job("job-1", AppMode::Standalone, &items, &methods)
+                .create_job("job-1", AppMode::Standalone, &items, &methods, &crate::storage::settings::AppSettings::default())
                 .unwrap();
             history
                 .record_file_started("job-1", 1, "private-source.pdf")
@@ -959,6 +959,7 @@ mod tests {
                 AppMode::Standalone,
                 &[],
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history
@@ -994,6 +995,7 @@ mod tests {
                     AppMode::Standalone,
                     &items,
                     &[ConversionMethod::BilingualTable],
+                    &crate::storage::settings::AppSettings::default(),
                 )
                 .unwrap();
             history
@@ -1123,6 +1125,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &crate::storage::settings::AppSettings::default(),
             ).unwrap();
             history.record_method_started(
                 "job-checkpoint", 1, ConversionMethod::BilingualTable,
