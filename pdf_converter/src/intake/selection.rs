@@ -2,10 +2,9 @@ use crate::core::models::{JobItem, SubmissionItem};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
+use tempfile::TempDir;
 use walkdir::WalkDir;
 
-/// Add one user-selected item. The 30-item limit applies to selected paths,
-/// not to the number of PDFs found inside a selected folder or ZIP.
 pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
     if !path.exists() {
         bail!("The selected path no longer exists: {}", path.display());
@@ -22,8 +21,6 @@ pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
         bail!("Unsupported input. Select a PDF, folder or ZIP archive.");
     };
 
-    // Check duplicates before capacity rules so re-adding an existing path is
-    // harmless even when the submission has already reached its item limit.
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if items.iter().any(|item| item.path == canonical) {
         return Ok(());
@@ -48,25 +45,38 @@ pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Expand selected PDFs and folders into an ordered PDF work list.
-/// ZIP expansion is intentionally handled by the archive manager, not here.
-pub fn discover_pdfs(items: &[SubmissionItem]) -> (Vec<JobItem>, Vec<String>) {
+/// Expands selected items into the FIFO PDF work list after method selection.
+/// The returned TempDir must be retained until the job no longer needs any
+/// PDF extracted from the selected ZIP archive.
+pub fn discover_pdfs(
+    items: &[SubmissionItem],
+) -> (Vec<JobItem>, Vec<String>, Option<TempDir>) {
     let mut pdfs = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_hashes = std::collections::HashSet::new();
+    let mut archive_workspace = None;
 
     for selected in items {
         match selected.kind.as_str() {
             "PDF" => {
-                if let Err(e) = add_pdf(&mut pdfs, &mut seen_hashes, &selected.path, "PDF") {
-                    warnings.push(e.to_string());
+                if let Err(error) = add_pdf(
+                    &mut pdfs,
+                    &mut seen_hashes,
+                    &selected.path,
+                    "PDF",
+                    None,
+                ) {
+                    warnings.push(error.to_string());
                 }
             }
             "Folder" => {
                 let mut discovered = Vec::new();
                 let mut skipped_types = std::collections::BTreeMap::<String, usize>::new();
 
-                for entry in WalkDir::new(&selected.path).follow_links(false).sort_by_file_name() {
+                for entry in WalkDir::new(&selected.path)
+                    .follow_links(false)
+                    .sort_by_file_name()
+                {
                     match entry {
                         Ok(entry) if entry.file_type().is_file() => {
                             let path = entry.path();
@@ -91,7 +101,10 @@ pub fn discover_pdfs(items: &[SubmissionItem]) -> (Vec<JobItem>, Vec<String>) {
                 }
 
                 if discovered.is_empty() {
-                    warnings.push(format!("No PDF files were found in folder: {}", selected.display_name));
+                    warnings.push(format!(
+                        "No PDF files were found in folder: {}",
+                        selected.display_name
+                    ));
                 }
 
                 if !skipped_types.is_empty() {
@@ -106,19 +119,48 @@ pub fn discover_pdfs(items: &[SubmissionItem]) -> (Vec<JobItem>, Vec<String>) {
                 }
 
                 for file in discovered {
-                    if let Err(error) = add_pdf(&mut pdfs, &mut seen_hashes, &file, "Folder") {
+                    if let Err(error) = add_pdf(
+                        &mut pdfs,
+                        &mut seen_hashes,
+                        &file,
+                        "Folder",
+                        None,
+                    ) {
                         warnings.push(error.to_string());
                     }
                 }
             }
-            "ZIP" => warnings.push(format!(
-                "ZIP archive '{}' is selected, but safe archive extraction has not yet been implemented.",
+            "ZIP" => {
+                match super::archive_manager::extract_zip_tree(&selected.path) {
+                    Ok(extraction) => {
+                        warnings.extend(extraction.warnings.iter().cloned());
+                        for extracted in &extraction.pdfs {
+                            if let Err(error) = add_pdf(
+                                &mut pdfs,
+                                &mut seen_hashes,
+                                &extracted.path,
+                                "ZIP",
+                                Some(extracted.display_name.clone()),
+                            ) {
+                                warnings.push(error.to_string());
+                            }
+                        }
+                        archive_workspace = Some(extraction.workspace);
+                    }
+                    Err(error) => warnings.push(format!(
+                        "ZIP archive '{}' could not be processed: {error:#}",
+                        selected.display_name
+                    )),
+                }
+            }
+            _ => warnings.push(format!(
+                "Unsupported submission item: {}",
                 selected.display_name
             )),
-            _ => warnings.push(format!("Unsupported submission item: {}", selected.display_name)),
         }
     }
-    (pdfs, warnings)
+
+    (pdfs, warnings, archive_workspace)
 }
 
 fn add_pdf(
@@ -126,21 +168,33 @@ fn add_pdf(
     seen_hashes: &mut std::collections::HashSet<String>,
     path: &Path,
     kind: &str,
+    display_name_override: Option<String>,
 ) -> Result<()> {
-    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buffer = [0u8; 64 * 1024];
+
     loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 { break; }
-        hasher.update(&buf[..n]);
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
     }
+
     let hash = hex::encode(hasher.finalize());
     if !seen_hashes.insert(hash.clone()) {
         return Ok(());
     }
-    let display_name = path.file_name().and_then(|s| s.to_str())
-        .unwrap_or("document.pdf").to_string();
+
+    let display_name = display_name_override.unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document.pdf")
+            .to_string()
+    });
+
     items.push(JobItem {
         path: path.to_path_buf(),
         display_name,
@@ -150,14 +204,16 @@ fn add_pdf(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("pdf-converter-{label}-{}", uuid::Uuid::new_v4()))
+        std::env::temp_dir().join(format!(
+            "pdf-converter-{label}-{}",
+            uuid::Uuid::new_v4()
+        ))
     }
 
     #[test]
@@ -173,9 +229,10 @@ mod tests {
         assert_eq!(selected.len(), 1, "a folder counts as one selected item");
         assert_eq!(selected[0].kind, "Folder");
 
-        let (pdfs, warnings) = discover_pdfs(&selected);
+        let (pdfs, warnings, workspace) = discover_pdfs(&selected);
         assert!(warnings.is_empty());
         assert_eq!(pdfs.len(), 2, "nested PDFs are discovered for processing");
+        assert!(workspace.is_none());
 
         fs::remove_dir_all(root).unwrap();
     }
