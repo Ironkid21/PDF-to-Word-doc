@@ -444,7 +444,10 @@ mod tests {
         if include_image {
             operations.extend([
                 Operation::new("q", vec![]),
-                Operation::new("10", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![10.into(), 0.into(), 0.into(), 10.into(), 10.into(), 10.into()],
+                ),
                 Operation::new("Do", vec!["Im1".into()]),
                 Operation::new("Q", vec![]),
             ]);
