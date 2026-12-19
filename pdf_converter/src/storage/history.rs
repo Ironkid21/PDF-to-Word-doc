@@ -1273,7 +1273,9 @@ mod tests {
         let output = env::temp_dir().join(format!("resume-output-{}.doc", uuid::Uuid::new_v4()));
         fs::write(&input, b"test PDF placeholder").unwrap();
         fs::write(&output, b"test output placeholder").unwrap();
-        let items = vec![sample_item(&input, "resume-input.pdf")];
+        let mut resume_item = sample_item(&input, "resume-input.pdf");
+        resume_item.sha256 = Some(sha256_file(&input).unwrap());
+        let items = vec![resume_item];
         {
             let mut history = JobHistoryStore::open(&db_path).unwrap();
             history.create_job(
