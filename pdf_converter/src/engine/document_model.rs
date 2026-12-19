@@ -292,10 +292,15 @@ impl PageLayoutModel {
         }
 
         let mut summary = OcrMergeSummary::default();
-        for words in words_by_line.into_values() {
+        for mut words in words_by_line.into_values() {
             if words.is_empty() {
                 continue;
             }
+
+            // Tesseract TSV rows are usually emitted in word order, but keep
+            // the model deterministic if an engine/version returns them out
+            // of sequence. Use the left coordinate as a stable tie-breaker.
+            words.sort_by_key(|word| (word.word_number, word.left));
 
             let text = words
                 .iter()
@@ -432,19 +437,14 @@ pub struct OcrMergeSummary {
 }
 
 fn duplicate_key(text: &str) -> String {
-    let alphanumeric: String = text
-        .chars()
-        .filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-
-    // Symbols-only lines are valid content too. Do not collapse all such
-    // lines into the same empty duplicate key.
-    if alphanumeric.is_empty() {
-        text.trim().to_lowercase()
-    } else {
-        alphanumeric
-    }
+    // Normalize case and whitespace only. Removing punctuation or symbols can
+    // merge distinct source content (for example, "C++" and "C", or "A-B"
+    // and "AB"). Duplicate suppression must be conservative because a false
+    // match would silently discard OCR text from the editable output.
+    text.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,9 +624,35 @@ mod tests {
     }
 
     #[test]
-    fn symbols_only_lines_do_not_share_an_empty_duplicate_key() {
+    fn duplicate_matching_normalizes_case_and_whitespace() {
+        assert_eq!(
+            duplicate_key("  Invoice   Number 12345 "),
+            duplicate_key("invoice number 12345")
+        );
+    }
+
+    #[test]
+    fn duplicate_matching_preserves_meaningful_punctuation_and_symbols() {
+        assert_ne!(duplicate_key("C++"), duplicate_key("C"));
+        assert_ne!(duplicate_key("A-B"), duplicate_key("AB"));
+        assert_ne!(duplicate_key("Invoice #123"), duplicate_key("Invoice 123"));
         assert_ne!(duplicate_key("—"), duplicate_key("•"));
-        assert_eq!(duplicate_key("Invoice #123"), duplicate_key("invoice 123"));
+    }
+
+    #[test]
+    fn ocr_words_are_sorted_by_word_number_before_line_assembly() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let result = ocr_result(vec![
+            word("world", 1, 2, 45, 20),
+            word("Hello", 1, 1, 10, 20),
+        ]);
+
+        let merged = page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(merged.ocr_lines_added, 1);
+        assert_eq!(page.text_blocks[0].plain_text(), "Hello world");
     }
 
     #[test]
