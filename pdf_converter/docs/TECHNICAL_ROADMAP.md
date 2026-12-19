@@ -36,3 +36,11 @@
 6. Color_Table and Color_Source document generation, memory-bounded serialization and genuine DOC export.
 7. Independent background worker and LAN host/client.
 8. Validation, performance, security and Windows packaging.
+
+## Worker process integration
+
+- [x] Launch conversion through a supervised `--worker` child process.
+- [x] Forward JSON Lines worker events to the existing GUI event receiver.
+- [x] Send cooperative cancellation to the child over stdin.
+- [ ] Add durable job checkpoints and resume after an unexpected process exit.
+- [ ] Add bounded worker restart policy and explicit timeout handling.
