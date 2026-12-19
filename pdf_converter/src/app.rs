@@ -10,6 +10,7 @@ pub struct PdfConverterApp {
     mode: Option<AppMode>,
     selected_items: Vec<SubmissionItem>,
     items: Vec<JobItem>,
+    _archive_workspace: Option<tempfile::TempDir>,
     methods: Vec<ConversionMethod>,
     status: String,
     job_id: Option<String>,
@@ -22,6 +23,7 @@ impl PdfConverterApp {
             mode: None,
             selected_items: vec![],
             items: vec![],
+            _archive_workspace: None,
             methods: vec![],
             status: "Ready".into(),
             job_id: None,
@@ -48,20 +50,15 @@ impl PdfConverterApp {
             return;
         }
 
-        // ZIPs are deliberately blocked until safe extraction is implemented.
-        // This prevents a mixed submission from silently processing only its PDFs.
-        if self.selected_items.iter().any(|item| item.kind == "ZIP") {
-            self.status = "This submission includes a ZIP archive. ZIP extraction is not implemented in this build, so no files were started. Remove the ZIP or wait for archive support.".into();
-            return;
-        }
-
-        // Folder traversal and content hashing happen only after the user chooses
-        // conversion methods and presses Process. No full-file hashing is done
-        // while the user is still selecting files or navigating the wizard.
-        let (pdfs, warnings) = crate::intake::selection::discover_pdfs(&self.selected_items);
+        // Folder traversal, archive extraction and content hashing happen only
+        // after the user chooses conversion methods and presses Process.
+        let (pdfs, warnings, archive_workspace) =
+            crate::intake::selection::discover_pdfs(&self.selected_items);
         self.items = pdfs;
+        self._archive_workspace = archive_workspace;
 
         if self.items.is_empty() {
+            self._archive_workspace = None;
             self.status = if warnings.is_empty() {
                 "No processable PDF files were found in the selected items.".into()
             } else {
@@ -73,7 +70,11 @@ impl PdfConverterApp {
         self.status = if warnings.is_empty() {
             format!("{} unique PDF file(s) queued.", self.items.len())
         } else {
-            format!("{} unique PDF file(s) queued. {}", self.items.len(), warnings.join(" | "))
+            format!(
+                "{} unique PDF file(s) queued. Warnings: {}",
+                self.items.len(),
+                warnings.join(" | ")
+            )
         };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
         self.status.push_str(" Conversion engine integration is pending.");
@@ -83,6 +84,7 @@ impl PdfConverterApp {
     fn start_new_run(&mut self) {
         self.selected_items.clear();
         self.items.clear();
+        self._archive_workspace = None;
         self.methods.clear();
         self.job_id = None;
         self.status = "Ready for a new run.".into();
