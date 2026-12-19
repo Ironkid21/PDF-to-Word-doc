@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use fs2::FileExt;
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::{
     env, fs::{self, File, OpenOptions},
     io,
@@ -431,6 +431,21 @@ impl JobHistoryStore {
             "Job resumed; existing completed outputs were retained.", &now)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn completed_output_for_method(
+        &self,
+        job_id: &str,
+        file_index: usize,
+        method: ConversionMethod,
+    ) -> Result<Option<PathBuf>> {
+        let path: Option<String> = self.connection.query_row(
+            "SELECT output_path FROM job_method_runs
+             WHERE job_id = ?1 AND file_index = ?2 AND method = ?3 AND status = 'Completed'",
+            params![job_id, file_index as i64, method_name(method)],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(path.map(PathBuf::from))
     }
 
     pub fn completed_methods_for_file(
