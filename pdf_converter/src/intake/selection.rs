@@ -64,23 +64,50 @@ pub fn discover_pdfs(items: &[SubmissionItem]) -> (Vec<JobItem>, Vec<String>) {
             }
             "Folder" => {
                 let mut discovered = Vec::new();
+                let mut skipped_types = std::collections::BTreeMap::<String, usize>::new();
+
                 for entry in WalkDir::new(&selected.path).follow_links(false).sort_by_file_name() {
                     match entry {
-                        Ok(entry) if entry.file_type().is_file()
-                            && entry.path().extension().and_then(|s| s.to_str())
-                                .is_some_and(|s| s.eq_ignore_ascii_case("pdf")) => {
-                                    discovered.push(entry.path().to_path_buf());
-                                }
+                        Ok(entry) if entry.file_type().is_file() => {
+                            let path = entry.path();
+                            let is_pdf = path.extension().and_then(|s| s.to_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"));
+
+                            if is_pdf {
+                                discovered.push(path.to_path_buf());
+                            } else {
+                                let extension = path.extension().and_then(|s| s.to_str())
+                                    .map(|s| format!(".{}", s.to_ascii_lowercase()))
+                                    .unwrap_or_else(|| "(no extension)".to_string());
+                                *skipped_types.entry(extension).or_insert(0) += 1;
+                            }
+                        }
                         Ok(_) => {}
-                        Err(e) => warnings.push(format!("Folder scan warning in {}: {e}", selected.display_name)),
+                        Err(error) => warnings.push(format!(
+                            "Folder scan warning in {}: {error}",
+                            selected.display_name
+                        )),
                     }
                 }
+
                 if discovered.is_empty() {
                     warnings.push(format!("No PDF files were found in folder: {}", selected.display_name));
                 }
+
+                if !skipped_types.is_empty() {
+                    let summary = skipped_types.iter()
+                        .map(|(extension, count)| format!("{extension}: {count}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    warnings.push(format!(
+                        "Unsupported files skipped in '{}': {summary}",
+                        selected.display_name
+                    ));
+                }
+
                 for file in discovered {
-                    if let Err(e) = add_pdf(&mut pdfs, &mut seen_hashes, &file, "Folder") {
-                        warnings.push(e.to_string());
+                    if let Err(error) = add_pdf(&mut pdfs, &mut seen_hashes, &file, "Folder") {
+                        warnings.push(error.to_string());
                     }
                 }
             }
