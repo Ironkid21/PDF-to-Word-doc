@@ -1,0 +1,549 @@
+//! First-pass, page-at-a-time PDF inspection using lopdf.
+//!
+//! This module extracts a page's selectable text, page geometry and image
+//! XObject metadata. It does not render the page or perform OCR. The callback
+//! receives each page's content immediately so the caller can hand it to the
+//! next pipeline stage without retaining all page text in memory.
+
+use anyhow::{anyhow, Context, Result};
+use lopdf::{Document, Object, ObjectId};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Maximum decompressed PDF page-content/font data used by one text extraction.
+/// This is a per-page safety bound, not an input PDF file-size limit.
+pub const MAX_PAGE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageContentKind {
+    /// Selectable text was found and no image XObject was found.
+    DigitalText,
+    /// An image XObject was found but no selectable text was found.
+    /// This is an OCR candidate, not proof that the page is a scan.
+    ImageBasedCandidate,
+    /// Both selectable text and one or more image XObjects were found.
+    MixedContent,
+    /// Neither selectable text nor image XObjects were found.
+    /// The page may be blank or contain vector-only content.
+    NoExtractableText,
+    /// Text or image inspection failed, so the page could not be classified.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentContentKind {
+    Digital,
+    ScannedCandidate,
+    Mixed,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PageGeometry {
+    /// PDF user-space coordinates: [left, bottom, right, top].
+    pub media_box: Option<[f64; 4]>,
+    pub crop_box: Option<[f64; 4]>,
+    /// Raw clockwise page rotation from the PDF page tree, in degrees.
+    pub rotation_degrees: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfImageInfo {
+    pub width: i64,
+    pub height: i64,
+    pub color_space: Option<String>,
+    pub bits_per_component: Option<i64>,
+    pub filters: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedPage {
+    pub page_number: u32,
+    pub content_kind: PageContentKind,
+    /// None means extraction failed; Some("") means extraction succeeded
+    /// but no selectable text was found.
+    pub extracted_text: Option<String>,
+    pub geometry: PageGeometry,
+    pub images: Vec<PdfImageInfo>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageInspectionSummary {
+    pub page_number: u32,
+    pub content_kind: PageContentKind,
+    pub text_character_count: Option<usize>,
+    pub image_count: usize,
+    pub geometry: PageGeometry,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfInspectionSummary {
+    pub source_path: PathBuf,
+    pub file_size_bytes: u64,
+    pub pdf_version: String,
+    pub page_count: usize,
+    pub document_kind: DocumentContentKind,
+    pub pages: Vec<PageInspectionSummary>,
+    pub warnings: Vec<String>,
+}
+
+/// Loads one PDF and visits its pages in PDF page-tree order.
+///
+/// The callback receives one page at a time. It can write the text into a
+/// temporary document model or pass it to the next conversion stage. The
+/// inspection summary deliberately stores counts/metadata, not page text.
+///
+/// No OCR is performed here. Image-only pages are marked as OCR candidates;
+/// vector-only/empty pages are left uncertain rather than incorrectly called
+/// scanned pages.
+pub fn inspect_pdf<F>(path: &Path, mut on_page: F) -> Result<PdfInspectionSummary>
+where
+    F: FnMut(ExtractedPage) -> Result<()>,
+{
+    if !path.is_file() {
+        return Err(anyhow!("PDF file does not exist or is not a file: {}", path.display()));
+    }
+
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("Could not read PDF file metadata: {}", path.display()))?;
+    let document = Document::load(path)
+        .with_context(|| {
+            format!(
+                "Could not open PDF '{}'. The file may be damaged, unsupported or password-protected.",
+                path.display()
+            )
+        })?;
+
+    let page_map = document.get_pages();
+    if page_map.is_empty() {
+        return Err(anyhow!("The PDF contains no readable pages: {}", path.display()));
+    }
+
+    let mut page_summaries = Vec::with_capacity(page_map.len());
+    let mut document_warnings = Vec::new();
+
+    for (page_number, page_id) in page_map {
+        let mut page_warnings = Vec::new();
+
+        let extracted_text = match document.extract_text_with_limit(
+            &[page_number],
+            MAX_PAGE_DECOMPRESSED_BYTES,
+        ) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                page_warnings.push(format!(
+                    "Text extraction failed on page {page_number}: {error}"
+                ));
+                None
+            }
+        };
+
+        let images = match document.get_page_images(page_id) {
+            Ok(images) => images
+                .into_iter()
+                .map(|image| PdfImageInfo {
+                    width: image.width,
+                    height: image.height,
+                    color_space: image.color_space,
+                    bits_per_component: image.bits_per_component,
+                    filters: image.filters.unwrap_or_default(),
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                page_warnings.push(format!(
+                    "Image inspection failed on page {page_number}: {error}"
+                ));
+                Vec::new()
+            }
+        };
+
+        let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
+        let content_kind = classify_page(extracted_text.as_deref(), images.len());
+
+        let text_character_count = extracted_text
+            .as_ref()
+            .map(|text| text.chars().count());
+
+        let summary = PageInspectionSummary {
+            page_number,
+            content_kind,
+            text_character_count,
+            image_count: images.len(),
+            geometry: geometry.clone(),
+            warnings: page_warnings.clone(),
+        };
+
+        on_page(ExtractedPage {
+            page_number,
+            content_kind,
+            extracted_text,
+            geometry,
+            images,
+            warnings: page_warnings,
+        })?;
+
+        if !summary.warnings.is_empty() {
+            document_warnings.extend(
+                summary.warnings.iter().map(|warning| {
+                    format!("Page {}: {warning}", summary.page_number)
+                }),
+            );
+        }
+        page_summaries.push(summary);
+    }
+
+    let document_kind = classify_document(&page_summaries);
+    let pdf_version = document.version.clone();
+
+    Ok(PdfInspectionSummary {
+        source_path: path.to_path_buf(),
+        file_size_bytes: metadata.len(),
+        pdf_version,
+        page_count: page_summaries.len(),
+        document_kind,
+        pages: page_summaries,
+        warnings: document_warnings,
+    })
+}
+
+fn classify_page(text: Option<&str>, image_count: usize) -> PageContentKind {
+    match (text, image_count > 0) {
+        (Some(text), true) if !text.trim().is_empty() => PageContentKind::MixedContent,
+        (Some(text), false) if !text.trim().is_empty() => PageContentKind::DigitalText,
+        (Some(text), true) if text.trim().is_empty() => PageContentKind::ImageBasedCandidate,
+        (Some(_), false) => PageContentKind::NoExtractableText,
+        (None, _) => PageContentKind::Uncertain,
+    }
+}
+
+fn classify_document(pages: &[PageInspectionSummary]) -> DocumentContentKind {
+    if pages.is_empty() {
+        return DocumentContentKind::Uncertain;
+    }
+
+    if pages.iter().any(|page| page.content_kind == PageContentKind::MixedContent) {
+        return DocumentContentKind::Mixed;
+    }
+
+    let digital = pages.iter().any(|page| page.content_kind == PageContentKind::DigitalText);
+    let image_candidate = pages
+        .iter()
+        .any(|page| page.content_kind == PageContentKind::ImageBasedCandidate);
+
+    match (digital, image_candidate) {
+        (true, true) => DocumentContentKind::Mixed,
+        (true, false)
+            if pages.iter().all(|page| {
+                matches!(
+                    page.content_kind,
+                    PageContentKind::DigitalText | PageContentKind::NoExtractableText
+                )
+            }) =>
+        {
+            DocumentContentKind::Digital
+        }
+        (false, true)
+            if pages
+                .iter()
+                .all(|page| page.content_kind == PageContentKind::ImageBasedCandidate) =>
+        {
+            DocumentContentKind::ScannedCandidate
+        }
+        _ => DocumentContentKind::Uncertain,
+    }
+}
+
+fn inspect_page_geometry(
+    document: &Document,
+    page_id: ObjectId,
+    warnings: &mut Vec<String>,
+) -> PageGeometry {
+    let media_box = match inherited_page_attribute(document, page_id, b"MediaBox") {
+        Ok(Some(object)) => match parse_rectangle(document, &object) {
+            Ok(Some(rectangle)) => Some(rectangle),
+            Ok(None) => {
+                warnings.push("The page MediaBox is missing or malformed.".into());
+                None
+            }
+            Err(error) => {
+                warnings.push(format!("The page MediaBox could not be read: {error}"));
+                None
+            }
+        },
+        Ok(None) => {
+            warnings.push("The page tree does not provide a MediaBox.".into());
+            None
+        }
+        Err(error) => {
+            warnings.push(format!("The page MediaBox could not be resolved: {error}"));
+            None
+        }
+    };
+
+    let crop_box = match inherited_page_attribute(document, page_id, b"CropBox") {
+        Ok(Some(object)) => match parse_rectangle(document, &object) {
+            Ok(Some(rectangle)) => Some(rectangle),
+            Ok(None) => {
+                warnings.push("The page CropBox is malformed; MediaBox will be used.".into());
+                media_box
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "The page CropBox could not be read; MediaBox will be used: {error}"
+                ));
+                media_box
+            }
+        },
+        Ok(None) => media_box,
+        Err(error) => {
+            warnings.push(format!(
+                "The page CropBox could not be resolved; MediaBox will be used: {error}"
+            ));
+            media_box
+        }
+    };
+
+    let rotation_degrees = match inherited_page_attribute(document, page_id, b"Rotate") {
+        Ok(Some(object)) => match document.dereference(&object) {
+            Ok((_, value)) => match value.as_i64() {
+                Ok(rotation) => Some(rotation),
+                Err(_) => {
+                    warnings.push("The page rotation value is not an integer.".into());
+                    None
+                }
+            },
+            Err(error) => {
+                warnings.push(format!("The page rotation value could not be resolved: {error}"));
+                None
+            }
+        },
+        Ok(None) => Some(0),
+        Err(error) => {
+            warnings.push(format!("The page rotation could not be resolved: {error}"));
+            None
+        }
+    };
+
+    PageGeometry {
+        media_box,
+        crop_box,
+        rotation_degrees,
+    }
+}
+
+/// Resolves an inheritable page-tree property without recursing indefinitely
+/// if a malformed PDF contains a parent-reference cycle.
+fn inherited_page_attribute(
+    document: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> lopdf::Result<Option<Object>> {
+    let mut current = page_id;
+    let mut visited = HashSet::new();
+
+    loop {
+        if !visited.insert(current) {
+            return Err(lopdf::Error::ReferenceCycle(current));
+        }
+
+        let node = document.get_dictionary(current)?;
+        if let Ok(value) = node.get(key) {
+            match document.dereference(value) {
+                Ok((_, Object::Null)) | Err(lopdf::Error::ObjectNotFound(_)) => {}
+                Ok(_) => return Ok(Some(value.clone())),
+                Err(error) => return Err(error),
+            }
+        }
+
+        match node.get(b"Parent") {
+            Err(_) | Ok(Object::Null) => return Ok(None),
+            Ok(parent) => current = parent.as_reference()?,
+        }
+    }
+}
+
+fn parse_rectangle(document: &Document, object: &Object) -> Result<Option<[f64; 4]>> {
+    let (_, resolved) = document.dereference(object)?;
+    let Object::Array(values) = resolved else {
+        return Ok(None);
+    };
+    if values.len() != 4 {
+        return Ok(None);
+    }
+
+    let mut coordinates = [0.0_f64; 4];
+    for (index, value) in values.iter().enumerate() {
+        let (_, resolved_value) = document.dereference(value)?;
+        coordinates[index] = resolved_value.as_float_f64()?;
+    }
+    Ok(Some(coordinates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{
+        content::{Content, Operation},
+        dictionary,
+        Dictionary, Object, Stream,
+    };
+    use std::fs;
+
+    fn build_test_pdf(path: &Path, include_text: bool, include_image: bool) {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+
+        let mut resources = Dictionary::new();
+        if include_text {
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Courier",
+            });
+            let mut fonts = Dictionary::new();
+            fonts.set("F1", font_id);
+            resources.set("Font", fonts);
+        }
+
+        if include_image {
+            let image_id = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 2,
+                    "Height" => 2,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                vec![0_u8; 12],
+            ));
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Im1", image_id);
+            resources.set("XObject", xobjects);
+        }
+
+        let resources_id = document.add_object(resources);
+        let mut operations = Vec::new();
+
+        if include_text {
+            operations.extend([
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello PDF")]),
+                Operation::new("ET", vec![]),
+            ]);
+        }
+
+        if include_image {
+            operations.extend([
+                Operation::new("q", vec![]),
+                Operation::new("10", vec![]),
+                Operation::new("Do", vec!["Im1".into()]),
+                Operation::new("Q", vec![]),
+            ]);
+        }
+
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            Content { operations }.encode().unwrap(),
+        ));
+
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Rotate" => 90,
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        document.save(path).unwrap();
+    }
+
+    fn temporary_pdf(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pdf-converter-{label}-{}.pdf",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn extracts_selectable_text_and_inherited_page_geometry() {
+        let path = temporary_pdf("digital");
+        build_test_pdf(&path, true, false);
+
+        let mut captured_text = String::new();
+        let summary = inspect_pdf(&path, |page| {
+            captured_text = page.extracted_text.unwrap_or_default();
+            assert_eq!(page.content_kind, PageContentKind::DigitalText);
+            Ok(())
+        }).unwrap();
+
+        assert!(captured_text.contains("Hello PDF"));
+        assert_eq!(summary.page_count, 1);
+        assert_eq!(summary.document_kind, DocumentContentKind::Digital);
+        assert_eq!(summary.pages[0].geometry.media_box, Some([0.0, 0.0, 595.0, 842.0]));
+        assert_eq!(summary.pages[0].geometry.crop_box, Some([0.0, 0.0, 595.0, 842.0]));
+        assert_eq!(summary.pages[0].geometry.rotation_degrees, Some(90));
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn identifies_an_image_only_page_as_an_ocr_candidate() {
+        let path = temporary_pdf("image-only");
+        build_test_pdf(&path, false, true);
+
+        let summary = inspect_pdf(&path, |page| {
+            assert_eq!(page.content_kind, PageContentKind::ImageBasedCandidate);
+            assert_eq!(page.images.len(), 1);
+            assert_eq!(page.images[0].width, 2);
+            assert_eq!(page.images[0].height, 2);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(summary.document_kind, DocumentContentKind::ScannedCandidate);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn identifies_a_page_with_text_and_an_image_as_mixed() {
+        let path = temporary_pdf("mixed");
+        build_test_pdf(&path, true, true);
+
+        let summary = inspect_pdf(&path, |page| {
+            assert_eq!(page.content_kind, PageContentKind::MixedContent);
+            assert!(page.extracted_text.unwrap_or_default().contains("Hello PDF"));
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(summary.document_kind, DocumentContentKind::Mixed);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_input_path_returns_a_clear_error() {
+        let path = temporary_pdf("missing");
+        let result = inspect_pdf(&path, |_| Ok(()));
+        assert!(result.is_err());
+    }
+}
