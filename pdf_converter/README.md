@@ -30,6 +30,8 @@ Implemented foundation and engine components:
 - Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
 - Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
 - A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI. LAN mode is explicitly rejected by the local worker rather than silently running as standalone.
+- SQLite Job History stores job IDs, selected mode/methods, input filenames and paths, per-file status/events, output paths, warnings/errors and final counts. It does not store PDF contents, OCR text or passwords.
+- The Job History window shows recent jobs and event details. Deleting a history record leaves generated Word files untouched. Startup recovery marks unfinished jobs from a prior app session as Interrupted, protected by a single-instance recovery lock.
 
 ## Important output distinction
 
