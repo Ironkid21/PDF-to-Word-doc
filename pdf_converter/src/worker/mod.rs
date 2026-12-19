@@ -328,16 +328,22 @@ fn resolve_tesseract(settings: &AppSettings) -> (Option<TesseractEngine>, Option
     }
 }
 
+fn page_kind_needs_ocr(kind: PageContentKind) -> bool {
+    matches!(
+        kind,
+        PageContentKind::ImageBasedCandidate
+            | PageContentKind::MixedContent
+            | PageContentKind::NoExtractableText
+            | PageContentKind::Uncertain
+    )
+}
+
 fn has_ocr_candidates(store: &PageLayoutStore) -> bool {
-    store.inspection().pages.iter().any(|page| {
-        matches!(
-            page.content_kind,
-            PageContentKind::ImageBasedCandidate
-                | PageContentKind::MixedContent
-                | PageContentKind::NoExtractableText
-                | PageContentKind::Uncertain
-        )
-    })
+    store
+        .inspection()
+        .pages
+        .iter()
+        .any(|page| page_kind_needs_ocr(page.content_kind))
 }
 
 fn send_progress(
@@ -386,16 +392,11 @@ mod tests {
 
     #[test]
     fn candidate_page_detection_includes_only_ocr_relevant_classes() {
-        // The store itself is constructed by the PDF/layout integration tests.
-        // This test protects the page-kind policy used by the worker.
-        let candidates = [
-            PageContentKind::ImageBasedCandidate,
-            PageContentKind::MixedContent,
-            PageContentKind::NoExtractableText,
-            PageContentKind::Uncertain,
-        ];
-        assert_eq!(candidates.len(), 4);
-        assert!(!matches!(PageContentKind::DigitalText, PageContentKind::ImageBasedCandidate));
+        assert!(page_kind_needs_ocr(PageContentKind::ImageBasedCandidate));
+        assert!(page_kind_needs_ocr(PageContentKind::MixedContent));
+        assert!(page_kind_needs_ocr(PageContentKind::NoExtractableText));
+        assert!(page_kind_needs_ocr(PageContentKind::Uncertain));
+        assert!(!page_kind_needs_ocr(PageContentKind::DigitalText));
     }
 
     #[test]
