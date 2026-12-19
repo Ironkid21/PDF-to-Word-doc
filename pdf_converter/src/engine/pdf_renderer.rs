@@ -15,7 +15,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PdfRenderOptions {
@@ -153,7 +152,8 @@ impl PdfiumRenderer {
                 )
             })?;
 
-        let page_count = document.pages().len();
+        let page_count = usize::try_from(document.pages().len())
+            .context("PDFium reported a page count outside the supported range")?;
         let workspace = tempfile::Builder::new()
             .prefix("pdf-converter-render-")
             .tempdir()
