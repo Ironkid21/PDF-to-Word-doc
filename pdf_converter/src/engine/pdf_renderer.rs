@@ -12,6 +12,7 @@
 use anyhow::{anyhow, Context, Result};
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -131,6 +132,7 @@ impl PdfiumRenderer {
         &self,
         pdf_path: &Path,
         password: Option<&str>,
+        selected_page_numbers: Option<&HashSet<u32>>,
         options: PdfRenderOptions,
         mut on_page: F,
     ) -> Result<PdfRenderSummary>
@@ -171,6 +173,11 @@ impl PdfiumRenderer {
         for (index, page) in document.pages().iter().enumerate() {
             let page_number = u32::try_from(index + 1)
                 .context("PDF page number exceeded the supported range")?;
+            if !should_render_page(page_number, selected_page_numbers)
+            {
+                continue;
+            }
+
             let image_path = workspace
                 .path()
                 .join(format!("page_{page_number:08}.png"));
@@ -214,6 +221,10 @@ impl PdfiumRenderer {
     }
 }
 
+fn should_render_page(page_number: u32, selected: Option<&HashSet<u32>>) -> bool {
+    selected.is_none_or(|pages| pages.contains(&page_number))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +245,15 @@ mod tests {
             maximum_height_px: 20_000,
         };
         assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn selected_page_filter_only_accepts_explicit_page_numbers() {
+        let selected = HashSet::from([2_u32, 5_u32]);
+        assert!(should_render_page(2, Some(&selected)));
+        assert!(!should_render_page(1, Some(&selected)));
+        assert!(!should_render_page(3, Some(&selected)));
+        assert!(should_render_page(1, None));
     }
 
     #[test]
