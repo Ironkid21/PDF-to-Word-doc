@@ -942,6 +942,7 @@ mod tests {
             display_name: name.to_string(),
             sha256: Some("fake-sha256-for-test".to_string()),
             source_kind: "PDF".to_string(),
+            archive_path: None,
         }
     }
 
