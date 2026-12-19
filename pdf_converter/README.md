@@ -15,6 +15,7 @@ This repository is the **initial application foundation**, not the completed con
 - SHA-256 duplicate detection across discovered PDFs.
 - Initial pure-Rust PDF inspection module using lopdf: page-by-page selectable-text extraction with a per-page decompression bound, inherited MediaBox/CropBox/rotation inspection, and embedded image XObject metadata.
 - The PDF reader reports digital-text, image-based OCR-candidate, mixed and uncertain page classifications, and streams one extracted page at a time to a callback.
+- Initial OCR adapter detects an existing Tesseract installation, inventories installed language packs, and can OCR a supplied page image into text plus word bounding boxes using TSV output. It does not download or install Tesseract or language packs.
 - Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
 - ZIP safeguards for unsafe entry paths, symbolic links, damaged entries and low free disk space. Unsupported archive file types are skipped and reported.
 - ZIP password prompt and decryption for encrypted entries using traditional ZIP encryption and AES; wrong-password retry, skip-protected-archive and cancel actions.
@@ -22,13 +23,14 @@ This repository is the **initial application foundation**, not the completed con
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: OCR, PDF page rendering, text coordinates/font and colour reconstruction, vector-shape analysis, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: connecting OCR to a PDF page renderer, OCR language-pack permission/download workflow, PDF page rendering, text coordinates/font and colour reconstruction, vector-shape analysis, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
 - Windows 10/11 (64-bit)
 - Rust stable toolchain (rustup)
 - Visual Studio Build Tools with the C++ workload (required by some native dependencies)
+- Rust stable 1.85 or later (required by the current PDF parser dependency)
 
 ## Build
 
