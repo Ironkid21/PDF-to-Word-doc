@@ -43,5 +43,7 @@
 - [x] Forward JSON Lines worker events to the existing GUI event receiver.
 - [x] Send cooperative cancellation to the child over stdin.
 - [x] Persist per-file/per-method conversion checkpoints and retain completed method outcomes when a job is marked Interrupted.
-- [ ] Add a user-facing resume flow that safely reopens eligible interrupted jobs and skips verified completed outputs.
+- [x] Add storage APIs to reconstruct interrupted-job inputs/methods and retain completed output references that still exist.
+- [x] Reject resume metadata when original input paths are missing or refer to temporary ZIP extraction paths.
+- [ ] Add a user-facing resume flow, verify input identity/content, and skip completed outputs in the worker.
 - [ ] Add bounded worker restart policy and explicit timeout handling.
