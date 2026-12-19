@@ -394,8 +394,8 @@ pub fn generate_and_validate_word_conversion_docx(
 mod tests {
     use super::*;
     use crate::engine::{
-        document_model::{CoordinateSpace, LayoutRect, PageLayoutModel, TextBlockKind, TextOrigin},
-        pdf_reader::{PageContentKind, PageGeometry, PdfInspectionSummary},
+        document_model::PageLayoutModel,
+        pdf_reader::{ExtractedPage, PageContentKind, PageGeometry},
     };
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -490,22 +490,18 @@ mod tests {
 
     #[test]
     fn page_size_conversion_accounts_for_rotated_pages() {
-        let page = PageLayoutModel {
+        let page = PageLayoutModel::from_extracted_page(ExtractedPage {
             page_number: 1,
             content_kind: PageContentKind::DigitalText,
+            extracted_text: None,
             geometry: PageGeometry {
                 media_box: Some([0.0, 0.0, 612.0, 792.0]),
                 crop_box: Some([0.0, 0.0, 612.0, 792.0]),
                 rotation_degrees: Some(90),
             },
-            text_blocks: Vec::new(),
             images: Vec::new(),
-            tables: Vec::new(),
-            columns: Vec::new(),
             warnings: Vec::new(),
-            next_block_id: 1,
-            next_image_id: 1,
-        };
+        });
 
         let (width, height, orientation) = page_size_twips(&page).unwrap();
         assert!(width > height);
