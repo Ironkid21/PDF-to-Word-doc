@@ -8,7 +8,7 @@ use std::{
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
-use zip::{result::ZipError, AesMode, ZipArchive};
+use zip::{result::ZipError, ZipArchive};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_NESTED_ARCHIVE_DEPTH: usize = 64;
@@ -277,7 +277,7 @@ fn visit_archive(
 
         let source_name = format!("{archive_label} > {entry_name}");
         if is_nested_zip {
-            if let Some(request) = visit_archive(
+            match visit_archive(
                 &output_path,
                 &source_name,
                 workspace,
@@ -287,9 +287,16 @@ fn visit_archive(
                 warnings,
                 passwords,
                 skipped_archives,
-            )? {
-                let _ = fs::remove_file(&output_path);
-                return Ok(Some(request));
+            ) {
+                Ok(Some(request)) => {
+                    let _ = fs::remove_file(&output_path);
+                    return Ok(Some(request));
+                }
+                Ok(None) => {}
+                Err(error) => warnings.push(format!(
+                    "Nested ZIP '{}' could not be fully processed: {error:#}",
+                    source_name
+                )),
             }
             let _ = fs::remove_file(&output_path);
         } else {
