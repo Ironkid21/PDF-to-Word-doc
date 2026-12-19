@@ -274,13 +274,31 @@ pub fn validate_legacy_doc_file(path: &Path) -> Result<()> {
         ));
     }
 
-    let mut signature = [0u8; 8];
+    let mut header = [0u8; 512];
     file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut signature)?;
+    file.read_exact(&mut header)?;
 
-    if signature != OLE_COMPOUND_FILE_SIGNATURE {
+    if header[..8] != OLE_COMPOUND_FILE_SIGNATURE {
         return Err(anyhow!(
             "The output is not a binary Word DOC file. Its header does not match the OLE Compound File signature."
+        ));
+    }
+
+    let major_version = u16::from_le_bytes([header[26], header[27]]);
+    let byte_order = u16::from_le_bytes([header[28], header[29]]);
+    let sector_shift = u16::from_le_bytes([header[30], header[31]]);
+    let mini_sector_shift = u16::from_le_bytes([header[32], header[33]]);
+
+    let valid_sector_layout = matches!(
+        (major_version, sector_shift),
+        (3, 9) | (4, 12)
+    );
+    if byte_order != 0xFFFE
+        || !valid_sector_layout
+        || mini_sector_shift != 6
+    {
+        return Err(anyhow!(
+            "The file has an OLE signature but its Compound File header fields are invalid."
         ));
     }
 
@@ -296,12 +314,41 @@ mod tests {
     #[test]
     fn accepts_the_ole_compound_file_signature() {
         let path = std::env::temp_dir().join(format!("word-doc-{}.doc", Uuid::new_v4()));
+        let mut header = [0u8; 512];
+        header[..8].copy_from_slice(&OLE_COMPOUND_FILE_SIGNATURE);
+        header[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        header[26..28].copy_from_slice(&3u16.to_le_bytes());
+        header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        header[30..32].copy_from_slice(&9u16.to_le_bytes());
+        header[32..34].copy_from_slice(&6u16.to_le_bytes());
+
         let mut file = File::create(&path).unwrap();
-        file.write_all(&OLE_COMPOUND_FILE_SIGNATURE).unwrap();
-        file.write_all(&[0u8; 504]).unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&[0u8; 1024]).unwrap();
         file.flush().unwrap();
 
         assert!(validate_legacy_doc_file(&path).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_an_ole_signature_with_invalid_header_fields() {
+        let path = std::env::temp_dir().join(format!("invalid-ole-{}.doc", Uuid::new_v4()));
+        let mut header = [0u8; 512];
+        header[..8].copy_from_slice(&OLE_COMPOUND_FILE_SIGNATURE);
+        // A correct OLE byte-order marker and minor version, but an
+        // unsupported sector shift for the declared version 3 container.
+        header[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        header[26..28].copy_from_slice(&3u16.to_le_bytes());
+        header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        header[30..32].copy_from_slice(&12u16.to_le_bytes());
+        header[32..34].copy_from_slice(&6u16.to_le_bytes());
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&[0u8; 1024]).unwrap();
+        file.flush().unwrap();
+
+        assert!(validate_legacy_doc_file(&path).is_err());
         fs::remove_file(path).unwrap();
     }
 
