@@ -1,3 +1,2 @@
-//! PDF parsing, rendering, classification, OCR and layout analysis.
-//! Integration is intentionally isolated behind this module boundary.
-pub struct EngineNotImplemented;
+//! Shared PDF inspection and conversion engine modules.
+pub mod pdf_reader;
