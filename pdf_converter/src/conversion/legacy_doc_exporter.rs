@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 use url::Url;
 
 const OLE_COMPOUND_FILE_SIGNATURE: [u8; 8] =
