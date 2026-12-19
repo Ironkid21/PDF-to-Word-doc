@@ -15,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Output, Stdio},
+    process::{Command, Output, Stdio},
     time::Duration,
 };
 use wait_timeout::ChildExt;
