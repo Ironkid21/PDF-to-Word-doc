@@ -27,16 +27,15 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The resilient OCR pipeline records a visible warning placeholder on pages where individual rendering or recognition fails and continues with later pages. Missing language models and invalid language configuration still return a configuration error for user action.
 - The Settings window supports local selection of PDFium, Tesseract and output directory. Settings contain paths/preferences only; they do not contain archive passwords.
 - The sentence splitter preserves existing TextStyle spans while splitting on likely sentence-ending full stops. It avoids selected decimals, versions, common abbreviations, initials, URLs/filenames and ellipses.
-- Color_Table has an initial OOXML/DOCX writer that creates a single-column editable table with a separate row for each sentence produced by the sentence splitter.
-- Color_Source has an initial OOXML/DOCX writer that builds editable paragraphs, supported character formatting, modelled tables and one Word section per source PDF page, using page size and rotation where known.
-- DOCX package validation checks for the required OOXML content-types, package relationships and main document XML entries.
+- Color_Table has a streaming OOXML/DOCX writer that writes one sentence row at a time into the Word document ZIP part while loading only one source page model at a time.
+- Color_Source has a streaming OOXML/DOCX writer that emits editable paragraphs, supported character formatting, populated modelled tables and one Word section per source PDF page, using page size and rotation where known.
+- The writer creates the minimum OOXML package parts directly through the ZIP writer, validates the resulting package and moves the temporary package to the requested output path only after completion. Existing outputs are not overwritten.
 
 ## Not implemented or not yet production-ready
 
 - The generated documents are intermediate DOCX packages, not genuine Word 97–2003 .doc files. The legacy DOC exporter and Word compatibility tests do not exist yet.
 - The generators are not yet connected to the Processing/Results UI or the real job queue.
-- Color_Table currently aggregates the page text spans before sentence segmentation. This is not yet a bounded-memory streaming writer for very large documents and needs to be changed before production use under the 8 GB memory target.
-- Color_Source currently builds the docx-rs document package in memory. Its package ZIP is written to the output file, but the document object itself is not a bounded-memory page stream.
+- The DOCX writer now streams the ZIP package and document XML page by page, but Color_Table currently materializes one page's text spans and sentence list while splitting. An unusually dense page can still create a temporary memory spike; a character-by-character sentence writer would reduce this further.
 - The current first-pass lopdf text extraction does not provide glyph coordinates, per-character fonts/colours or accurate paragraph and column geometry.
 - OCR text and PDF text do not yet have a validated natural reading-order interleaving algorithm. The current duplicate check is conservative normalized-line matching, not glyph-position matching.
 - OCR word coordinates remain in raster-pixel space. A tested mapping back to PDF points, including rotated pages, is still required.
