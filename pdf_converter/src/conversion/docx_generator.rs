@@ -160,8 +160,12 @@ pub fn generate_word_conversion_docx(
             let mut previous_position: Option<(Option<u16>, f64)> = None;
 
             for block in blocks {
+                let block_left = block.column_index
+                    .and_then(|index| page.columns.get(usize::from(index)))
+                    .map(|column| column.bounds.x)
+                    .or(page_left);
                 write_layout_paragraph(
-                    writer, block, page_left, page_top,
+                    writer, block, block_left, page_top,
                     &mut previous_position, &mut report,
                 )?;
                 report.paragraph_count += 1;
@@ -836,6 +840,66 @@ mod tests {
 
         std::fs::remove_file(pdf_path).unwrap();
         std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn positioned_paragraph_writes_pdf_indent_and_vertical_spacing() {
+        use crate::engine::document_model::{
+            CoordinateSpace, LayoutRect, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 1,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Positioned text".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 100.0, y: 680.0, width: 0.0, height: 12.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        };
+        let mut xml = Vec::new();
+        let mut previous = Some((None, 80.0));
+        write_layout_paragraph(
+            &mut xml, &block, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.contains("<w:ind w:left=\\"2000\\"/>"));
+        assert!(xml.contains("<w:spacing w:before=\\"400\\"/>"));
+        assert!(xml.contains("Positioned text"));
+    }
+
+    #[test]
+    fn raster_pixel_bounds_fall_back_without_pdf_positioning() {
+        use crate::engine::document_model::{
+            CoordinateSpace, LayoutRect, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 2,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::Ocr,
+            spans: vec![TextSpan { text: "OCR text".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 20.0, y: 30.0, width: 100.0, height: 12.0,
+                coordinate_space: CoordinateSpace::RasterPixels,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: Some(0.9),
+        };
+        let mut xml = Vec::new();
+        let mut previous = None;
+        write_layout_paragraph(
+            &mut xml, &block, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.starts_with("<w:p><w:r>"));
+        assert!(!xml.contains("<w:ind"));
+        assert!(!xml.contains("<w:spacing"));
     }
 
     #[test]
