@@ -384,6 +384,34 @@ impl PageLayoutModel {
         summary
     }
 
+    /// Keeps a failed OCR page visibly represented in the editable output.
+    /// The original page remains in the model at its original page number.
+    pub fn add_ocr_failure_placeholder(&mut self, reason: &str) {
+        let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+        self.text_blocks.push(TextBlock {
+            block_id: self.next_block_id,
+            kind: TextBlockKind::Unknown,
+            origin: TextOrigin::UserPlaceholder,
+            spans: vec![TextSpan {
+                text: format!(
+                    "[OCR WARNING — page {} could not be converted to editable text.]",
+                    self.page_number
+                ),
+                style: TextStyle::default(),
+            }],
+            bounds: None,
+            reading_order,
+            column_index: None,
+            confidence: None,
+        });
+        self.next_block_id = self.next_block_id.saturating_add(1);
+        self.warnings.push(format!(
+            "OCR failed on page {}: {}",
+            self.page_number,
+            reason.replace(['\\r', '\\n'], " ").trim()
+        ));
+    }
+
     pub fn all_plain_text(&self) -> String {
         let mut blocks = self.text_blocks.iter().collect::<Vec<_>>();
         blocks.sort_by_key(|block| block.reading_order);
@@ -404,10 +432,19 @@ pub struct OcrMergeSummary {
 }
 
 fn duplicate_key(text: &str) -> String {
-    text.chars()
+    let alphanumeric: String = text
+        .chars()
         .filter(|character| character.is_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+
+    // Symbols-only lines are valid content too. Do not collapse all such
+    // lines into the same empty duplicate key.
+    if alphanumeric.is_empty() {
+        text.trim().to_lowercase()
+    } else {
+        alphanumeric
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +608,25 @@ mod tests {
         assert_eq!(merged.ocr_lines_added, 1);
         assert!(page.all_plain_text().contains("Invoice Number 12345"));
         assert!(page.all_plain_text().contains("new line"));
+    }
+
+    #[test]
+    fn preserves_a_visible_placeholder_when_ocr_fails() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        page.add_ocr_failure_placeholder("Tesseract could not read the image.");
+
+        assert!(page.all_plain_text().contains("OCR WARNING"));
+        assert_eq!(page.text_blocks[0].origin, TextOrigin::UserPlaceholder);
+        assert!(page.warnings[0].contains("page 1"));
+    }
+
+    #[test]
+    fn symbols_only_lines_do_not_share_an_empty_duplicate_key() {
+        assert_ne!(duplicate_key("—"), duplicate_key("•"));
+        assert_eq!(duplicate_key("Invoice #123"), duplicate_key("invoice 123"));
     }
 
     #[test]
