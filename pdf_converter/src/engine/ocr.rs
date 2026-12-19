@@ -8,7 +8,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
