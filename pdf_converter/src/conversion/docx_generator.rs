@@ -164,6 +164,15 @@ pub fn generate_word_conversion_docx(
                     .and_then(|index| page.columns.get(usize::from(index)))
                     .map(|column| column.bounds.x)
                     .or(page_left);
+                let starts_next_column = page.columns.len() >= 2
+                    && previous_position.is_some_and(|(previous_column, _)| {
+                        previous_column.is_some()
+                            && block.column_index.is_some()
+                            && previous_column != block.column_index
+                    });
+                if starts_next_column {
+                    write_column_break(writer)?;
+                }
                 write_layout_paragraph(
                     writer, block, block_left, page_top,
                     &mut previous_position, &mut report,
@@ -349,6 +358,13 @@ fn write_layout_paragraph<W: Write>(
         }
     }
     writer.write_all(b"</w:p>")?;
+    Ok(())
+}
+
+/// Starts the next detected PDF column without allowing Word to flow
+/// trailing content from the previous column into it.
+fn write_column_break<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(br#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#)?;
     Ok(())
 }
 
@@ -890,6 +906,16 @@ mod tests {
         assert!(xml.contains("<w:ind w:left=\"2000\"/>"));
         assert!(xml.contains("<w:spacing w:before=\"400\"/>"));
         assert!(xml.contains("Positioned text"));
+    }
+
+    #[test]
+    fn column_break_emits_word_column_break_control() {
+        let mut xml = Vec::new();
+        write_column_break(&mut xml).unwrap();
+        assert_eq!(
+            String::from_utf8(xml).unwrap(),
+            r#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#
+        );
     }
 
     #[test]
