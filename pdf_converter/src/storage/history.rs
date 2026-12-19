@@ -44,6 +44,23 @@ pub struct JobHistoryEvent {
     pub created_at: String,
 }
 
+/// Reconstructed inputs and methods for a previously interrupted job.
+#[derive(Debug, Clone)]
+pub struct ResumeJobData {
+    pub job_id: String,
+    pub mode: AppMode,
+    pub items: Vec<JobItem>,
+    pub methods: Vec<ConversionMethod>,
+    pub completed: Vec<CompletedMethodOutput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedMethodOutput {
+    pub file_index: usize,
+    pub method: ConversionMethod,
+    pub output_path: PathBuf,
+}
+
 pub struct JobHistoryStore {
     connection: Connection,
     path: PathBuf,
@@ -300,6 +317,77 @@ impl JobHistoryStore {
             params![job_id, file_index as i64, method_name(method), status, now, path],
         )?;
         Ok(())
+    }
+
+    /// Rebuilds a resumable job only when all original inputs still exist.
+    /// ZIP jobs are deliberately rejected because their extracted members are
+    /// temporary and cannot be reconstructed from history alone.
+    pub fn load_resume_data(&self, job_id: &str) -> Result<ResumeJobData> {
+        let (mode, status): (String, String) = self.connection.query_row(
+            "SELECT mode, status FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).context("Job history record was not found")?;
+        if status != "Interrupted" && status != "Cancelled" && status != "Failed" && status != "CompletedWithErrors" {
+            anyhow::bail!("Only interrupted, cancelled or unsuccessful jobs can be resumed (status: {status}).");
+        }
+        let mode = match mode.as_str() {
+            "Standalone" => AppMode::Standalone,
+            "LAN" => AppMode::Lan,
+            _ => anyhow::bail!("Unknown job mode in history: {mode}"),
+        };
+        let mut items_statement = self.connection.prepare(
+            "SELECT input_name, input_path, source_kind, sha256
+             FROM job_items WHERE job_id = ?1 ORDER BY file_index"
+        )?;
+        let item_rows = items_statement.query_map(params![job_id], |row| {
+            Ok(JobItem {
+                display_name: row.get(0)?,
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                source_kind: row.get(2)?,
+                sha256: row.get(3)?,
+            })
+        })?;
+        let items = item_rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if items.is_empty() { anyhow::bail!("This job has no saved input files."); }
+        if items.iter().any(|item| item.source_kind.eq_ignore_ascii_case("ZIP")
+            || !item.path.is_file()) {
+            anyhow::bail!("One or more original inputs are unavailable. ZIP jobs must be selected again from the original archive.");
+        }
+        let mut methods_statement = self.connection.prepare(
+            "SELECT method FROM job_methods WHERE job_id = ?1 ORDER BY method"
+        )?;
+        let method_rows = methods_statement.query_map(params![job_id], |row| row.get::<_, String>(0))?;
+        let method_names = method_rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let methods = method_names.iter().map(|name| match name.as_str() {
+            "Color_Table" => Ok(ConversionMethod::BilingualTable),
+            "Color_Source" => Ok(ConversionMethod::WordConversion),
+            _ => anyhow::bail!("Unknown conversion method in history: {name}"),
+        }).collect::<Result<Vec<_>>>()?;
+        let mut output_statement = self.connection.prepare(
+            "SELECT file_index, method, output_path FROM job_method_runs
+             WHERE job_id = ?1 AND status = 'Completed' AND output_path IS NOT NULL
+             ORDER BY file_index, method"
+        )?;
+        let output_rows = output_statement.query_map(params![job_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut completed = Vec::new();
+        for row in output_rows {
+            let (index, name, path) = row?;
+            let output_path = PathBuf::from(path);
+            if output_path.is_file() {
+                let method = match name.as_str() {
+                    "Color_Table" => ConversionMethod::BilingualTable,
+                    "Color_Source" => ConversionMethod::WordConversion,
+                    _ => continue,
+                };
+                completed.push(CompletedMethodOutput {
+                    file_index: index.max(1) as usize, method, output_path,
+                });
+            }
+        }
+        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed })
     }
 
     pub fn completed_methods_for_file(
