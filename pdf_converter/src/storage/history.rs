@@ -10,9 +10,11 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
+use fs2::FileExt;
 use rusqlite::{params, Connection, Transaction};
 use std::{
-    env, fs,
+    env, fs::{self, File, OpenOptions},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -408,6 +410,31 @@ impl JobHistoryStore {
     }
 }
 
+/// Acquires the application-session lock used to protect interrupted-job
+/// recovery. Keep the returned File alive for the lifetime of the app.
+/// Returns None when another process already owns the lock.
+pub fn acquire_history_session_lock(database_path: &Path) -> Result<Option<File>> {
+    let lock_path = database_path.with_extension("session.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("Could not open history session lock '{}'", lock_path.display()))?;
+
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            format!("Could not acquire history session lock '{}'", lock_path.display())
+        }),
+    }
+}
+
 pub fn default_history_database_path() -> Result<PathBuf> {
     let base = if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         PathBuf::from(local_app_data)
@@ -671,6 +698,23 @@ mod tests {
         fs::remove_file(&db_path).ok();
         fs::remove_file(format!("{}-wal", db_path.display())).ok();
         fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn only_one_app_instance_can_hold_the_history_recovery_lock() {
+        let db_path = temporary_database_path();
+        let first = acquire_history_session_lock(&db_path).unwrap();
+        assert!(first.is_some());
+
+        let second = acquire_history_session_lock(&db_path).unwrap();
+        assert!(second.is_none());
+
+        drop(first);
+        let third = acquire_history_session_lock(&db_path).unwrap();
+        assert!(third.is_some());
+
+        drop(third);
+        fs::remove_file(db_path.with_extension("session.lock")).ok();
     }
 
     #[test]
