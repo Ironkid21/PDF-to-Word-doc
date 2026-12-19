@@ -211,6 +211,23 @@ impl PdfConverterApp {
         self.status = "ZIP password request cancelled. No conversion was started.".into();
     }
 
+    /// Starts a clean wizard session without changing persisted settings
+    /// or touching any previously completed output/history.
+    fn start_new_run(&mut self) {
+        self.selected_items.clear();
+        self.items.clear();
+        self._archive_workspace = None;
+        self.archive_passwords.clear();
+        self.skipped_archives.clear();
+        self.password_request = None;
+        self.password_input.clear();
+        self.methods.clear();
+        self.job_id = None;
+        self.mode = None;
+        self.status = "Ready for a new run.".into();
+        self.stage = Stage::Welcome;
+    }
+
     fn save_settings(&mut self) {
         let output = self.settings_output_directory.trim();
         if output.is_empty() {
