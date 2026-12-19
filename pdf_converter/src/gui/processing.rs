@@ -45,5 +45,14 @@ pub fn show(
         .small()
         .color(egui::Color32::GRAY),
     );
-    false
+    ui.add_space(16.0);
+    ui.label(
+        egui::RichText::new(
+            "Cancellation is cooperative: an active OCR pass or Word export is allowed to finish before the worker stops.",
+        )
+        .small()
+        .color(egui::Color32::GRAY),
+    );
+    ui.add_space(8.0);
+    ui.button("Cancel job").clicked()
 }
