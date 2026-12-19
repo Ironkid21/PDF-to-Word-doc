@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
-use zip::{read::ZipFile, ZipArchive};
+use zip::ZipArchive;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_NESTED_ARCHIVE_DEPTH: usize = 64;
