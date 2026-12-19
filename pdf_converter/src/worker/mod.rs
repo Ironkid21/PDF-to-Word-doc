@@ -269,26 +269,6 @@ fn run_worker(
             return;
         }
     };
-    let initial_completed_outputs = if resume {
-        match history.as_ref() {
-            Some(store) => {
-                let mut count = 0usize;
-                for (index, item) in items.iter().enumerate() {
-                    for method in &methods {
-                        if store.completed_output_for_method(&job_id, index + 1, *method)
-                            .ok().flatten().is_some_and(|path| path.is_file()
-                                && path.metadata().map(|m| m.len() > 0).unwrap_or(false)) {
-                            count += 1;
-                        }
-                    }
-                    let _ = item;
-                }
-                count
-            }
-            None => 0,
-        }
-    } else { 0 };
-
     let exporter = match resolve_legacy_exporter(&settings) {
         Ok(exporter) => exporter,
         Err(error) => {
@@ -333,7 +313,7 @@ fn run_worker(
 
     let total_units = items.len().saturating_mul(methods.len()).max(1);
     let mut completed_units = 0usize;
-    let mut outputs_created = initial_completed_outputs;
+    let mut outputs_created = 0usize;
     let mut skipped_completed = 0usize;
     let completed_checkpoints = if resume {
         match history.as_ref() {
@@ -735,7 +715,7 @@ fn run_worker(
         }
     }
 
-    outputs_created = outputs_created.max(skipped_completed);
+    outputs_created += skipped_completed;
     let cancelled = cancel_requested.load(Ordering::Acquire);
     if cancelled {
         let message = "Cancellation requested; the worker stopped at a safe checkpoint.";
