@@ -569,7 +569,7 @@ fn method_output_directory(
 ) -> PathBuf {
     let safe_job_id = job_id
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(*character, '-' | '_'))
         .collect::<String>();
     let job_component = if safe_job_id.is_empty() {
         "unknown-job"
