@@ -609,6 +609,7 @@ mod tests {
         assert!(events.iter().any(|event| event.event_type == "output_created"));
         assert!(events.iter().any(|event| event.event_type == "warning"));
 
+        drop(history);
         fs::remove_file(db_path).ok();
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
         let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
