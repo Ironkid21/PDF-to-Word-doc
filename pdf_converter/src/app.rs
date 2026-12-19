@@ -654,6 +654,56 @@ impl PdfConverterApp {
         }
     }
 
+    fn resume_job(&mut self, job_id: &str) {
+        if self.worker.is_some() {
+            self.history_status = "A conversion is already running. Wait for it to finish before resuming another job.".into();
+            return;
+        }
+        let resume = match JobHistoryStore::open_default().and_then(|history| history.load_resume_data(job_id)) {
+            Ok(data) => data,
+            Err(error) => {
+                self.history_status = format!("This job cannot be resumed: {error:#}");
+                return;
+            }
+        };
+        let settings = resume.settings.clone();
+        self.job_id = Some(resume.job_id.clone());
+        self.mode = Some(resume.mode);
+        self.items = resume.items;
+        self.methods = resume.methods;
+        self.output_paths = resume.completed.iter().map(|entry| entry.output_path.clone()).collect();
+        self.worker_output_count = self.output_paths.len();
+        self.worker_failure_count = 0;
+        self.worker_messages.clear();
+        self.worker_progress = 0.0;
+        self._archive_workspace = None;
+        self.selected_items.clear();
+        self.archive_passwords.clear();
+        self.skipped_archives.clear();
+        self.settings = settings.clone();
+        self.settings_output_directory = settings.output_directory.display().to_string();
+        self.settings_pdfium_path = settings.pdfium_library_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.settings_tesseract_path = settings.tesseract_executable_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.settings_libreoffice_path = settings.libreoffice_executable_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.settings_languages = settings.ocr_languages.join(", ");
+        match WorkerHandle::spawn_resuming(resume.job_id.clone(), resume.mode, self.items.clone(), self.methods.clone(), settings) {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.status = format!("Resuming job {} from saved conversion checkpoints.", resume.job_id);
+                self.history_status = "Job resumed. Existing completed outputs are retained.".into();
+                self.history_open = false;
+                self.stage = Stage::Processing;
+                self.refresh_job_history();
+            }
+            Err(error) => {
+                self.history_status = format!("Could not launch resumed job: {error:#}");
+                if let Ok(mut history) = JobHistoryStore::open_default() {
+                    let _ = history.finish_job(job_id, self.output_paths.len(), 1);
+                }
+            }
+        }
+    }
+
     fn refresh_job_history(&mut self) {
         match JobHistoryStore::open_default() {
             Ok(history) => {
@@ -745,6 +795,7 @@ impl PdfConverterApp {
 
         match action {
             Some(gui::history::HistoryAction::Refresh) => self.refresh_job_history(),
+            Some(gui::history::HistoryAction::Resume(job_id)) => self.resume_job(&job_id),
             Some(gui::history::HistoryAction::Select(job_id)) => {
                 self.history_selected_job_id = Some(job_id);
                 self.refresh_selected_history_events();

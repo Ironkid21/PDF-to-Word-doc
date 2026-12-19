@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use fs2::FileExt;
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::{
     env, fs::{self, File, OpenOptions},
     io,
@@ -42,6 +42,24 @@ pub struct JobHistoryEvent {
     pub method: Option<String>,
     pub message: String,
     pub created_at: String,
+}
+
+/// Reconstructed inputs and methods for a previously interrupted job.
+#[derive(Debug, Clone)]
+pub struct ResumeJobData {
+    pub job_id: String,
+    pub mode: AppMode,
+    pub items: Vec<JobItem>,
+    pub methods: Vec<ConversionMethod>,
+    pub completed: Vec<CompletedMethodOutput>,
+    pub settings: crate::storage::settings::AppSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedMethodOutput {
+    pub file_index: usize,
+    pub method: ConversionMethod,
+    pub output_path: PathBuf,
 }
 
 pub struct JobHistoryStore {
@@ -120,6 +138,7 @@ impl JobHistoryStore {
         mode: AppMode,
         items: &[JobItem],
         methods: &[ConversionMethod],
+        settings: &crate::storage::settings::AppSettings,
     ) -> Result<()> {
         let now = now_rfc3339();
         let mode_label = match mode {
@@ -132,14 +151,15 @@ impl JobHistoryStore {
             "INSERT INTO jobs (
                 job_id, created_at, started_at, status, mode,
                 input_count, method_count, outputs_created, failed_operations,
-                summary
-             ) VALUES (?1, ?2, ?2, 'Running', ?3, ?4, ?5, 0, 0, '')",
+                summary, settings_json
+             ) VALUES (?1, ?2, ?2, 'Running', ?3, ?4, ?5, 0, 0, '', ?6)",
             params![
                 job_id,
                 now,
                 mode_label,
                 items.len() as i64,
                 methods.len() as i64,
+                serde_json::to_string(settings).context("Could not serialize job settings")?,
             ],
         )?;
 
@@ -300,6 +320,138 @@ impl JobHistoryStore {
             params![job_id, file_index as i64, method_name(method), status, now, path],
         )?;
         Ok(())
+    }
+
+    /// Rebuilds a resumable job only when all original inputs still exist.
+    /// ZIP jobs are deliberately rejected because their extracted members are
+    /// temporary and cannot be reconstructed from history alone.
+    pub fn load_resume_data(&self, job_id: &str) -> Result<ResumeJobData> {
+        let (mode, status, settings_json): (String, String, String) = self.connection.query_row(
+            "SELECT mode, status, settings_json FROM jobs WHERE job_id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).context("Job history record was not found")?;
+        if status != "Interrupted" && status != "Cancelled" && status != "Failed" && status != "CompletedWithErrors" {
+            anyhow::bail!("Only interrupted, cancelled or unsuccessful jobs can be resumed (status: {status}).");
+        }
+        let mode = match mode.as_str() {
+            "Standalone" => AppMode::Standalone,
+            "LAN" => AppMode::Lan,
+            _ => anyhow::bail!("Unknown job mode in history: {mode}"),
+        };
+        let mut items_statement = self.connection.prepare(
+            "SELECT input_name, input_path, source_kind, sha256
+             FROM job_items WHERE job_id = ?1 ORDER BY file_index"
+        )?;
+        let item_rows = items_statement.query_map(params![job_id], |row| {
+            Ok(JobItem {
+                display_name: row.get(0)?,
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                source_kind: row.get(2)?,
+                sha256: row.get(3)?,
+            })
+        })?;
+        let items = item_rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if items.is_empty() { anyhow::bail!("This job has no saved input files."); }
+        if items.iter().any(|item| item.source_kind.eq_ignore_ascii_case("ZIP")
+            || !item.path.is_file()) {
+            anyhow::bail!("One or more original inputs are unavailable. ZIP jobs must be selected again from the original archive.");
+        }
+        for item in &items {
+            if let Some(expected) = item.sha256.as_deref() {
+                let actual = sha256_file(&item.path)?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    anyhow::bail!("The source file '{}' has changed since the original job. Select the correct original PDF before resuming.", item.display_name);
+                }
+            }
+        }
+        let settings: crate::storage::settings::AppSettings = serde_json::from_str(&settings_json)
+            .context("The original conversion settings could not be restored from job history")?;
+        let mut methods_statement = self.connection.prepare(
+            "SELECT method FROM job_methods WHERE job_id = ?1 ORDER BY method"
+        )?;
+        let method_rows = methods_statement.query_map(params![job_id], |row| row.get::<_, String>(0))?;
+        let method_names = method_rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let methods = method_names.iter().map(|name| match name.as_str() {
+            "Color_Table" => Ok(ConversionMethod::BilingualTable),
+            "Color_Source" => Ok(ConversionMethod::WordConversion),
+            _ => anyhow::bail!("Unknown conversion method in history: {name}"),
+        }).collect::<Result<Vec<_>>>()?;
+        let mut output_statement = self.connection.prepare(
+            "SELECT r.file_index, r.method, r.output_path
+             FROM job_method_runs r
+             INNER JOIN job_methods m
+                ON m.job_id = r.job_id AND m.method = r.method
+             WHERE r.job_id = ?1 AND r.status = 'Completed'
+               AND r.output_path IS NOT NULL
+             ORDER BY r.file_index, r.method"
+        )?;
+        let output_rows = output_statement.query_map(params![job_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut completed = Vec::new();
+        for row in output_rows {
+            let (index, name, path) = row?;
+            let output_path = PathBuf::from(path);
+            if output_path.is_file() && output_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                let method = match name.as_str() {
+                    "Color_Table" => ConversionMethod::BilingualTable,
+                    "Color_Source" => ConversionMethod::WordConversion,
+                    _ => continue,
+                };
+                if index > 0 && index as usize <= items.len() {
+                    completed.push(CompletedMethodOutput {
+                        file_index: index as usize, method, output_path,
+                    });
+                }
+            }
+        }
+        Ok(ResumeJobData { job_id: job_id.to_string(), mode, items, methods, completed, settings })
+    }
+
+    /// Reopens an eligible history job while preserving its original inputs,
+    /// methods, settings and completed per-method checkpoints.
+    pub fn mark_job_resuming(&mut self, job_id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE jobs SET status = 'Running', started_at = ?1, completed_at = NULL,
+                    summary = 'Job resumed from saved checkpoints.'
+             WHERE job_id = ?2 AND status IN ('Interrupted', 'Cancelled', 'Failed', 'CompletedWithErrors')",
+            params![now, job_id],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("This job is no longer eligible for resume.");
+        }
+        transaction.execute(
+            "UPDATE job_items SET status = 'Queued', started_at = NULL, completed_at = NULL
+             WHERE job_id = ?1 AND status != 'Completed'",
+            params![job_id],
+        )?;
+        transaction.execute(
+            "UPDATE job_method_runs SET status = 'Queued', started_at = NULL, completed_at = NULL
+             WHERE job_id = ?1 AND status != 'Completed'",
+            params![job_id],
+        )?;
+        insert_event(&transaction, job_id, None, "job_resumed", None,
+            "Job resumed; existing completed outputs were retained.", &now)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn completed_output_for_method(
+        &self,
+        job_id: &str,
+        file_index: usize,
+        method: ConversionMethod,
+    ) -> Result<Option<PathBuf>> {
+        let path: Option<String> = self.connection.query_row(
+            "SELECT output_path FROM job_method_runs
+             WHERE job_id = ?1 AND file_index = ?2 AND method = ?3 AND status = 'Completed'",
+            params![job_id, file_index as i64, method_name(method)],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(path.map(PathBuf::from))
     }
 
     pub fn completed_methods_for_file(
@@ -601,7 +753,8 @@ fn create_schema(connection: &Connection) -> Result<()> {
             method_count INTEGER NOT NULL,
             outputs_created INTEGER NOT NULL DEFAULT 0,
             failed_operations INTEGER NOT NULL DEFAULT 0,
-            summary TEXT NOT NULL DEFAULT ''
+            summary TEXT NOT NULL DEFAULT '',
+            settings_json TEXT NOT NULL DEFAULT '{}'
         );
 
         CREATE TABLE IF NOT EXISTS job_items (
@@ -667,6 +820,13 @@ fn create_schema(connection: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_job_outputs_job_id
             ON job_outputs(job_id, output_id);",
     )?;
+    let has_settings_column: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'settings_json')",
+        [], |row| row.get(0),
+    )?;
+    if !has_settings_column {
+        connection.execute("ALTER TABLE jobs ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}'", [])?;
+    }
     Ok(())
 }
 
@@ -693,6 +853,20 @@ fn insert_event(
         ],
     )?;
     Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path).with_context(|| format!("Could not open source file '{}' for resume verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 { break; }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn method_name(method: ConversionMethod) -> &'static str {
@@ -742,7 +916,7 @@ mod tests {
         {
             let mut history = JobHistoryStore::open(&db_path).unwrap();
             history
-                .create_job("job-1", AppMode::Standalone, &items, &methods)
+                .create_job("job-1", AppMode::Standalone, &items, &methods, &crate::storage::settings::AppSettings::default())
                 .unwrap();
             history
                 .record_file_started("job-1", 1, "private-source.pdf")
@@ -806,6 +980,7 @@ mod tests {
                 AppMode::Standalone,
                 &[],
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history
@@ -841,6 +1016,7 @@ mod tests {
                     AppMode::Standalone,
                     &items,
                     &[ConversionMethod::BilingualTable],
+                    &crate::storage::settings::AppSettings::default(),
                 )
                 .unwrap();
             history
@@ -883,6 +1059,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history.finish_job("job-global-failure", 0, 1).unwrap();
@@ -917,6 +1094,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
             )
             .unwrap();
         history.cancel_job("job-cancelled", 0, 0).unwrap();
@@ -970,6 +1148,7 @@ mod tests {
                 AppMode::Standalone,
                 &items,
                 &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &crate::storage::settings::AppSettings::default(),
             ).unwrap();
             history.record_method_started(
                 "job-checkpoint", 1, ConversionMethod::BilingualTable,
@@ -996,6 +1175,144 @@ mod tests {
         assert_eq!(interrupted, "Interrupted");
 
         drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn resume_rejects_modified_input_content() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-modified-{}.pdf", uuid::Uuid::new_v4()));
+        fs::write(&input, b"original PDF bytes").unwrap();
+        let mut item = sample_item(&input, "resume-modified.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-modified",
+                AppMode::Standalone,
+                &[item],
+                &[ConversionMethod::BilingualTable],
+                &crate::storage::settings::AppSettings::default(),
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-modified'",
+                [],
+            ).unwrap();
+        }
+        fs::write(&input, b"replaced PDF bytes").unwrap();
+        let history = JobHistoryStore::open(&db_path).unwrap();
+        let error = history.load_resume_data("resume-modified").unwrap_err();
+        assert!(error.to_string().contains("has changed since the original job"));
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn resume_uses_saved_settings_and_marks_only_incomplete_runs_queued() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-state-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("resume-state-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"state PDF").unwrap();
+        fs::write(&output, b"existing output").unwrap();
+        let mut item = sample_item(&input, "resume-state.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        let mut settings = crate::storage::settings::AppSettings::default();
+        settings.output_directory = env::temp_dir().join("resume-original-output");
+        settings.ocr_languages = vec!["eng".to_string(), "deu".to_string()];
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-state",
+                AppMode::Standalone,
+                &[item],
+                &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &settings,
+            ).unwrap();
+            history.record_method_finished(
+                "resume-state", 1, ConversionMethod::BilingualTable, "Completed", Some(&output),
+            ).unwrap();
+            history.record_method_started(
+                "resume-state", 1, ConversionMethod::WordConversion,
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-state'",
+                [],
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE job_method_runs SET status = 'Interrupted' WHERE job_id = 'resume-state' AND method = 'Color_Source'",
+                [],
+            ).unwrap();
+        }
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        let resume = history.load_resume_data("resume-state").unwrap();
+        assert_eq!(resume.settings.output_directory, settings.output_directory);
+        assert_eq!(resume.settings.ocr_languages, settings.ocr_languages);
+        assert_eq!(resume.completed.len(), 1);
+        history.mark_job_resuming("resume-state").unwrap();
+        let table_status: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'resume-state' AND method = 'Color_Table'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let source_status: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'resume-state' AND method = 'Color_Source'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(table_status, "Completed");
+        assert_eq!(source_status, "Queued");
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn resume_data_rejects_missing_original_inputs_and_keeps_existing_outputs() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("resume-input-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("resume-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"test PDF placeholder").unwrap();
+        fs::write(&output, b"test output placeholder").unwrap();
+        let mut resume_item = sample_item(&input, "resume-input.pdf");
+        resume_item.sha256 = Some(sha256_file(&input).unwrap());
+        let items = vec![resume_item];
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "resume-test", AppMode::Standalone, &items,
+                &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+                &crate::storage::settings::AppSettings::default(),
+            ).unwrap();
+            history.record_method_finished(
+                "resume-test", 1, ConversionMethod::BilingualTable,
+                "Completed", Some(&output),
+            ).unwrap();
+            history.connection.execute(
+                "UPDATE jobs SET status = 'Interrupted' WHERE job_id = 'resume-test'",
+                [],
+            ).unwrap();
+        }
+        {
+            let history = JobHistoryStore::open(&db_path).unwrap();
+            let resume = history.load_resume_data("resume-test").unwrap();
+            assert_eq!(resume.items.len(), 1);
+            assert_eq!(resume.methods.len(), 2);
+            assert_eq!(resume.completed.len(), 1);
+            assert_eq!(resume.completed[0].method, ConversionMethod::BilingualTable);
+            assert_eq!(resume.completed[0].output_path, output);
+        }
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        {
+            let history = JobHistoryStore::open(&db_path).unwrap();
+            assert!(history.load_resume_data("resume-test").is_err());
+        }
         fs::remove_file(&db_path).ok();
         fs::remove_file(format!("{}-wal", db_path.display())).ok();
         fs::remove_file(format!("{}-shm", db_path.display())).ok();
