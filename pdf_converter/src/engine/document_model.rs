@@ -210,8 +210,13 @@ impl PageLayoutModel {
             next_image_id: 1,
         };
 
-        if let Some(text) = page.extracted_text {
-            model.add_pdf_text(&text);
+        match page.positioned_text {
+            Some(lines) if !lines.is_empty() => model.add_positioned_pdf_text(&lines),
+            _ => {
+                if let Some(text) = page.extracted_text {
+                    model.add_pdf_text(&text);
+                }
+            }
         }
 
         for image in page.images {
@@ -252,6 +257,48 @@ impl PageLayoutModel {
                     style: TextStyle::default(),
                 }],
                 bounds: None,
+                reading_order,
+                column_index: None,
+                confidence: None,
+            });
+            self.next_block_id = self.next_block_id.saturating_add(1);
+        }
+    }
+
+    /// Adds selectable PDF text with line-origin anchors in PDF user space.
+    ///
+    /// The current extraction phase knows each line's baseline origin and font
+    /// height, but not trustworthy glyph widths. A zero-width anchor is used
+    /// intentionally: downstream code can use its x/y location without treating
+    /// an estimated text width as measured geometry.
+    fn add_positioned_pdf_text(
+        &mut self,
+        lines: &[crate::engine::positioned_text::PositionedTextLine],
+    ) {
+        for line in lines {
+            if line.text.is_empty() {
+                continue;
+            }
+            let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            let height = f64::from(line.font_size_points.max(0.0));
+            self.text_blocks.push(TextBlock {
+                block_id: self.next_block_id,
+                kind: TextBlockKind::Unknown,
+                origin: TextOrigin::PdfTextLayer,
+                spans: vec![TextSpan {
+                    text: line.text.clone(),
+                    style: TextStyle {
+                        font_size_points: Some(line.font_size_points),
+                        ..TextStyle::default()
+                    },
+                }],
+                bounds: Some(LayoutRect {
+                    x: line.x,
+                    y: line.y - height,
+                    width: 0.0,
+                    height,
+                    coordinate_space: CoordinateSpace::PdfPoints,
+                }),
                 reading_order,
                 column_index: None,
                 confidence: None,
@@ -582,6 +629,7 @@ mod tests {
             page_number: 1,
             content_kind: kind,
             extracted_text: text.map(str::to_string),
+            positioned_text: None,
             geometry: PageGeometry {
                 media_box: Some([0.0, 0.0, 595.0, 842.0]),
                 crop_box: Some([0.0, 0.0, 595.0, 842.0]),
