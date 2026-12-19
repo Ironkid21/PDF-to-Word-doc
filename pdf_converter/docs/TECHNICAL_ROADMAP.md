@@ -11,7 +11,7 @@
 - Word generation: in-repository streaming OOXML writer builds editable DOCX package parts with zip::ZipWriter. It emits document XML directly to the temporary ZIP file and loads one page model at a time. Color_Table segments the current page's spans into sentence rows; Color_Source emits page sections, text runs and modelled tables. This is not legacy DOC export.
 - Archive: zip crate plus custom safe recursive archive manager.
 - Hashing: SHA-256.
-- Storage candidates: SQLite via rusqlite.
+- Storage: SQLite via rusqlite stores local job metadata, selected methods, per-file status/events and output references in WAL mode. A startup session lock protects interrupted-job recovery; History deletion affects database records only. Filesystem stores inputs, temporary artefacts and generated Word documents.
 - Async/network candidates: Tokio, Axum, Rustls.
 - Discovery candidate: mDNS/DNS-SD with manual IP fallback.
 - Logging: tracing.
@@ -23,8 +23,8 @@
 2. OCR: Tesseract adapter and page renderer are connected; next validate real scanned/mixed multilingual PDFs, image-text deduplication and 8 GB memory behaviour.
 3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present; next validate output with Microsoft Word/LibreOffice, bounded memory on dense pages, tables, styles, images and page sections.
 4. DOCX-to-DOC: the LibreOffice-backed exporter and unified method-to-output API are connected to the standalone in-process worker; header checks reject invalid/renamed DOCX packages. Next validate on Windows with an existing LibreOffice installation and representative PDFs, then confirm opening/round-trip in Microsoft Word.
-5. Worker: the standalone wizard now uses an in-process FIFO background thread and reports progress/results/errors. Next separate it into an independent process that survives GUI exit, add cancellation/timeout/retry and persistent queue/history.
-6. LAN: discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour.
+5. Worker and history: the standalone wizard uses an in-process FIFO background thread, reports progress/results/errors, and persists jobs/events/output references in SQLite. Previous-session Running jobs are marked Interrupted on app startup, protected by a session lock. Outputs are separated by job and conversion method. Cooperative cancellation is now available at safe file/method checkpoints and is persisted as Cancelled in history. Next separate the worker into an independent process, add timeout/retry and resumable queue state.
+6. LAN: the local worker refuses LAN mode so it cannot silently process a LAN-selected job on the wrong machine. Discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour remain to be implemented.
 
 ## Development phases
 

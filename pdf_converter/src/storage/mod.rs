@@ -1,3 +1,4 @@
-//! SQLite job history and filesystem output management.
-pub struct StorageNotImplemented;
+//! Persistent job history and local storage management.
+
+pub mod history;
 pub mod settings;

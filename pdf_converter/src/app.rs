@@ -5,11 +5,14 @@ use crate::{
     gui,
     gui::settings::SettingsAction,
     intake::archive_manager::{ArchivePasswordRequest, ArchivePasswords, SkippedArchives},
-    storage::settings::AppSettings,
+    storage::{
+        history::{JobHistoryEntry, JobHistoryEvent, JobHistoryStore},
+        settings::AppSettings,
+    },
     worker::{WorkerEvent, WorkerHandle},
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,13 @@ pub struct PdfConverterApp {
     worker_messages: Vec<String>,
     worker_output_count: usize,
     worker_failure_count: usize,
+
+    history_open: bool,
+    history_status: String,
+    history_entries: Vec<JobHistoryEntry>,
+    history_selected_job_id: Option<String>,
+    history_events: Vec<JobHistoryEvent>,
+    _history_session_lock: Option<File>,
 }
 
 impl PdfConverterApp {
@@ -125,6 +135,46 @@ impl PdfConverterApp {
         let settings_output_directory = settings.output_directory.display().to_string();
         let settings_languages = settings.ocr_languages.join(", ");
 
+        let (history_entries, history_status, history_session_lock) =
+            match JobHistoryStore::open_default() {
+                Ok(mut history) => {
+                    let mut session_lock = None;
+                    let mut status = match crate::storage::history::acquire_history_session_lock(
+                        history.path(),
+                    ) {
+                        Ok(Some(lock)) => {
+                            session_lock = Some(lock);
+                            match history.recover_interrupted_jobs() {
+                                Ok(0) => "Local job history loaded.".to_string(),
+                                Ok(count) => format!(
+                                    "Local job history loaded; {count} unfinished job(s) marked Interrupted."
+                                ),
+                                Err(error) => format!(
+                                    "Could not recover interrupted history jobs: {error:#}"
+                                ),
+                            }
+                        }
+                        Ok(None) => "Another application instance holds the history lock; unfinished jobs were left unchanged.".to_string(),
+                        Err(error) => format!(
+                            "Could not acquire history recovery lock; unfinished jobs were left unchanged: {error:#}"
+                        ),
+                    };
+                    let entries = match history.list_recent_jobs(50) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            status = format!("Could not load recent job history: {error:#}");
+                            Vec::new()
+                        }
+                    };
+                    (entries, status, session_lock)
+                }
+                Err(error) => (
+                    Vec::new(),
+                    format!("Local job history is unavailable: {error:#}"),
+                    None,
+                ),
+            };
+
         Self {
             stage: Stage::Welcome,
             mode: None,
@@ -156,6 +206,13 @@ impl PdfConverterApp {
             worker_messages: Vec::new(),
             worker_output_count: 0,
             worker_failure_count: 0,
+
+            history_open: false,
+            history_status,
+            history_entries,
+            history_selected_job_id: None,
+            history_events: Vec::new(),
+            _history_session_lock: history_session_lock,
         }
     }
 
@@ -244,7 +301,13 @@ impl PdfConverterApp {
         worker_settings.libreoffice_executable_path = non_empty_path(&self.settings_libreoffice_path);
         worker_settings.ocr_languages = parse_language_codes(&self.settings_languages);
 
-        match WorkerHandle::spawn(self.items.clone(), self.methods.clone(), worker_settings) {
+        match WorkerHandle::spawn(
+            self.job_id.clone().unwrap_or_default(),
+            self.mode.unwrap_or(AppMode::Standalone),
+            self.items.clone(),
+            self.methods.clone(),
+            worker_settings,
+        ) {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.status = format!(
@@ -339,9 +402,13 @@ impl PdfConverterApp {
                 WorkerEvent::Finished {
                     outputs_created,
                     failed_operations,
+                    cancelled,
                 } => {
                     self.worker_output_count = outputs_created;
                     self.worker_failure_count = failed_operations;
+                    if cancelled {
+                        self.status = "Job cancelled. Completed outputs have been kept.".into();
+                    }
                     finished = true;
                 }
             }
@@ -358,11 +425,13 @@ impl PdfConverterApp {
         if finished {
             self.worker_progress = 1.0;
             self.worker = None;
-            self.status = format!(
-                "Conversion finished: {} output file(s) created, {} failed operation(s).",
-                self.worker_output_count,
-                self.worker_failure_count
-            );
+            if !self.status.starts_with("Job cancelled.") {
+                self.status = format!(
+                    "Conversion finished: {} output file(s) created, {} failed operation(s).",
+                    self.worker_output_count,
+                    self.worker_failure_count
+                );
+            }
             self.stage = Stage::Results;
         }
     }
@@ -585,6 +654,108 @@ impl PdfConverterApp {
         }
     }
 
+    fn refresh_job_history(&mut self) {
+        match JobHistoryStore::open_default() {
+            Ok(history) => {
+                match history.list_recent_jobs(100) {
+                    Ok(entries) => {
+                        self.history_entries = entries;
+                        self.history_status = format!(
+                            "{} saved job record(s).",
+                            self.history_entries.len()
+                        );
+                    }
+                    Err(error) => {
+                        self.history_status = format!("Could not refresh job history: {error:#}");
+                    }
+                }
+                self.refresh_selected_history_events();
+            }
+            Err(error) => {
+                self.history_status = format!("Job history is unavailable: {error:#}");
+            }
+        }
+    }
+
+    fn refresh_selected_history_events(&mut self) {
+        let Some(job_id) = self.history_selected_job_id.as_deref() else {
+            self.history_events.clear();
+            return;
+        };
+        match JobHistoryStore::open_default() {
+            Ok(history) => match history.list_job_events(job_id) {
+                Ok(events) => self.history_events = events,
+                Err(error) => {
+                    self.history_events.clear();
+                    self.history_status = format!("Could not load selected job details: {error:#}");
+                }
+            },
+            Err(error) => {
+                self.history_events.clear();
+                self.history_status = format!("Job history is unavailable: {error:#}");
+            }
+        }
+    }
+
+    fn delete_history_record(&mut self, job_id: &str) {
+        match JobHistoryStore::open_default() {
+            Ok(mut history) => match history.delete_job_record(job_id) {
+                Ok(true) => {
+                    if self.history_selected_job_id.as_deref() == Some(job_id) {
+                        self.history_selected_job_id = None;
+                        self.history_events.clear();
+                    }
+                    self.history_status =
+                        "History record deleted. Generated files were left untouched.".into();
+                    match history.list_recent_jobs(100) {
+                        Ok(entries) => self.history_entries = entries,
+                        Err(error) => {
+                            self.history_status =
+                                format!("Record deleted, but history refresh failed: {error:#}");
+                        }
+                    }
+                }
+                Ok(false) => {
+                    self.history_status = "That history record no longer exists.".into();
+                    self.refresh_job_history();
+                }
+                Err(error) => {
+                    self.history_status = format!("Could not delete history record: {error:#}");
+                }
+            },
+            Err(error) => {
+                self.history_status = format!("Job history is unavailable: {error:#}");
+            }
+        }
+    }
+
+    fn show_job_history(&mut self, ctx: &egui::Context) {
+        if !self.history_open {
+            return;
+        }
+
+        let action = gui::history::show(
+            ctx,
+            &mut self.history_open,
+            &self.history_entries,
+            self.history_selected_job_id.as_deref(),
+            &self.history_events,
+            &self.history_status,
+        );
+
+        match action {
+            Some(gui::history::HistoryAction::Refresh) => self.refresh_job_history(),
+            Some(gui::history::HistoryAction::Select(job_id)) => {
+                self.history_selected_job_id = Some(job_id);
+                self.refresh_selected_history_events();
+            }
+            Some(gui::history::HistoryAction::Delete(job_id)) => {
+                self.delete_history_record(&job_id);
+            }
+            None => {}
+        }
+    }
+
     fn show_password_prompt(&mut self, ctx: &egui::Context) {
         let Some(request) = self.password_request.clone() else {
             return;
@@ -703,6 +874,10 @@ impl eframe::App for PdfConverterApp {
             ui.horizontal(|ui| {
                 ui.heading("PDF CONVERTER");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Job History").clicked() {
+                        self.history_open = true;
+                        self.refresh_job_history();
+                    }
                     if ui.button("Settings").clicked() {
                         self.settings_open = true;
                     }
@@ -734,13 +909,19 @@ impl eframe::App for PdfConverterApp {
                     }
                 }
                 Stage::Processing => {
-                    let _ = gui::processing::show(
+                    let cancel_clicked = gui::processing::show(
                         ui,
                         &self.items,
                         &self.methods,
                         &self.status,
                         self.worker_progress,
                     );
+                    if cancel_clicked {
+                        if let Some(worker) = self.worker.as_ref() {
+                            worker.cancel();
+                            self.status = "Cancellation requested. Waiting for the current safe checkpoint...".into();
+                        }
+                    }
                 }
                 Stage::Results => {
                     if gui::results::show(
@@ -780,6 +961,7 @@ impl eframe::App for PdfConverterApp {
         });
 
         self.show_settings(ctx);
+        self.show_job_history(ctx);
         self.show_password_prompt(ctx);
 
         let dropped: Vec<_> = ctx.input(|input| {

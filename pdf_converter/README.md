@@ -29,7 +29,10 @@ Implemented foundation and engine components:
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
 - Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
 - Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
-- A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI.
+- A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI. The Processing screen supports cooperative cancellation at safe file/method checkpoints; active OCR and Word export operations are allowed to finish. LAN mode is explicitly rejected by the local worker rather than silently running as standalone.
+- SQLite Job History stores job IDs, selected mode/methods, input filenames and paths, per-file status/events, output paths, warnings/errors and final counts. Cancelled jobs and unfinished file records are marked Cancelled. It does not store PDF contents, OCR text or passwords.
+- Generated Word files are organised under `Job_<job-id>/Bilingual Table` and/or `Job_<job-id>/Word Conversion`, depending on the selected methods. Existing files are never overwritten; collisions receive a numeric suffix.
+- The Job History window shows recent jobs and event details. Deleting a history record leaves generated Word files untouched. Startup recovery marks unfinished jobs from a prior app session as Interrupted, protected by a single-instance recovery lock.
 
 ## Important output distinction
 
@@ -39,15 +42,14 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 
 ## Not implemented yet
 
-- The standalone Processing/Results flow is now connected to an in-process background thread. The worker is not yet an independent process and does not survive application exit.
-- The standalone Processing/Results flow invokes the unified output API through an in-process worker thread. Each file is inspected, OCR is run for candidate pages when configured, and the selected method(s) create final legacy .doc outputs through the configured LibreOffice executable.
+- The standalone Processing/Results flow uses an in-process FIFO worker thread. It does not survive application exit, and the local worker rejects LAN mode rather than falling back to standalone.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
-- SQLite Job History, persistent queue recovery, independent worker process, cancellation/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
-- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The in-process worker has no cancellation control and closing the app interrupts in-progress work.
+- Persistent queue resume/recovery, independent worker process, pause/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
+- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. Cancellation is cooperative and cannot interrupt an active OCR pass or LibreOffice export; closing the app still interrupts in-progress work.
 
 ## Prerequisites
 
