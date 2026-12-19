@@ -46,11 +46,10 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - Automatic page-level language detection and the UI permission flow for installing missing OCR language packs are not implemented. No resources are downloaded or installed automatically.
 - Password-protected PDF user prompts are not implemented.
 - The standalone Processing/Results screens now display worker progress, output paths and warnings/errors. LAN mode is explicitly rejected by the local worker until a host/client execution path exists.
-- SQLite Job History stores job IDs, input filenames/paths, selected mode/methods, per-file statuses/events, warnings/errors, output paths and final counts. PDF contents, OCR text and ZIP passwords are not stored.
-- The History UI shows recent records and event details. Deleting a record cascades only through SQLite metadata; generated Word files remain untouched.
+- SQLite Job History stores job IDs, selected mode/methods, input filenames and local paths, per-file statuses/events, warnings/errors, output paths and final counts. PDF contents, OCR text and ZIP passwords are not stored.
+- The History window lists recent records and per-job event details. Deleting a record removes SQLite metadata only; generated Word files are left untouched.
 - At application startup, unfinished jobs from a previous session are marked Interrupted. A held session lock prevents a second running app instance from incorrectly marking the first instance's live jobs interrupted.
-- SQLite Job History persists job IDs, mode, file names/paths, source kind, methods, event timestamps, warnings/errors, output paths and final counts. Startup recovery marks jobs left Running by a previous session as Interrupted.
-- The Job History window lists recent records, shows per-job event details and deletes history metadata only; generated output files are not deleted.
+- Generated Word files are currently placed directly in the configured output directory. The separate method-specific Bilingual Table and Word Conversion subfolders in the product requirements are not implemented yet.
 - Persistent queue resume/recovery, cancellation execution, pause, retry handling and independent worker-process lifecycle are not implemented. Interrupted jobs are marked in history but are not automatically resumed. The in-process thread has no pause/cancel/timeout control; closing the application ends the process and interrupts in-progress work.
 - LibreOffice conversion runs as a synchronous child process within the worker thread, so it does not block the GUI. It still has no application-level timeout or cancellation token.
 - LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented. The current UI offers a mode selection, but LAN jobs are not accepted by the local worker.
