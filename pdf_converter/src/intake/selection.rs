@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 use tempfile::TempDir;
 use walkdir::WalkDir;
+use super::archive_manager::{
+    ArchivePasswordRequest, ArchivePasswords, ArchiveExtractionOutcome, SkippedArchives,
+};
 
 pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
     if !path.exists() {
@@ -46,11 +49,13 @@ pub fn add_path(items: &mut Vec<SubmissionItem>, path: &Path) -> Result<()> {
 }
 
 /// Expands selected items into the FIFO PDF work list after method selection.
-/// The returned TempDir must be retained until the job no longer needs any
-/// PDF extracted from the selected ZIP archive.
+/// The returned TempDir must be retained until the job no longer needs PDFs
+/// extracted from the selected ZIP archive. A password request pauses discovery.
 pub fn discover_pdfs(
     items: &[SubmissionItem],
-) -> (Vec<JobItem>, Vec<String>, Option<TempDir>) {
+    passwords: &ArchivePasswords,
+    skipped_archives: &SkippedArchives,
+) -> std::result::Result<(Vec<JobItem>, Vec<String>, Option<TempDir>), ArchivePasswordRequest> {
     let mut pdfs = Vec::new();
     let mut warnings = Vec::new();
     let mut seen_hashes = std::collections::HashSet::new();
@@ -131,8 +136,12 @@ pub fn discover_pdfs(
                 }
             }
             "ZIP" => {
-                match super::archive_manager::extract_zip_tree(&selected.path) {
-                    Ok(extraction) => {
+                match super::archive_manager::extract_zip_tree(
+                    &selected.path,
+                    passwords,
+                    skipped_archives,
+                ) {
+                    Ok(ArchiveExtractionOutcome::Complete(extraction)) => {
                         warnings.extend(extraction.warnings.iter().cloned());
                         for extracted in &extraction.pdfs {
                             if let Err(error) = add_pdf(
@@ -147,6 +156,9 @@ pub fn discover_pdfs(
                         }
                         archive_workspace = Some(extraction.workspace);
                     }
+                    Ok(ArchiveExtractionOutcome::PasswordRequired(request)) => {
+                        return Err(request);
+                    }
                     Err(error) => warnings.push(format!(
                         "ZIP archive '{}' could not be processed: {error:#}",
                         selected.display_name
@@ -160,7 +172,7 @@ pub fn discover_pdfs(
         }
     }
 
-    (pdfs, warnings, archive_workspace)
+    Ok((pdfs, warnings, archive_workspace))
 }
 
 fn add_pdf(
@@ -208,6 +220,7 @@ fn add_pdf(
 mod tests {
     use super::*;
     use std::fs;
+    use super::super::archive_manager::{ArchivePasswords, SkippedArchives};
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -229,7 +242,11 @@ mod tests {
         assert_eq!(selected.len(), 1, "a folder counts as one selected item");
         assert_eq!(selected[0].kind, "Folder");
 
-        let (pdfs, warnings, workspace) = discover_pdfs(&selected);
+        let (pdfs, warnings, workspace) = discover_pdfs(
+            &selected,
+            &ArchivePasswords::new(),
+            &SkippedArchives::new(),
+        ).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(pdfs.len(), 2, "nested PDFs are discovered for processing");
         assert!(workspace.is_none());
