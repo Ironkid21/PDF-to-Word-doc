@@ -698,12 +698,24 @@ mod tests {
     }
 
     #[test]
-    fn marks_previous_running_jobs_as_interrupted() {
+    fn marks_previous_running_jobs_and_queued_files_as_interrupted() {
         let db_path = temporary_database_path();
+        let items = vec![sample_item(
+            &env::temp_dir().join("interrupted-input.pdf"),
+            "interrupted-input.pdf",
+        )];
         {
             let mut history = JobHistoryStore::open(&db_path).unwrap();
             history
-                .create_job("job-running", AppMode::Standalone, &[], &[])
+                .create_job(
+                    "job-running",
+                    AppMode::Standalone,
+                    &items,
+                    &[ConversionMethod::BilingualTable],
+                )
+                .unwrap();
+            history
+                .record_file_started("job-running", 1, "interrupted-input.pdf")
                 .unwrap();
         }
 
@@ -711,6 +723,50 @@ mod tests {
         assert_eq!(history.recover_interrupted_jobs().unwrap(), 1);
         let jobs = history.list_recent_jobs(10).unwrap();
         assert_eq!(jobs[0].status, "Interrupted");
+
+        let item_status: String = history
+            .connection
+            .query_row(
+                "SELECT status FROM job_items WHERE job_id = 'job-running'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_status, "Interrupted");
+
+        drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn global_failure_marks_unstarted_files_as_failed() {
+        let db_path = temporary_database_path();
+        let items = vec![sample_item(
+            &env::temp_dir().join("not-started.pdf"),
+            "not-started.pdf",
+        )];
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history
+            .create_job(
+                "job-global-failure",
+                AppMode::Standalone,
+                &items,
+                &[ConversionMethod::BilingualTable],
+            )
+            .unwrap();
+        history.finish_job("job-global-failure", 0, 1).unwrap();
+
+        let item_status: String = history
+            .connection
+            .query_row(
+                "SELECT status FROM job_items WHERE job_id = 'job-global-failure'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_status, "Failed");
 
         drop(history);
         fs::remove_file(&db_path).ok();
