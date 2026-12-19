@@ -886,6 +886,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_process_request_round_trips_through_json() {
+        let request = WorkerProcessRequest {
+            job_id: "worker-protocol-test".to_string(),
+            mode: AppMode::Standalone,
+            items: vec![JobItem {
+                path: PathBuf::from("input/sample.pdf"),
+                display_name: "sample.pdf".to_string(),
+                sha256: Some("test-hash".to_string()),
+                source_kind: "PDF".to_string(),
+            }],
+            methods: vec![ConversionMethod::WordConversion],
+            settings: AppSettings::default(),
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        let decoded: WorkerProcessRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.job_id, request.job_id);
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].path, request.items[0].path);
+        assert_eq!(decoded.methods, request.methods);
+    }
+
+    #[test]
+    fn worker_events_are_json_line_serializable() {
+        let event = WorkerEvent::Finished {
+            outputs_created: 2,
+            failed_operations: 1,
+            cancelled: false,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        let decoded: WorkerEvent = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            WorkerEvent::Finished { outputs_created, failed_operations, cancelled } => {
+                assert_eq!(outputs_created, 2);
+                assert_eq!(failed_operations, 1);
+                assert!(!cancelled);
+            }
+            _ => panic!("Expected Finished event"),
+        }
+    }
+
+    #[test]
     fn candidate_page_detection_includes_only_ocr_relevant_classes() {
         assert!(page_kind_needs_ocr(PageContentKind::ImageBasedCandidate));
         assert!(page_kind_needs_ocr(PageContentKind::MixedContent));
