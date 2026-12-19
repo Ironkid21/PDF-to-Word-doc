@@ -1,5 +1,6 @@
 use crate::{
     core::models::{AppMode, ConversionMethod, JobItem, SubmissionItem},
+    conversion::legacy_doc_exporter::LegacyDocExporter,
     engine::{ocr::TesseractEngine, pdf_renderer::PdfiumRenderer},
     gui,
     gui::settings::SettingsAction,
@@ -32,10 +33,12 @@ pub struct PdfConverterApp {
     settings_status: String,
     settings_pdfium_path: String,
     settings_tesseract_path: String,
+    settings_libreoffice_path: String,
     settings_output_directory: String,
     settings_languages: String,
     pdfium_renderer: Option<PdfiumRenderer>,
     tesseract_engine: Option<TesseractEngine>,
+    legacy_doc_exporter: Option<LegacyDocExporter>,
 }
 
 impl PdfConverterApp {
@@ -85,6 +88,33 @@ impl PdfConverterApp {
             .map(|engine| engine.executable().display().to_string())
             .or_else(|| settings.tesseract_executable_path.as_ref().map(|path| path.display().to_string()))
             .unwrap_or_default();
+        let mut legacy_doc_exporter = None;
+        if let Some(path) = settings.libreoffice_executable_path.as_deref() {
+            match LegacyDocExporter::from_executable(path) {
+                Ok(exporter) => legacy_doc_exporter = Some(exporter),
+                Err(error) => {
+                    settings_status = format!("Saved LibreOffice executable could not be loaded: {error:#}");
+                }
+            }
+        }
+        if legacy_doc_exporter.is_none() {
+            match LegacyDocExporter::discover() {
+                Ok(Some(exporter)) => {
+                    settings_status = format!("Existing {} detected.", exporter.version());
+                    legacy_doc_exporter = Some(exporter);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    settings_status = format!("LibreOffice discovery failed: {error:#}");
+                }
+            }
+        }
+
+        let settings_libreoffice_path = legacy_doc_exporter
+            .as_ref()
+            .map(|exporter| exporter.executable().display().to_string())
+            .or_else(|| settings.libreoffice_executable_path.as_ref().map(|path| path.display().to_string()))
+            .unwrap_or_default();
         let settings_output_directory = settings.output_directory.display().to_string();
         let settings_languages = settings.ocr_languages.join(", ");
 
@@ -107,10 +137,12 @@ impl PdfConverterApp {
             settings_status,
             settings_pdfium_path,
             settings_tesseract_path,
+            settings_libreoffice_path,
             settings_output_directory,
             settings_languages,
             pdfium_renderer,
             tesseract_engine,
+            legacy_doc_exporter,
         }
     }
 
@@ -270,6 +302,22 @@ impl PdfConverterApp {
                 Some(PathBuf::from(self.settings_pdfium_path.trim()));
         }
 
+        if self.settings_libreoffice_path.trim().is_empty() {
+            self.settings.libreoffice_executable_path = None;
+            self.legacy_doc_exporter = None;
+        } else {
+            let selected_path = PathBuf::from(self.settings_libreoffice_path.trim());
+            let validated = match LegacyDocExporter::from_executable(&selected_path) {
+                Ok(exporter) => exporter,
+                Err(error) => {
+                    self.settings_status = format!("LibreOffice validation failed: {error:#}");
+                    return;
+                }
+            };
+            self.settings.libreoffice_executable_path = Some(selected_path);
+            self.legacy_doc_exporter = Some(validated);
+        }
+
         match self.settings.save() {
             Ok(path) => {
                 self.settings_status = format!("Settings saved to {}.", path.display());
@@ -323,6 +371,35 @@ impl PdfConverterApp {
                     }
                 }
             }
+            SettingsAction::ValidateLibreOffice(path) => {
+                let result = if let Some(path) = path {
+                    LegacyDocExporter::from_executable(&path)
+                } else {
+                    LegacyDocExporter::discover()
+                        .and_then(|exporter| exporter.ok_or_else(|| {
+                            anyhow::anyhow!("LibreOffice was not found in the standard Windows locations or PATH.")
+                        }))
+                };
+
+                match result {
+                    Ok(exporter) => {
+                        self.settings_libreoffice_path =
+                            exporter.executable().display().to_string();
+                        self.settings.libreoffice_executable_path =
+                            Some(exporter.executable().to_path_buf());
+                        self.settings_status = format!(
+                            "{} validated. Genuine legacy Word .doc export is available.",
+                            exporter.version()
+                        );
+                        self.legacy_doc_exporter = Some(exporter);
+                        self.save_settings();
+                    }
+                    Err(error) => {
+                        self.settings_status =
+                            format!("LibreOffice validation failed: {error:#}");
+                    }
+                }
+            }
             SettingsAction::Save => self.save_settings(),
         }
     }
@@ -338,8 +415,10 @@ impl PdfConverterApp {
             &self.settings,
             self.pdfium_renderer.is_some(),
             self.tesseract_engine.as_ref(),
+            self.legacy_doc_exporter.as_ref(),
             &mut self.settings_pdfium_path,
             &mut self.settings_tesseract_path,
+            &mut self.settings_libreoffice_path,
             &mut self.settings_output_directory,
             &mut self.settings_languages,
             &self.settings_status,

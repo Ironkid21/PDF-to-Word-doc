@@ -1,4 +1,5 @@
 use crate::{
+    conversion::legacy_doc_exporter::LegacyDocExporter,
     engine::ocr::TesseractEngine,
     storage::settings::AppSettings,
 };
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 pub enum SettingsAction {
     ValidatePdfium(PathBuf),
     ValidateTesseract(Option<PathBuf>),
+    ValidateLibreOffice(Option<PathBuf>),
     Save,
 }
 
@@ -18,8 +20,10 @@ pub fn show(
     settings: &AppSettings,
     pdfium_loaded: bool,
     tesseract: Option<&TesseractEngine>,
+    libreoffice: Option<&LegacyDocExporter>,
     pdfium_path: &mut String,
     tesseract_path: &mut String,
+    libreoffice_path: &mut String,
     output_directory: &mut String,
     languages: &mut String,
     status: &str,
@@ -112,6 +116,49 @@ pub fn show(
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
             ui.label("Downloading or installing additional language packs will require your explicit permission.");
+
+            ui.add_space(14.0);
+            ui.separator();
+            ui.heading("Legacy Word (.doc) export");
+            ui.label("A genuine Word 97–2003 DOC file is created from the editable DOCX intermediate using an existing LibreOffice installation. The application will not download or install LibreOffice.");
+
+            ui.horizontal(|ui| {
+                ui.label("LibreOffice executable");
+                ui.add(egui::TextEdit::singleline(libreoffice_path).desired_width(340.0));
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("LibreOffice executable", &["exe", "com"])
+                        .pick_file()
+                    {
+                        *libreoffice_path = path.display().to_string();
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui.button("Detect / validate LibreOffice").clicked() {
+                    let path = if libreoffice_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(libreoffice_path.trim()))
+                    };
+                    action = Some(SettingsAction::ValidateLibreOffice(path));
+                }
+            });
+
+            if let Some(exporter) = libreoffice {
+                ui.colored_label(
+                    egui::Color32::from_rgb(130, 210, 120),
+                    format!("Detected: {}", exporter.version()),
+                );
+                ui.label(format!("Executable: {}", exporter.executable().display()));
+                ui.label("Legacy DOC export is available on this computer.");
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(235, 180, 90),
+                    "LibreOffice was not detected. Final .doc export will remain unavailable until an existing installation is selected.",
+                );
+            }
 
             ui.add_space(14.0);
             ui.separator();

@@ -33,9 +33,10 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 
 ## Not implemented or not yet production-ready
 
-- The generated documents are intermediate DOCX packages, not genuine Word 97–2003 .doc files. The legacy DOC exporter and Word compatibility tests do not exist yet.
-- The generators are not yet connected to the Processing/Results UI or the real job queue.
+- The generators create intermediate DOCX packages. A separate legacy exporter now invokes an existing LibreOffice installation with the Word 97–2003 Writer filter to produce binary .doc output. The exporter checks the OLE Compound File signature and size, but it does not yet parse the internal Word binary streams or perform a real-world Word round-trip acceptance test.
+- The DOCX generators and legacy DOC exporter are not yet connected to the Processing/Results UI or the real job queue. The Settings UI can select/detect LibreOffice, but a production job does not yet call the generator/exporter.
 - The DOCX writer now streams the ZIP package and document XML page by page, but Color_Table currently materializes one page's text spans and sentence list while splitting. An unusually dense page can still create a temporary memory spike; a character-by-character sentence writer would reduce this further.
+- Legacy DOC validation currently checks the OLE Compound File signature and minimum header size. This rejects a renamed DOCX ZIP, but it is not a full Compound File Binary parser and does not prove that all Word-specific internal streams are intact.
 - The current first-pass lopdf text extraction does not provide glyph coordinates, per-character fonts/colours or accurate paragraph and column geometry.
 - OCR text and PDF text do not yet have a validated natural reading-order interleaving algorithm. The current duplicate check is conservative normalized-line matching, not glyph-position matching.
 - OCR word coordinates remain in raster-pixel space. A tested mapping back to PDF points, including rotated pages, is still required.
@@ -46,6 +47,7 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - Password-protected PDF user prompts are not implemented.
 - Processing screen does not yet execute the full job; Results screen does not yet show final DOC files.
 - Cancellation execution, retry handling, SQLite Job History, persistent queue, output cleanup and the independent background worker are not yet implemented.
+- LibreOffice conversion currently runs as a synchronous child process without an application-level timeout/cancellation token. The production worker should execute it off the GUI thread and provide timeout/cancellation handling.
 - LAN discovery, host election, client/host protocol, authentication, encryption and file transfer are not implemented.
 
 ## Validation status

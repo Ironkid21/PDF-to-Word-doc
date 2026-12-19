@@ -15,14 +15,14 @@
 - Async/network candidates: Tokio, Axum, Rustls.
 - Discovery candidate: mDNS/DNS-SD with manual IP fallback.
 - Logging: tracing.
-- Legacy DOC export: still to be prototyped and validated against a local office suite; user approval is required before any installation/download.
+- Legacy DOC export: implemented as a callable LibreOffice-backed module using the Writer filter named MS Word 97. The executable is selected/detected in Settings, conversion uses a unique headless user profile and temporary workspace, output is accepted only when the OLE Compound File signature is present, and existing files are not overwritten. A live conversion/Word round-trip acceptance test is still outstanding. The application does not download or install LibreOffice.
 
 ## Validation gates
 
 1. PDF extraction: page text, page geometry and image inventory are present; next validate glyph coordinates, fonts, colours, vector objects, rotated-page mapping and reading order.
 2. OCR: Tesseract adapter and page renderer are connected; next validate real scanned/mixed multilingual PDFs, image-text deduplication and 8 GB memory behaviour.
 3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present; next validate output with Microsoft Word/LibreOffice, bounded memory on dense pages, tables, styles, images and page sections.
-4. DOCX-to-DOC: genuine Word 97–2003 output, not renamed DOCX. Validate with representative Word-compatible documents and round-trip opening.
+4. DOCX-to-DOC: the LibreOffice-backed exporter exists and rejects invalid/renamed DOCX packages by signature. Next validate on a Windows machine with an existing LibreOffice installation and representative DOCX files, then confirm opening/round-trip in Microsoft Word.
 5. Worker: processing must continue after the LAN Host GUI exits.
 6. LAN: discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour.
 

@@ -22,29 +22,29 @@ Implemented foundation and engine components:
 - Shared page-oriented document-layout model for text spans/styles, provenance, geometry, image inventory, tables, columns, reading-order fields and OCR bounds.
 - Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
 - Resilient page-level OCR/render failure handling, including a visible placeholder and continuation with later pages.
-- Settings window for selecting an existing PDFium DLL and Tesseract executable, viewing detected language packs, setting fallback OCR language codes and changing the output directory. Settings store paths and preferences only.
+- Settings window for selecting existing PDFium, Tesseract and LibreOffice executables, viewing detected OCR language packs, setting fallback OCR language codes and changing the output directory. Settings store local paths/preferences, not passwords.
 - Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree.
   - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
   - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting and modelled tables; page models are loaded one at a time.
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
+- Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File signature and refuses to rename DOCX data as .doc.
 
 ## Important output distinction
 
-The current generators create **intermediate .docx files**, not legacy Word 97–2003 .doc files. The application deliberately rejects a .doc extension at this stage; it never renames a DOCX file and presents it as a DOC file.
+The Word generators create editable intermediate **.docx** files. A separate legacy exporter can turn those into genuine binary Word 97–2003 **.doc** files when a compatible LibreOffice installation already exists on the computer and has been selected or detected in Settings. LibreOffice is never downloaded or installed by the application.
 
-The genuine .doc export stage still needs to be implemented and tested against locally available office-conversion software. That software must not be downloaded or installed without the user's explicit permission.
+The .doc validation currently verifies the OLE Compound File header and minimum header size. This is a format-signature check, not a full parser of every Word binary stream, and a real-world Word/LibreOffice round-trip test is still required.
 
 ## Not implemented yet
 
-- Production integration of the DOCX generators into the Processing/Results wizard flow.
-- Genuine legacy Word 97–2003 .doc export and its compatibility tests.
+- The production PDF/OCR/conversion worker is not connected to the Processing/Results wizard flow. The current UI still uses prototype processing and results screens.
+- The DOCX-to-DOC exporter is implemented as a callable module and the LibreOffice Settings integration is present, but it is not yet invoked by a production conversion job.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
 - SQLite Job History, persistent queue, worker process, full cancellation/retry lifecycle and LAN discovery/election/authentication/transfer.
-- A complete conversion workflow in the desktop UI. Processing and Results remain prototype screens.
 
 ## Prerequisites
 
@@ -53,8 +53,9 @@ The genuine .doc export stage still needs to be implemented and tested against l
 - Visual Studio Build Tools with the C++ workload (required by some native dependencies)
 - An existing compatible 64-bit PDFium DLL for PDF page rendering (select it in Settings; no DLL is bundled)
 - An existing Tesseract installation with the required language data for OCR (select/detect it in Settings)
+- An existing LibreOffice installation for legacy .doc export (select/detect soffice.exe or soffice.com in Settings)
 
-The application does not install or download PDFium, Tesseract or language packs automatically.
+The application does not install or download PDFium, Tesseract, OCR language packs or LibreOffice automatically.
 
 ## Build
 

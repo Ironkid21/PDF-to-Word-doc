@@ -16,6 +16,7 @@ pub struct AppSettings {
     pub output_directory: PathBuf,
     pub pdfium_library_path: Option<PathBuf>,
     pub tesseract_executable_path: Option<PathBuf>,
+    pub libreoffice_executable_path: Option<PathBuf>,
     /// Tesseract language codes selected as the current fallback configuration.
     /// Automatic page-level detection will choose from installed packs later.
     pub ocr_languages: Vec<String>,
@@ -27,6 +28,7 @@ impl Default for AppSettings {
             output_directory: default_output_directory(),
             pdfium_library_path: None,
             tesseract_executable_path: None,
+            libreoffice_executable_path: None,
             ocr_languages: vec!["eng".to_string()],
         }
     }
@@ -115,6 +117,7 @@ mod tests {
         assert!(settings.output_directory.ends_with("PDF Converter Output"));
         assert!(settings.pdfium_library_path.is_none());
         assert!(settings.tesseract_executable_path.is_none());
+        assert!(settings.libreoffice_executable_path.is_none());
     }
 
     #[test]
