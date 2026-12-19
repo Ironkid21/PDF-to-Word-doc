@@ -1,0 +1,452 @@
+//! Offline OCR adapter for an already-installed Tesseract executable.
+//!
+//! This module never downloads or installs Tesseract or language packs. It
+//! detects an existing installation, checks its installed traineddata files,
+//! and returns a structured missing-language error for the UI to handle with
+//! an explicit user-permission step.
+
+use anyhow::{anyhow, Context, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::{Path, PathBuf},
+    process::Command,
+};
+use thiserror::Error;
+
+#[derive(Debug, Clone)]
+pub struct TesseractEngine {
+    executable: PathBuf,
+    version: String,
+    available_languages: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrWordBox {
+    pub page_number: u32,
+    pub block_number: u32,
+    pub paragraph_number: u32,
+    pub line_number: u32,
+    pub word_number: u32,
+    /// Pixel coordinates in the input image, origin at its top-left corner.
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Tesseract confidence percentage, normally 0..=100.
+    pub confidence: f32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrPageResult {
+    pub text: String,
+    pub words: Vec<OcrWordBox>,
+    pub languages: Vec<String>,
+    pub engine_version: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum OcrError {
+    #[error("No OCR language was selected.")]
+    EmptyLanguageSelection,
+    #[error("Invalid Tesseract language code: {0}")]
+    InvalidLanguageCode(String),
+    #[error("Required Tesseract language pack(s) are not installed: {missing:?}")]
+    MissingLanguagePacks { missing: Vec<String> },
+    #[error("OCR input image does not exist: {0}")]
+    ImageNotFound(PathBuf),
+    #[error("Tesseract returned a non-success exit code ({status}): {stderr}")]
+    ProcessFailed { status: String, stderr: String },
+    #[error("Tesseract output was not valid UTF-8: {0}")]
+    InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("Tesseract process could not be started: {0}")]
+    ProcessIo(#[from] std::io::Error),
+}
+
+impl TesseractEngine {
+    /// Finds a Tesseract installation without downloading or installing one.
+    ///
+    /// Search order: TESSERACT_EXE, the conventional per-user Windows install
+    /// folder, Program Files locations, then the executable on PATH.
+    pub fn discover() -> Result<Option<Self>> {
+        let mut candidates = Vec::<PathBuf>::new();
+
+        if let Some(path) = std::env::var_os("TESSERACT_EXE") {
+            candidates.push(PathBuf::from(path));
+        }
+
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("Programs")
+                    .join("Tesseract-OCR")
+                    .join("tesseract.exe"),
+            );
+        }
+
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(program_files)
+                    .join("Tesseract-OCR")
+                    .join("tesseract.exe"),
+            );
+        }
+
+        if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") {
+            candidates.push(
+                PathBuf::from(program_files_x86)
+                    .join("Tesseract-OCR")
+                    .join("tesseract.exe"),
+            );
+        }
+
+        // Command::new resolves this name through PATH on Windows.
+        candidates.push(PathBuf::from("tesseract"));
+
+        let mut visited = HashSet::new();
+        for candidate in candidates {
+            if !visited.insert(candidate.clone()) {
+                continue;
+            }
+            match Self::probe_executable(candidate) {
+                Ok(Some(engine)) => return Ok(Some(engine)),
+                Ok(None) => continue,
+                Err(error) => {
+                    // Continue searching other conventional locations. If no
+                    // valid executable is found, the caller gets None.
+                    tracing::debug!("Tesseract candidate was not usable: {error:#}");
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Probes an exact executable path, useful for the future Settings page.
+    pub fn from_executable(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(anyhow!(
+                "Tesseract executable does not exist: {}",
+                path.display()
+            ));
+        }
+
+        Self::probe_executable(path.to_path_buf())?
+            .ok_or_else(|| anyhow!("The selected file is not a working Tesseract executable."))
+    }
+
+    fn probe_executable(executable: PathBuf) -> Result<Option<Self>> {
+        let version_output = match Command::new(&executable).arg("--version").output() {
+            Ok(output) if output.status.success() => output,
+            Ok(_) => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+
+        let version_text = String::from_utf8_lossy(&version_output.stdout);
+        let version_stderr = String::from_utf8_lossy(&version_output.stderr);
+        let combined = if version_text.trim().is_empty() {
+            version_stderr.to_string()
+        } else {
+            version_text.to_string()
+        };
+        let version = combined.lines().next().unwrap_or("Tesseract (version unknown)")
+            .trim().to_string();
+
+        let languages_output = Command::new(&executable)
+            .arg("--list-langs")
+            .output()
+            .with_context(|| {
+                format!("Could not list languages from Tesseract at {}", executable.display())
+            })?;
+
+        if !languages_output.status.success() {
+            return Err(anyhow!(
+                "Tesseract language inventory failed: {}",
+                String::from_utf8_lossy(&languages_output.stderr).trim()
+            ));
+        }
+
+        let mut language_text = String::from_utf8_lossy(&languages_output.stdout).to_string();
+        language_text.push('\n');
+        language_text.push_str(&String::from_utf8_lossy(&languages_output.stderr));
+
+        let available_languages = parse_language_list(&language_text);
+        Ok(Some(Self {
+            executable,
+            version,
+            available_languages,
+        }))
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn available_languages(&self) -> &BTreeSet<String> {
+        &self.available_languages
+    }
+
+    pub fn missing_languages(&self, requested: &[String]) -> Vec<String> {
+        requested
+            .iter()
+            .filter(|language| !self.available_languages.contains(language.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Runs Tesseract on one already-rendered page image and returns word boxes
+    /// from its TSV output. Call this from a worker thread, not the GUI update
+    /// loop. PDF page rendering is a separate pipeline component.
+    pub fn recognize_image(
+        &self,
+        image_path: &Path,
+        requested_languages: &[String],
+    ) -> std::result::Result<OcrPageResult, OcrError> {
+        if requested_languages.is_empty() {
+            return Err(OcrError::EmptyLanguageSelection);
+        }
+        for language in requested_languages {
+            if !is_valid_language_code(language) {
+                return Err(OcrError::InvalidLanguageCode(language.clone()));
+            }
+        }
+        if !image_path.is_file() {
+            return Err(OcrError::ImageNotFound(image_path.to_path_buf()));
+        }
+
+        let missing = self.missing_languages(requested_languages);
+        if !missing.is_empty() {
+            return Err(OcrError::MissingLanguagePacks { missing });
+        }
+
+        let language_argument = requested_languages.join("+");
+        let output = Command::new(&self.executable)
+            .arg(image_path)
+            .arg("-")
+            .arg("-l")
+            .arg(&language_argument)
+            .arg("--oem")
+            .arg("1")
+            .arg("--psm")
+            .arg("3")
+            .arg("tsv")
+            .output()?;
+
+        if !output.status.success() {
+            return Err(OcrError::ProcessFailed {
+                status: output.status.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let tsv = String::from_utf8(output.stdout)?;
+        let (text, words, warnings) = parse_tesseract_tsv(&tsv);
+
+        Ok(OcrPageResult {
+            text,
+            words,
+            languages: requested_languages.to_vec(),
+            engine_version: self.version.clone(),
+            warnings,
+        })
+    }
+}
+
+fn parse_language_list(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_valid_language_code(line))
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_valid_language_code(language: &str) -> bool {
+    !language.is_empty()
+        && language.len() <= 16
+        && language
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
+    let mut words = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (line_index, line) in tsv.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with("level\t") {
+            continue;
+        }
+
+        // The final TSV field is free text. splitn keeps any later tabs in it.
+        let columns: Vec<&str> = line.splitn(12, '\t').collect();
+        if columns.len() != 12 {
+            warnings.push(format!(
+                "Malformed Tesseract TSV row {} was skipped.",
+                line_index + 1
+            ));
+            continue;
+        }
+
+        let level = match columns[0].parse::<u8>() {
+            Ok(value) => value,
+            Err(_) => {
+                warnings.push(format!(
+                    "Tesseract TSV row {} has an invalid level and was skipped.",
+                    line_index + 1
+                ));
+                continue;
+            }
+        };
+        if level != 5 {
+            continue;
+        }
+
+        let text = columns[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+
+        let parsed = (
+            columns[1].parse::<u32>(),
+            columns[2].parse::<u32>(),
+            columns[3].parse::<u32>(),
+            columns[4].parse::<u32>(),
+            columns[5].parse::<u32>(),
+            columns[6].parse::<i32>(),
+            columns[7].parse::<i32>(),
+            columns[8].parse::<i32>(),
+            columns[9].parse::<i32>(),
+            columns[10].parse::<f32>(),
+        );
+
+        let (
+            Ok(page_number),
+            Ok(block_number),
+            Ok(paragraph_number),
+            Ok(line_number),
+            Ok(word_number),
+            Ok(left),
+            Ok(top),
+            Ok(width),
+            Ok(height),
+            Ok(confidence),
+        ) = parsed
+        else {
+            warnings.push(format!(
+                "Tesseract TSV word row {} contains invalid numeric data and was skipped.",
+                line_index + 1
+            ));
+            continue;
+        };
+
+        words.push(OcrWordBox {
+            page_number,
+            block_number,
+            paragraph_number,
+            line_number,
+            word_number,
+            left,
+            top,
+            width,
+            height,
+            confidence,
+            text: text.to_string(),
+        });
+    }
+
+    let mut grouped_lines = BTreeMap::<(u32, u32, u32, u32), Vec<&str>>::new();
+    for word in &words {
+        grouped_lines
+            .entry((
+                word.page_number,
+                word.block_number,
+                word.paragraph_number,
+                word.line_number,
+            ))
+            .or_default()
+            .push(word.text.as_str());
+    }
+
+    let text = grouped_lines
+        .into_values()
+        .map(|line_words| line_words.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    (text, words, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_word_boxes_and_reconstructs_line_breaks_from_tsv() {
+        let tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "1\t1\t0\t0\t0\t0\t0\t0\t640\t480\t-1\t\n",
+            "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t98.5\tHello\n",
+            "5\t1\t1\t1\t1\t2\t45\t20\t25\t12\t96.0\tworld!\n",
+            "5\t1\t1\t1\t2\t1\t10\t40\t28\t12\t94.2\tNext\n",
+            "5\t1\t1\t1\t2\t2\t42\t40\t20\t12\t92.1\tline\n"
+        );
+
+        let (text, words, warnings) = parse_tesseract_tsv(tsv);
+        assert_eq!(text, "Hello world!\nNext line");
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].left, 10);
+        assert_eq!(words[0].top, 20);
+        assert_eq!(words[0].width, 30);
+        assert_eq!(words[0].height, 12);
+        assert!((words[0].confidence - 98.5).abs() < 0.01);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn skips_non_word_rows_and_reports_malformed_rows() {
+        let tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "4\t1\t1\t1\t1\t0\t10\t20\t100\t12\t-1\t\n",
+            "not-a-level\t1\t1\t1\t1\t1\t10\t20\t10\t12\t90\tOops\n",
+            "5\t1\t1\t1\t1\t1\t10\t20\t10\t12\t90\tOkay\n"
+        );
+
+        let (text, words, warnings) = parse_tesseract_tsv(tsv);
+        assert_eq!(text, "Okay");
+        assert_eq!(words.len(), 1);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn accepts_simple_tesseract_language_codes_only() {
+        assert!(is_valid_language_code("eng"));
+        assert!(is_valid_language_code("chi_sim"));
+        assert!(is_valid_language_code("en-GB"));
+        assert!(!is_valid_language_code(""));
+        assert!(!is_valid_language_code("eng+fra"));
+        assert!(!is_valid_language_code("../eng"));
+        assert!(!is_valid_language_code("english language"));
+    }
+
+    #[test]
+    fn reads_installed_languages_from_tesseract_list_output() {
+        let output = concat!(
+            "List of available languages in \"C:\\Program Files\\Tesseract-OCR\\tessdata\" (3):\n",
+            "eng\n",
+            "osd\n",
+            "chi_sim\n"
+        );
+
+        let languages = parse_language_list(output);
+        assert_eq!(languages.len(), 3);
+        assert!(languages.contains("eng"));
+        assert!(languages.contains("chi_sim"));
+        assert!(languages.contains("osd"));
+    }
+}
