@@ -12,7 +12,7 @@ use crate::{
     worker::{WorkerEvent, WorkerHandle},
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,7 @@ pub struct PdfConverterApp {
     history_entries: Vec<JobHistoryEntry>,
     history_selected_job_id: Option<String>,
     history_events: Vec<JobHistoryEvent>,
+    _history_session_lock: Option<File>,
 }
 
 impl PdfConverterApp {
@@ -134,29 +135,45 @@ impl PdfConverterApp {
         let settings_output_directory = settings.output_directory.display().to_string();
         let settings_languages = settings.ocr_languages.join(", ");
 
-        let (history_entries, history_status) = match JobHistoryStore::open_default() {
-            Ok(mut history) => {
-                let mut status = match history.recover_interrupted_jobs() {
-                    Ok(0) => "Local job history loaded.".to_string(),
-                    Ok(count) => format!(
-                        "Local job history loaded; {count} unfinished job(s) marked Interrupted."
-                    ),
-                    Err(error) => format!("Could not recover interrupted history jobs: {error:#}"),
-                };
-                let entries = match history.list_recent_jobs(50) {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        status = format!("Could not load recent job history: {error:#}");
-                        Vec::new()
-                    }
-                };
-                (entries, status)
-            }
-            Err(error) => (
-                Vec::new(),
-                format!("Local job history is unavailable: {error:#}"),
-            ),
-        };
+        let (history_entries, history_status, history_session_lock) =
+            match JobHistoryStore::open_default() {
+                Ok(mut history) => {
+                    let mut session_lock = None;
+                    let mut status = match crate::storage::history::acquire_history_session_lock(
+                        history.path(),
+                    ) {
+                        Ok(Some(lock)) => {
+                            session_lock = Some(lock);
+                            match history.recover_interrupted_jobs() {
+                                Ok(0) => "Local job history loaded.".to_string(),
+                                Ok(count) => format!(
+                                    "Local job history loaded; {count} unfinished job(s) marked Interrupted."
+                                ),
+                                Err(error) => format!(
+                                    "Could not recover interrupted history jobs: {error:#}"
+                                ),
+                            }
+                        }
+                        Ok(None) => "Another application instance holds the history lock; unfinished jobs were left unchanged.".to_string(),
+                        Err(error) => format!(
+                            "Could not acquire history recovery lock; unfinished jobs were left unchanged: {error:#}"
+                        ),
+                    };
+                    let entries = match history.list_recent_jobs(50) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            status = format!("Could not load recent job history: {error:#}");
+                            Vec::new()
+                        }
+                    };
+                    (entries, status, session_lock)
+                }
+                Err(error) => (
+                    Vec::new(),
+                    format!("Local job history is unavailable: {error:#}"),
+                    None,
+                ),
+            };
 
         Self {
             stage: Stage::Welcome,
@@ -195,6 +212,7 @@ impl PdfConverterApp {
             history_entries,
             history_selected_job_id: None,
             history_events: Vec::new(),
+            _history_session_lock: history_session_lock,
         }
     }
 
