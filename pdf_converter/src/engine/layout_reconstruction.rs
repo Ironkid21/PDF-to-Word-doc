@@ -299,8 +299,8 @@ mod tests {
         let mut page = page(vec![
             line(1, "Left first", 72.0, 720.0),
             line(2, "Right first", 330.0, 720.0),
-            line(3, "Left second", 72.0, 700.0),
-            line(4, "Right second", 330.0, 700.0),
+            line(3, "Left second", 72.0, 706.0),
+            line(4, "Right second", 330.0, 706.0),
         ]);
 
         let summary = reconstruct_positioned_pdf_layout(&mut page);
