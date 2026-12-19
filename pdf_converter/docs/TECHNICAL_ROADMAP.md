@@ -2,7 +2,8 @@
 
 ## Preferred candidates (not all validated)
 - GUI: egui + eframe.
-- PDF: PDFium via pdfium-render; evaluate lopdf for complementary structural inspection.
+- PDF structure and first-pass extraction: lopdf 0.48 with default features disabled for sequential parsing, page text extraction, inherited page boxes/rotation and image XObject metadata.
+- PDF rendering and richer visual extraction: evaluate PDFium via pdfium-render. The native PDFium DLL is not bundled or downloaded; it will require an explicit, user-approved setup path.
 - OCR: Tesseract 5, initially invoked as a managed external process.
 - Archive: zip crate plus custom safe recursive archive manager.
 - Hashing: SHA-256.
@@ -14,7 +15,7 @@
 - Legacy DOC: validate LibreOffice headless conversion from editable DOCX.
 
 ## Validation gates
-1. PDF extraction prototype: text, coordinates, fonts, colours and images.
+1. PDF extraction prototype: page-by-page text, page geometry and embedded-image inventory (initial parser stage is now present); next validate text coordinates, fonts, colours, vector objects and image placement with a rendering backend.
 2. OCR prototype: scanned/mixed/multilingual pages within 8 GB RAM.
 3. DOCX-to-DOC prototype: genuine `.doc` output with tables, images, sections and formatting.
 4. Worker prototype: processing continues after GUI exit.
