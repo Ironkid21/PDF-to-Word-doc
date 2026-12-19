@@ -1,0 +1,64 @@
+use crate::{core::models::{AppMode, ConversionMethod, JobItem}, gui};
+use eframe::egui;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage { Welcome, Files, Methods, Processing, Results }
+
+pub struct PdfConverterApp {
+    stage: Stage,
+    mode: Option<AppMode>,
+    items: Vec<JobItem>,
+    methods: Vec<ConversionMethod>,
+    status: String,
+    job_id: Option<String>,
+}
+
+impl PdfConverterApp {
+    pub fn new() -> Self {
+        Self { stage: Stage::Welcome, mode: None, items: vec![], methods: vec![], status: "Ready".into(), job_id: None }
+    }
+    fn go_back(&mut self) { self.stage = match self.stage { Stage::Welcome => Stage::Welcome, Stage::Files => Stage::Welcome, Stage::Methods => Stage::Files, Stage::Processing => Stage::Methods, Stage::Results => Stage::Welcome }; }
+    fn start_job(&mut self) {
+        if self.items.is_empty() || self.methods.is_empty() { self.status = "Select at least one PDF and one conversion method.".into(); return; }
+        self.job_id = Some(uuid::Uuid::new_v4().to_string());
+        self.status = "Job configuration locked. Conversion engine integration is pending.".into();
+        self.stage = Stage::Processing;
+    }
+}
+
+impl eframe::App for PdfConverterApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        gui::theme::apply(ctx);
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("PDF CONVERTER");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label("RUST · OFFLINE FIRST"); });
+            });
+            ui.add_space(8.0);
+            gui::navigation::progress(ui, self.stage);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(20.0);
+            let mut next_stage = None;
+            match self.stage {
+                Stage::Welcome => { if gui::welcome::show(ui, &mut self.mode) { next_stage = Some(Stage::Files); } },
+                Stage::Files => { if gui::file_selection::show(ui, &mut self.items, &mut self.status) { next_stage = Some(Stage::Methods); } },
+                Stage::Methods => { if gui::conversion_selection::show(ui, &mut self.methods) { self.start_job(); } },
+                Stage::Processing => { if gui::processing::show(ui, &self.items, &self.methods, &self.status) { next_stage = Some(Stage::Results); } },
+                Stage::Results => { if gui::results::show(ui, &self.job_id, &self.items, &self.methods) { self.items.clear(); self.methods.clear(); self.job_id = None; next_stage = Some(Stage::Welcome); } },
+            }
+            if let Some(stage) = next_stage { self.stage = stage; }
+            ui.add_space(24.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results) && ui.button("← Back").clicked() { self.go_back(); }
+                ui.label(egui::RichText::new(&self.status).small().color(egui::Color32::LIGHT_GRAY));
+            });
+        });
+        // Files dropped onto the window are added to the current selection.
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() && matches!(self.stage, Stage::Files) {
+            for path in dropped { if let Err(e) = crate::intake::selection::add_path(&mut self.items, &path) { self.status = e.to_string(); } }
+        }
+    }
+}
