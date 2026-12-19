@@ -1,22 +1,24 @@
 //! Sequential background conversion worker.
 //!
-//! The worker owns PDF parsing, optional OCR and Word output so the egui
-//! thread remains responsive. Files are processed FIFO and each file's
-//! selected conversion methods are completed before moving to the next file.
+//! Standalone jobs run on an in-process thread. Job metadata and output
+//! references are persisted to SQLite; file contents and passwords are not.
 
 use crate::{
     conversion::{
         legacy_doc_exporter::LegacyDocExporter,
         output_pipeline::{generate_legacy_word_document, suggested_legacy_doc_path},
     },
-    core::models::{ConversionMethod, JobItem},
+    core::models::{AppMode, ConversionMethod, JobItem},
     engine::{
         layout_pipeline::PageLayoutStore,
         ocr::TesseractEngine,
         pdf_reader::PageContentKind,
         pdf_renderer::{PdfRenderOptions, PdfiumRenderer},
     },
-    storage::settings::AppSettings,
+    storage::{
+        history::JobHistoryStore,
+        settings::AppSettings,
+    },
 };
 use anyhow::{anyhow, Context, Result};
 use std::{
@@ -65,21 +67,31 @@ pub struct WorkerHandle {
 
 impl WorkerHandle {
     pub fn spawn(
+        job_id: String,
+        mode: AppMode,
         items: Vec<JobItem>,
         methods: Vec<ConversionMethod>,
         settings: AppSettings,
     ) -> Result<Self> {
+        if mode != AppMode::Standalone {
+            return Err(anyhow!(
+                "LAN processing is not available in this build. Select Standalone mode to run a local conversion."
+            ));
+        }
         if items.is_empty() {
             return Err(anyhow!("The conversion queue is empty."));
         }
         if methods.is_empty() {
             return Err(anyhow!("No conversion method was selected."));
         }
+        if job_id.trim().is_empty() {
+            return Err(anyhow!("A job identifier is required."));
+        }
 
         let (sender, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("pdf-converter-worker".to_string())
-            .spawn(move || run_worker(items, methods, settings, sender))
+            .spawn(move || run_worker(job_id, mode, items, methods, settings, sender))
             .context("Could not start the background conversion worker")?;
 
         Ok(Self {
@@ -94,19 +106,39 @@ impl WorkerHandle {
 }
 
 fn run_worker(
+    job_id: String,
+    mode: AppMode,
     items: Vec<JobItem>,
     methods: Vec<ConversionMethod>,
     settings: AppSettings,
     sender: mpsc::Sender<WorkerEvent>,
 ) {
+    let mut history = match JobHistoryStore::open_default() {
+        Ok(mut store) => match store.create_job(&job_id, mode, &items, &methods) {
+            Ok(()) => Some(store),
+            Err(error) => {
+                send_history_warning(
+                    &sender,
+                    format!("Could not create the SQLite job-history record: {error:#}"),
+                );
+                None
+            }
+        },
+        Err(error) => {
+            send_history_warning(
+                &sender,
+                format!("SQLite job history is unavailable: {error:#}"),
+            );
+            None
+        }
+    };
+
     let exporter = match resolve_legacy_exporter(&settings) {
         Ok(exporter) => exporter,
         Err(error) => {
-            let _ = sender.send(WorkerEvent::Error {
-                input_name: None,
-                method: None,
-                message: format!("Legacy Word export is unavailable: {error:#}"),
-            });
+            let message = format!("Legacy Word export is unavailable: {error:#}");
+            send_global_error(&sender, &mut history, &job_id, &message);
+            finish_history(&sender, &mut history, &job_id, 0, items.len().saturating_mul(methods.len()));
             let _ = sender.send(WorkerEvent::Finished {
                 outputs_created: 0,
                 failed_operations: items.len().saturating_mul(methods.len()),
@@ -116,17 +148,22 @@ fn run_worker(
     };
 
     if let Err(error) = std::fs::create_dir_all(&settings.output_directory) {
-        let _ = sender.send(WorkerEvent::Error {
-            input_name: None,
-            method: None,
-            message: format!(
-                "Could not create output folder '{}': {error}",
-                settings.output_directory.display()
-            ),
-        });
+        let message = format!(
+            "Could not create output folder '{}': {error}",
+            settings.output_directory.display()
+        );
+        send_global_error(&sender, &mut history, &job_id, &message);
+        let failed_operations = items.len().saturating_mul(methods.len());
+        finish_history(
+            &sender,
+            &mut history,
+            &job_id,
+            0,
+            failed_operations,
+        );
         let _ = sender.send(WorkerEvent::Finished {
             outputs_created: 0,
-            failed_operations: items.len().saturating_mul(methods.len()),
+            failed_operations,
         });
         return;
     }
@@ -142,21 +179,43 @@ fn run_worker(
     let mut failed_operations = 0usize;
 
     for (file_index, item) in items.iter().enumerate() {
+        let one_based_file_index = file_index + 1;
         let _ = sender.send(WorkerEvent::FileStarted {
-            file_index: file_index + 1,
+            file_index: one_based_file_index,
             file_count: items.len(),
             input_name: item.display_name.clone(),
         });
+        record_file_started(
+            &sender,
+            &mut history,
+            &job_id,
+            one_based_file_index,
+            &item.display_name,
+        );
+
+        let failures_before_file = failed_operations;
 
         let store = match PageLayoutStore::from_pdf(&item.path) {
             Ok(store) => store,
             Err(error) => {
                 failed_operations += methods.len();
-                let _ = sender.send(WorkerEvent::Error {
-                    input_name: Some(item.display_name.clone()),
-                    method: None,
-                    message: format!("PDF inspection failed: {error:#}"),
-                });
+                let message = format!("PDF inspection failed: {error:#}");
+                send_file_error(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    &item.display_name,
+                    None,
+                    &message,
+                );
+                record_file_finished(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    "Failed",
+                );
                 completed_units += methods.len();
                 send_progress(
                     &sender,
@@ -174,11 +233,22 @@ fn run_worker(
                 let message = renderer_error.clone().unwrap_or_else(|| {
                     "This PDF contains pages that need OCR, but no compatible PDFium DLL is configured in Settings.".to_string()
                 });
-                let _ = sender.send(WorkerEvent::Error {
-                    input_name: Some(item.display_name.clone()),
-                    method: None,
-                    message,
-                });
+                send_file_error(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    &item.display_name,
+                    None,
+                    &message,
+                );
+                record_file_finished(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    "Failed",
+                );
                 completed_units += methods.len();
                 send_progress(
                     &sender,
@@ -194,11 +264,22 @@ fn run_worker(
                 let message = tesseract_error.clone().unwrap_or_else(|| {
                     "This PDF contains pages that need OCR, but Tesseract is not configured or detected.".to_string()
                 });
-                let _ = sender.send(WorkerEvent::Error {
-                    input_name: Some(item.display_name.clone()),
-                    method: None,
-                    message,
-                });
+                send_file_error(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    &item.display_name,
+                    None,
+                    &message,
+                );
+                record_file_finished(
+                    &sender,
+                    &mut history,
+                    &job_id,
+                    one_based_file_index,
+                    "Failed",
+                );
                 completed_units += methods.len();
                 send_progress(
                     &sender,
@@ -208,6 +289,13 @@ fn run_worker(
                 );
                 continue;
             };
+
+            send_status_progress(
+                &sender,
+                completed_units,
+                total_units,
+                format!("Running OCR on candidate pages in {}", item.display_name),
+            );
 
             match store.run_ocr(
                 renderer,
@@ -219,23 +307,45 @@ fn run_worker(
             ) {
                 Ok(summary) => {
                     if summary.ocr_failed_page_count > 0 {
+                        let message = format!(
+                            "OCR completed on {} page(s); {} page(s) contain visible OCR warning placeholders.",
+                            summary.ocr_completed_page_count,
+                            summary.ocr_failed_page_count
+                        );
                         let _ = sender.send(WorkerEvent::Warning {
                             input_name: item.display_name.clone(),
-                            message: format!(
-                                "OCR completed on {} page(s); {} page(s) contain visible OCR warning placeholders.",
-                                summary.ocr_completed_page_count,
-                                summary.ocr_failed_page_count
-                            ),
+                            message: message.clone(),
                         });
+                        record_history_event(
+                            &sender,
+                            &mut history,
+                            &job_id,
+                            Some(one_based_file_index),
+                            "warning",
+                            None,
+                            &message,
+                        );
                     }
                 }
                 Err(error) => {
                     failed_operations += methods.len();
-                    let _ = sender.send(WorkerEvent::Error {
-                        input_name: Some(item.display_name.clone()),
-                        method: None,
-                        message: format!("OCR setup or document OCR failed: {error:#}"),
-                    });
+                    let message = format!("OCR setup or document OCR failed: {error:#}");
+                    send_file_error(
+                        &sender,
+                        &mut history,
+                        &job_id,
+                        one_based_file_index,
+                        &item.display_name,
+                        None,
+                        &message,
+                    );
+                    record_file_finished(
+                        &sender,
+                        &mut history,
+                        &job_id,
+                        one_based_file_index,
+                        "Failed",
+                    );
                     completed_units += methods.len();
                     send_progress(
                         &sender,
@@ -258,19 +368,39 @@ fn run_worker(
             match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
                 Ok(report) => {
                     outputs_created += 1;
+                    let final_path = report.legacy_doc_report.output_path;
                     let _ = sender.send(WorkerEvent::OutputCreated {
                         input_name: item.display_name.clone(),
                         method: *method,
-                        output_path: report.legacy_doc_report.output_path,
+                        output_path: final_path.clone(),
                     });
+                    record_output(
+                        &sender,
+                        &mut history,
+                        &job_id,
+                        one_based_file_index,
+                        &item.display_name,
+                        *method,
+                        &final_path,
+                    );
                 }
                 Err(error) => {
                     failed_operations += 1;
+                    let message = format!("{} output failed: {error:#}", method.label());
                     let _ = sender.send(WorkerEvent::Error {
                         input_name: Some(item.display_name.clone()),
                         method: Some(*method),
-                        message: format!("{} output failed: {error:#}", method.label()),
+                        message: message.clone(),
                     });
+                    record_history_event(
+                        &sender,
+                        &mut history,
+                        &job_id,
+                        Some(one_based_file_index),
+                        "error",
+                        Some(*method),
+                        &message,
+                    );
                 }
             }
 
@@ -282,8 +412,28 @@ fn run_worker(
                 &item.display_name,
             );
         }
+
+        let file_status = if failed_operations > failures_before_file {
+            "CompletedWithErrors"
+        } else {
+            "Completed"
+        };
+        record_file_finished(
+            &sender,
+            &mut history,
+            &job_id,
+            one_based_file_index,
+            file_status,
+        );
     }
 
+    finish_history(
+        &sender,
+        &mut history,
+        &job_id,
+        outputs_created,
+        failed_operations,
+    );
     let _ = sender.send(WorkerEvent::Finished {
         outputs_created,
         failed_operations,
@@ -352,10 +502,24 @@ fn send_progress(
     total_units: usize,
     input_name: &str,
 ) {
+    send_status_progress(
+        sender,
+        completed_units,
+        total_units,
+        format!("Processed {input_name}"),
+    );
+}
+
+fn send_status_progress(
+    sender: &mpsc::Sender<WorkerEvent>,
+    completed_units: usize,
+    total_units: usize,
+    message: String,
+) {
     let _ = sender.send(WorkerEvent::Progress {
         completed_units,
         total_units,
-        message: format!("Processed {input_name}"),
+        message,
     });
 }
 
@@ -384,6 +548,146 @@ fn unique_output_path(
         "{stem}_{}.doc",
         uuid::Uuid::new_v4()
     ))
+}
+
+fn record_file_started(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    input_name: &str,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_file_started(job_id, file_index, input_name) {
+            send_history_warning(sender, format!("Could not update file history: {error:#}"));
+        }
+    }
+}
+
+fn record_file_finished(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    status: &str,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_file_finished(job_id, file_index, status) {
+            send_history_warning(sender, format!("Could not update file history: {error:#}"));
+        }
+    }
+}
+
+fn record_output(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    input_name: &str,
+    method: ConversionMethod,
+    output_path: &Path,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_output(
+            job_id,
+            file_index,
+            input_name,
+            method,
+            output_path,
+        ) {
+            send_history_warning(sender, format!("Could not save output history: {error:#}"));
+        }
+    }
+}
+
+fn record_history_event(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: Option<usize>,
+    event_type: &str,
+    method: Option<ConversionMethod>,
+    message: &str,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.record_event(
+            job_id,
+            file_index,
+            event_type,
+            method,
+            message,
+        ) {
+            send_history_warning(sender, format!("Could not save job event history: {error:#}"));
+        }
+    }
+}
+
+fn send_file_error(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    file_index: usize,
+    input_name: &str,
+    method: Option<ConversionMethod>,
+    message: &str,
+) {
+    let _ = sender.send(WorkerEvent::Error {
+        input_name: Some(input_name.to_string()),
+        method,
+        message: message.to_string(),
+    });
+    record_history_event(
+        sender,
+        history,
+        job_id,
+        Some(file_index),
+        "error",
+        method,
+        message,
+    );
+}
+
+fn send_global_error(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    message: &str,
+) {
+    let _ = sender.send(WorkerEvent::Error {
+        input_name: None,
+        method: None,
+        message: message.to_string(),
+    });
+    record_history_event(
+        sender,
+        history,
+        job_id,
+        None,
+        "error",
+        None,
+        message,
+    );
+}
+
+fn finish_history(
+    sender: &mpsc::Sender<WorkerEvent>,
+    history: &mut Option<JobHistoryStore>,
+    job_id: &str,
+    outputs_created: usize,
+    failed_operations: usize,
+) {
+    if let Some(store) = history.as_mut() {
+        if let Err(error) = store.finish_job(job_id, outputs_created, failed_operations) {
+            send_history_warning(sender, format!("Could not finish job history: {error:#}"));
+        }
+    }
+}
+
+fn send_history_warning(sender: &mpsc::Sender<WorkerEvent>, message: String) {
+    let _ = sender.send(WorkerEvent::Warning {
+        input_name: "Job History".to_string(),
+        message,
+    });
 }
 
 #[cfg(test)]
