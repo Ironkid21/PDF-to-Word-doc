@@ -67,6 +67,9 @@ pub struct ExtractedPage {
     /// None means extraction failed; Some("") means extraction succeeded
     /// but no selectable text was found.
     pub extracted_text: Option<String>,
+    /// Positioned line-level text when the page uses supported text operators.
+    /// None means the established text-only fallback must be used.
+    pub positioned_text: Option<Vec<crate::engine::positioned_text::PositionedTextLine>>,
     pub geometry: PageGeometry,
     pub images: Vec<PdfImageInfo>,
     pub warnings: Vec<String>,
@@ -164,6 +167,32 @@ where
         };
 
         let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
+        let positioned_text = if geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0 {
+            match crate::engine::positioned_text::extract_positioned_text(
+                &document,
+                page_id,
+                MAX_PAGE_DECOMPRESSED_BYTES,
+            ) {
+                Ok(lines) => {
+                    let positioned_plain = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                    let fallback_plain = extracted_text.as_deref().unwrap_or_default();
+                    let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if normalize(&positioned_plain) == normalize(fallback_plain) {
+                        Some(lines)
+                    } else {
+                        page_warnings.push("Position-aware extraction did not match the standard text extraction; retained the standard text-only fallback.".to_string());
+                        None
+                    }
+                }
+                Err(error) => {
+                    page_warnings.push(format!("Position-aware extraction was unavailable; retained standard text extraction: {error}"));
+                    None
+                }
+            }
+        } else {
+            page_warnings.push("Position-aware extraction is deferred for rotated PDF pages; retained standard text extraction.".to_string());
+            None
+        };
         let content_kind = classify_page(extracted_text.as_deref(), images.len());
 
         let text_character_count = extracted_text
@@ -183,6 +212,7 @@ where
             page_number,
             content_kind,
             extracted_text,
+            positioned_text,
             geometry,
             images,
             warnings: page_warnings,
