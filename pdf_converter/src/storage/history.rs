@@ -957,6 +957,51 @@ mod tests {
     }
 
     #[test]
+    fn method_checkpoints_preserve_completed_work_when_job_is_interrupted() {
+        let db_path = temporary_database_path();
+        let items = vec![sample_item(
+            &env::temp_dir().join("checkpoint-input.pdf"),
+            "checkpoint-input.pdf",
+        )];
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history.create_job(
+                "job-checkpoint",
+                AppMode::Standalone,
+                &items,
+                &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+            ).unwrap();
+            history.record_method_started(
+                "job-checkpoint", 1, ConversionMethod::BilingualTable,
+            ).unwrap();
+            history.record_method_finished(
+                "job-checkpoint", 1, ConversionMethod::BilingualTable,
+                "Completed", Some(Path::new("output/result-table.doc")),
+            ).unwrap();
+            history.record_method_started(
+                "job-checkpoint", 1, ConversionMethod::WordConversion,
+            ).unwrap();
+        }
+
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        assert_eq!(history.recover_interrupted_jobs().unwrap(), 1);
+        let completed = history.completed_methods_for_file("job-checkpoint", 1).unwrap();
+        assert_eq!(completed, vec!["Color_Table".to_string()]);
+        let interrupted: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs
+             WHERE job_id = 'job-checkpoint' AND method = 'Color_Source'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(interrupted, "Interrupted");
+
+        drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
     fn history_schema_does_not_have_password_or_pdf_content_columns() {
         let db_path = temporary_database_path();
         let history = JobHistoryStore::open(&db_path).unwrap();
