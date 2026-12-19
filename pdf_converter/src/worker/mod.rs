@@ -704,6 +704,19 @@ mod tests {
     }
 
     #[test]
+    fn lan_mode_is_rejected_instead_of_running_locally() {
+        let settings = AppSettings::default();
+        let result = WorkerHandle::spawn(
+            "lan-job".to_string(),
+            AppMode::Lan,
+            Vec::new(),
+            Vec::new(),
+            settings,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn unique_output_path_adds_a_suffix_when_a_file_already_exists() {
         let folder = std::env::temp_dir().join(format!(
             "pdf-worker-output-{}",
