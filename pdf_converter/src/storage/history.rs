@@ -99,7 +99,8 @@ impl JobHistoryStore {
             "UPDATE job_items
              SET status = 'Interrupted',
                  completed_at = ?1
-             WHERE status = 'Running'",
+             WHERE status IN ('Running', 'Queued')
+               AND job_id IN (SELECT job_id FROM jobs WHERE status = 'Interrupted')",
             params![now],
         )?;
         transaction.commit()?;
@@ -334,6 +335,14 @@ impl JobHistoryStore {
                 summary,
                 job_id
             ],
+        )?;
+        // A global setup error can finish a job before any file is started.
+        // Do not leave those queue items appearing pending forever in history.
+        transaction.execute(
+            "UPDATE job_items
+             SET status = 'Failed', completed_at = ?1
+             WHERE job_id = ?2 AND status = 'Queued'",
+            params![now, job_id],
         )?;
         insert_event(
             &transaction,
