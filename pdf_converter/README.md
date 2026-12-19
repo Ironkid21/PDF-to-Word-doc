@@ -16,6 +16,8 @@ This repository is the **initial application foundation**, not the completed con
 - Initial pure-Rust PDF inspection module using lopdf: page-by-page selectable-text extraction with a per-page decompression bound, inherited MediaBox/CropBox/rotation inspection, and embedded image XObject metadata.
 - The PDF reader reports digital-text, image-based OCR-candidate, mixed and uncertain page classifications, and streams one extracted page at a time to a callback.
 - Initial OCR adapter detects an existing Tesseract installation, inventories installed language packs, and can OCR a supplied page image into text plus word bounding boxes using TSV output. It does not download or install Tesseract or language packs.
+- Optional PDFium renderer binds to a user-selected native DLL at runtime, renders pages sequentially into short-lived temporary PNGs and allows only selected OCR-candidate pages to be rasterized.
+- OCR pipeline connects the PDF page classifier to PDFium and Tesseract: image-based, mixed, uncertain and no-extractable-text pages are candidates; digital-text-only pages are skipped.
 - Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
 - ZIP safeguards for unsafe entry paths, symbolic links, damaged entries and low free disk space. Unsupported archive file types are skipped and reported.
 - ZIP password prompt and decryption for encrypted entries using traditional ZIP encryption and AES; wrong-password retry, skip-protected-archive and cancel actions.
@@ -23,7 +25,7 @@ This repository is the **initial application foundation**, not the completed con
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: connecting OCR to a PDF page renderer, OCR language-pack permission/download workflow, PDF page rendering, text coordinates/font and colour reconstruction, vector-shape analysis, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: settings UI for selecting and validating the PDFium DLL/Tesseract executable, automatic page-level language detection, OCR language-pack permission/download workflow, merging digital text and OCR into a shared reading-order document model with duplicate suppression, PDF text coordinates/font and colour reconstruction, vector-shape analysis, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
