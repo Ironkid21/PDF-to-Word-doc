@@ -15,11 +15,12 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - A nested ZIP nesting-depth safety limit of 64 prevents pathological recursion.
 - Extracted PDFs remain in a temporary job workspace until the job is cleared.
 - SHA-256 duplicate detection prevents identical PDF content from entering the discovered work list more than once.
-- Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths and damaged nested archives.
+- Encrypted ZIP entries support traditional ZIP encryption and AES decryption. The UI prompts separately for protected nested archives, retries incorrect passwords, allows skipping a protected archive or cancelling the attempt, and keeps passwords only in zeroizing in-memory buffers.
+- Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, encrypted archives, wrong-password retry, nested password prompts and skip behaviour.
 
 ## Not implemented yet
 
-- Password-protected ZIP entry prompts and decryption. Encrypted entries are reported and skipped in the current build.
+- Some unusual or non-standard encrypted archive formats may not be supported by the ZIP library; such entries should be reported as unsupported rather than silently extracted.
 - Processing screen does not execute conversion; results screen does not contain generated files.
 - Page-level OCR, language detection, PDF parsing, layout analysis and reconstruction.
 - DOCX generation and genuine Word 97–2003 `.doc` export.
