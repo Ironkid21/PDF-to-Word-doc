@@ -121,11 +121,39 @@ pub fn suggested_legacy_doc_path(
     input_display_name: &str,
     method: ConversionMethod,
 ) -> PathBuf {
-    let stem = Path::new(input_display_name)
+    let raw_stem = Path::new(input_display_name)
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.trim().is_empty())
         .unwrap_or("converted-document");
+    let mut stem = raw_stem
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    stem = stem.trim_matches([' ', '.']).to_string();
+
+    if stem.is_empty() {
+        stem = "converted-document".to_string();
+    }
+
+    let reserved_name = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+            | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
+            | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved_name {
+        stem.insert_str(0, "document_");
+    }
 
     let method_suffix = match method {
         ConversionMethod::BilingualTable => "Color_Table",
@@ -183,6 +211,30 @@ mod tests {
                 ConversionMethod::WordConversion
             ),
             output.join("Annual Report.final_Color_Source.doc")
+        );
+    }
+
+    #[test]
+    fn suggested_path_sanitizes_windows_invalid_characters() {
+        assert_eq!(
+            suggested_legacy_doc_path(
+                Path::new("output"),
+                "client:report?.pdf",
+                ConversionMethod::WordConversion
+            ),
+            PathBuf::from("output/client_report__Color_Source.doc")
+        );
+    }
+
+    #[test]
+    fn suggested_path_avoids_reserved_windows_device_names() {
+        assert_eq!(
+            suggested_legacy_doc_path(
+                Path::new("output"),
+                "CON.pdf",
+                ConversionMethod::BilingualTable
+            ),
+            PathBuf::from("output/document_CON_Color_Table.doc")
         );
     }
 
