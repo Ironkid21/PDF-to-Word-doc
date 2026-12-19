@@ -1,0 +1,701 @@
+//! Persistent SQLite job history.
+//!
+//! Only operational metadata is stored here: selected file names/paths,
+//! statuses, timestamps, conversion methods, warnings/errors and output paths.
+//! PDF contents, OCR text and archive passwords are never written to history.
+
+use crate::{
+    core::models::{ConversionMethod, JobItem},
+    core::models::AppMode,
+};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+pub struct JobHistoryEntry {
+    pub job_id: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub status: String,
+    pub mode: String,
+    pub input_count: usize,
+    pub method_count: usize,
+    pub outputs_created: usize,
+    pub failed_operations: usize,
+    pub warning_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobHistoryEvent {
+    pub event_id: i64,
+    pub job_id: String,
+    pub file_index: Option<usize>,
+    pub event_type: String,
+    pub method: Option<String>,
+    pub message: String,
+    pub created_at: String,
+}
+
+pub struct JobHistoryStore {
+    connection: Connection,
+    path: PathBuf,
+}
+
+impl JobHistoryStore {
+    pub fn open_default() -> Result<Self> {
+        Self::open(&default_history_database_path()?)
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Could not create job history folder '{}'", parent.display())
+            })?;
+        }
+
+        let connection = Connection::open(path)
+            .with_context(|| format!("Could not open job history database '{}'", path.display()))?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        create_schema(&connection)?;
+
+        Ok(Self {
+            connection,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Call once during application startup, not every time the History window
+    /// is opened. A job still running in the current app session must not be
+    /// marked as interrupted when a second database connection is created.
+    pub fn recover_interrupted_jobs(&mut self) -> Result<usize> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        let affected = transaction.execute(
+            "UPDATE jobs
+             SET status = 'Interrupted',
+                 completed_at = ?1,
+                 summary = 'Application exited before the job reported completion.'
+             WHERE status = 'Running'",
+            params![now],
+        )?;
+        transaction.execute(
+            "UPDATE job_items
+             SET status = 'Interrupted',
+                 completed_at = ?1
+             WHERE status = 'Running'",
+            params![now],
+        )?;
+        transaction.commit()?;
+        Ok(affected)
+    }
+
+    pub fn create_job(
+        &mut self,
+        job_id: &str,
+        mode: AppMode,
+        items: &[JobItem],
+        methods: &[ConversionMethod],
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let mode_label = match mode {
+            AppMode::Standalone => "Standalone",
+            AppMode::Lan => "LAN",
+        };
+        let transaction = self.connection.transaction()?;
+
+        transaction.execute(
+            "INSERT INTO jobs (
+                job_id, created_at, started_at, status, mode,
+                input_count, method_count, outputs_created, failed_operations,
+                summary
+             ) VALUES (?1, ?2, ?2, 'Running', ?3, ?4, ?5, 0, 0, '')",
+            params![
+                job_id,
+                now,
+                mode_label,
+                items.len() as i64,
+                methods.len() as i64,
+            ],
+        )?;
+
+        for (index, item) in items.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO job_items (
+                    job_id, file_index, input_name, input_path, source_kind,
+                    sha256, status
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Queued')",
+                params![
+                    job_id,
+                    (index + 1) as i64,
+                    item.display_name,
+                    item.path.to_string_lossy(),
+                    item.source_kind,
+                    item.sha256,
+                ],
+            )?;
+        }
+
+        for method in methods {
+            transaction.execute(
+                "INSERT INTO job_methods (job_id, method)
+                 VALUES (?1, ?2)",
+                params![job_id, method_name(*method)],
+            )?;
+        }
+
+        insert_event(
+            &transaction,
+            job_id,
+            None,
+            "job_started",
+            None,
+            &format!(
+                "Job started: {} PDF file(s), {} conversion method(s).",
+                items.len(),
+                methods.len()
+            ),
+            &now,
+        )?;
+
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn record_file_started(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        input_name: &str,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE job_items
+             SET status = 'Running', started_at = ?1
+             WHERE job_id = ?2 AND file_index = ?3",
+            params![now, job_id, file_index as i64],
+        )?;
+        insert_event(
+            &transaction,
+            job_id,
+            Some(file_index),
+            "file_started",
+            None,
+            input_name,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn record_output(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        input_name: &str,
+        method: ConversionMethod,
+        output_path: &Path,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let method_name = method_name(method);
+        let output_path_text = output_path.to_string_lossy().to_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO job_outputs (
+                job_id, file_index, input_name, method, output_path, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                job_id,
+                file_index as i64,
+                input_name,
+                method_name,
+                output_path_text,
+                now
+            ],
+        )?;
+        insert_event(
+            &transaction,
+            job_id,
+            Some(file_index),
+            "output_created",
+            Some(method_name),
+            &output_path_text,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn record_file_finished(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        status: &str,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE job_items
+             SET status = ?1, completed_at = ?2
+             WHERE job_id = ?3 AND file_index = ?4",
+            params![status, now, job_id, file_index as i64],
+        )?;
+        insert_event(
+            &transaction,
+            job_id,
+            Some(file_index),
+            "file_finished",
+            None,
+            status,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn record_event(
+        &mut self,
+        job_id: &str,
+        file_index: Option<usize>,
+        event_type: &str,
+        method: Option<ConversionMethod>,
+        message: &str,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let method_name = method.map(method_name);
+        let transaction = self.connection.transaction()?;
+        insert_event(
+            &transaction,
+            job_id,
+            file_index,
+            event_type,
+            method_name,
+            message,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_job(
+        &mut self,
+        job_id: &str,
+        outputs_created: usize,
+        failed_operations: usize,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let status = if failed_operations == 0 {
+            "Completed"
+        } else if outputs_created > 0 {
+            "CompletedWithErrors"
+        } else {
+            "Failed"
+        };
+        let summary = format!(
+            "{outputs_created} output file(s) created; {failed_operations} failed operation(s)."
+        );
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE jobs
+             SET status = ?1, completed_at = ?2, outputs_created = ?3,
+                 failed_operations = ?4, summary = ?5
+             WHERE job_id = ?6",
+            params![
+                status,
+                now,
+                outputs_created as i64,
+                failed_operations as i64,
+                summary,
+                job_id
+            ],
+        )?;
+        insert_event(
+            &transaction,
+            job_id,
+            None,
+            "job_finished",
+            None,
+            &summary,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobHistoryEntry>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let mut statement = self.connection.prepare(
+            "SELECT
+                j.job_id, j.created_at, j.started_at, j.completed_at, j.status,
+                j.mode, j.input_count, j.method_count, j.outputs_created,
+                j.failed_operations,
+                (SELECT COUNT(*) FROM job_events e
+                 WHERE e.job_id = j.job_id AND e.event_type = 'warning')
+             FROM jobs j
+             ORDER BY j.created_at DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = statement.query_map(params![limit], |row| {
+            Ok(JobHistoryEntry {
+                job_id: row.get(0)?,
+                created_at: row.get(1)?,
+                started_at: row.get(2)?,
+                completed_at: row.get(3)?,
+                status: row.get(4)?,
+                mode: row.get(5)?,
+                input_count: row.get::<_, i64>(6)?.max(0) as usize,
+                method_count: row.get::<_, i64>(7)?.max(0) as usize,
+                outputs_created: row.get::<_, i64>(8)?.max(0) as usize,
+                failed_operations: row.get::<_, i64>(9)?.max(0) as usize,
+                warning_count: row.get::<_, i64>(10)?.max(0) as usize,
+            })
+        })?;
+
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Could not read recent job history")
+    }
+
+    pub fn list_job_events(&self, job_id: &str) -> Result<Vec<JobHistoryEvent>> {
+        let mut statement = self.connection.prepare(
+            "SELECT event_id, job_id, file_index, event_type, method,
+                    message, created_at
+             FROM job_events
+             WHERE job_id = ?1
+             ORDER BY event_id ASC",
+        )?;
+
+        let rows = statement.query_map(params![job_id], |row| {
+            Ok(JobHistoryEvent {
+                event_id: row.get(0)?,
+                job_id: row.get(1)?,
+                file_index: row
+                    .get::<_, Option<i64>>(2)?
+                    .map(|value| value.max(0) as usize),
+                event_type: row.get(3)?,
+                method: row.get(4)?,
+                message: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("Could not read job history events")
+    }
+
+    /// Deletes metadata only. Generated output files are never removed.
+    pub fn delete_job_record(&mut self, job_id: &str) -> Result<bool> {
+        let affected = self.connection.execute(
+            "DELETE FROM jobs WHERE job_id = ?1",
+            params![job_id],
+        )?;
+        Ok(affected > 0)
+    }
+}
+
+pub fn default_history_database_path() -> Result<PathBuf> {
+    let base = if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local_app_data)
+    } else if let Some(app_data) = env::var_os("APPDATA") {
+        PathBuf::from(app_data)
+    } else {
+        env::current_exe()
+            .context("Could not locate application directory for job history")?
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Could not locate application directory"))?
+            .join("user-data")
+    };
+
+    Ok(base
+        .join("PDF Converter")
+        .join("job_history.sqlite3"))
+}
+
+fn create_schema(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs (
+            job_id TEXT PRIMARY KEY NOT NULL,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            status TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            input_count INTEGER NOT NULL,
+            method_count INTEGER NOT NULL,
+            outputs_created INTEGER NOT NULL DEFAULT 0,
+            failed_operations INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS job_items (
+            item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            file_index INTEGER NOT NULL,
+            input_name TEXT NOT NULL,
+            input_path TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
+            sha256 TEXT,
+            status TEXT NOT NULL DEFAULT 'Queued',
+            started_at TEXT,
+            completed_at TEXT,
+            UNIQUE(job_id, file_index),
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS job_methods (
+            job_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            PRIMARY KEY(job_id, method),
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS job_outputs (
+            output_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            file_index INTEGER NOT NULL,
+            input_name TEXT NOT NULL,
+            method TEXT NOT NULL,
+            output_path TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS job_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            file_index INTEGER,
+            event_type TEXT NOT NULL,
+            method TEXT,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_jobs_created_at
+            ON jobs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_job_events_job_id
+            ON job_events(job_id, event_id);
+        CREATE INDEX IF NOT EXISTS idx_job_outputs_job_id
+            ON job_outputs(job_id, output_id);",
+    )?;
+    Ok(())
+}
+
+fn insert_event(
+    transaction: &Transaction<'_>,
+    job_id: &str,
+    file_index: Option<usize>,
+    event_type: &str,
+    method: Option<&str>,
+    message: &str,
+    created_at: &str,
+) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO job_events (
+            job_id, file_index, event_type, method, message, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            job_id,
+            file_index.map(|value| value as i64),
+            event_type,
+            method,
+            message,
+            created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn method_name(method: ConversionMethod) -> &'static str {
+    match method {
+        ConversionMethod::BilingualTable => "Color_Table",
+        ConversionMethod::WordConversion => "Color_Source",
+    }
+}
+
+fn now_rfc3339() -> String {
+    DateTime::<Utc>::from(Utc::now()).to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temporary_database_path() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir().join(format!("pdf-history-{stamp}.sqlite3"))
+    }
+
+    fn sample_item(path: &Path, name: &str) -> JobItem {
+        JobItem {
+            path: path.to_path_buf(),
+            display_name: name.to_string(),
+            sha256: Some("fake-sha256-for-test".to_string()),
+            source_kind: "PDF".to_string(),
+        }
+    }
+
+    #[test]
+    fn persists_job_files_events_and_outputs() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join("private-source.pdf");
+        let output = env::temp_dir().join("finished-document.doc");
+        let items = vec![sample_item(&input, "private-source.pdf")];
+        let methods = vec![
+            ConversionMethod::BilingualTable,
+            ConversionMethod::WordConversion,
+        ];
+
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history
+                .create_job("job-1", AppMode::Standalone, &items, &methods)
+                .unwrap();
+            history
+                .record_file_started("job-1", 1, "private-source.pdf")
+                .unwrap();
+            history
+                .record_output(
+                    "job-1",
+                    1,
+                    "private-source.pdf",
+                    ConversionMethod::BilingualTable,
+                    &output,
+                )
+                .unwrap();
+            history
+                .record_event(
+                    "job-1",
+                    Some(1),
+                    "warning",
+                    None,
+                    "OCR failed on page 2.",
+                )
+                .unwrap();
+            history
+                .record_file_finished("job-1", 1, "CompletedWithErrors")
+                .unwrap();
+            history.finish_job("job-1", 1, 0).unwrap();
+        }
+
+        let history = JobHistoryStore::open(&db_path).unwrap();
+        let jobs = history.list_recent_jobs(20).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "job-1");
+        assert_eq!(jobs[0].status, "Completed");
+        assert_eq!(jobs[0].outputs_created, 1);
+        assert_eq!(jobs[0].warning_count, 1);
+
+        let events = history.list_job_events("job-1").unwrap();
+        assert!(events.iter().any(|event| event.event_type == "output_created"));
+        assert!(events.iter().any(|event| event.event_type == "warning"));
+
+        fs::remove_file(db_path).ok();
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        fs::remove_file(wal_path).ok();
+        fs::remove_file(shm_path).ok();
+    }
+
+    #[test]
+    fn deleting_history_record_does_not_delete_generated_output() {
+        let db_path = temporary_database_path();
+        let output = env::temp_dir().join(format!("history-output-{:.0}.doc", 1.0));
+        fs::write(&output, b"real output placeholder").unwrap();
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history
+            .create_job(
+                "job-delete",
+                AppMode::Standalone,
+                &[],
+                &[ConversionMethod::BilingualTable],
+            )
+            .unwrap();
+        history
+            .record_output(
+                "job-delete",
+                0,
+                "source.pdf",
+                ConversionMethod::BilingualTable,
+                &output,
+            )
+            .unwrap();
+
+        assert!(history.delete_job_record("job-delete").unwrap());
+        assert!(output.is_file());
+
+        drop(history);
+        fs::remove_file(output).ok();
+        fs::remove_file(db_path).ok();
+    }
+
+    #[test]
+    fn marks_previous_running_jobs_as_interrupted() {
+        let db_path = temporary_database_path();
+        {
+            let mut history = JobHistoryStore::open(&db_path).unwrap();
+            history
+                .create_job("job-running", AppMode::Standalone, &[], &[])
+                .unwrap();
+        }
+
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        assert_eq!(history.recover_interrupted_jobs().unwrap(), 1);
+        let jobs = history.list_recent_jobs(10).unwrap();
+        assert_eq!(jobs[0].status, "Interrupted");
+
+        drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn history_schema_does_not_have_password_or_pdf_content_columns() {
+        let db_path = temporary_database_path();
+        let history = JobHistoryStore::open(&db_path).unwrap();
+        let mut statement = history.connection.prepare(
+            "SELECT name FROM pragma_table_info('jobs')
+             UNION ALL
+             SELECT name FROM pragma_table_info('job_items')
+             UNION ALL
+             SELECT name FROM pragma_table_info('job_outputs')
+             UNION ALL
+             SELECT name FROM pragma_table_info('job_events')",
+        ).unwrap();
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" ")
+            .to_ascii_lowercase();
+
+        assert!(!names.contains("password"));
+        assert!(!names.contains("pdf_content"));
+        drop(statement);
+        drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+}
