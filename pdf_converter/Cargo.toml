@@ -27,6 +27,7 @@ sha2 = "0.10"
 hex = "0.4"
 zip = { version = "2.3.0", default-features = false, features = ["deflate", "aes-crypto"] }
 lopdf = { version = "0.48.0", default-features = false }
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8179", "image_025", "thread_safe"] }
 zeroize = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
