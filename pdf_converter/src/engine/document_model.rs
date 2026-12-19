@@ -442,7 +442,7 @@ fn duplicate_key(text: &str) -> String {
     // and "AB"). Duplicate suppression must be conservative because a false
     // match would silently discard OCR text from the editable output.
     text.split_whitespace()
-        .flat_map(str::to_lowercase)
+        .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
 }
