@@ -213,12 +213,17 @@ where
 }
 
 fn classify_page(text: Option<&str>, image_count: usize) -> PageContentKind {
-    match (text, image_count > 0) {
-        (Some(text), true) if !text.trim().is_empty() => PageContentKind::MixedContent,
-        (Some(text), false) if !text.trim().is_empty() => PageContentKind::DigitalText,
-        (Some(text), true) if text.trim().is_empty() => PageContentKind::ImageBasedCandidate,
-        (Some(_), false) => PageContentKind::NoExtractableText,
-        (None, _) => PageContentKind::Uncertain,
+    match text {
+        None => PageContentKind::Uncertain,
+        Some(text) if text.trim().is_empty() => {
+            if image_count > 0 {
+                PageContentKind::ImageBasedCandidate
+            } else {
+                PageContentKind::NoExtractableText
+            }
+        }
+        Some(_) if image_count > 0 => PageContentKind::MixedContent,
+        Some(_) => PageContentKind::DigitalText,
     }
 }
 
