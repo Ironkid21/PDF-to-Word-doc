@@ -178,7 +178,8 @@ pub fn generate_word_conversion_docx(
                 write_page_section_break(writer, &page)?;
             }
 
-            if blocks_is_empty(&page) && page.tables.is_empty() {
+            if page.text_blocks.is_empty() && page.tables.is_empty() {
+                write_paragraph(writer, &[], &mut report)?;
                 report.paragraph_count += 1;
             }
         }
@@ -197,9 +198,6 @@ pub fn generate_word_conversion_docx(
     Ok(report)
 }
 
-fn blocks_is_empty(page: &PageLayoutModel) -> bool {
-    page.text_blocks.is_empty()
-}
 
 fn page_spans_for_sentence_table(page: &PageLayoutModel) -> Vec<TextSpan> {
     let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
