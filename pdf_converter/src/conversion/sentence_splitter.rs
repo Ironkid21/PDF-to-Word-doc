@@ -108,10 +108,17 @@ fn is_sentence_full_stop(characters: &[StyledChar], index: usize) -> bool {
         return false;
     }
 
-    // Suppress a one-letter initial before a capitalized surname/name.
+    // Suppress a one-letter initial before a capitalized surname/name. Skip
+    // the whitespace after the initial before inspecting the next letter.
+    let mut next_word = after;
+    while next_word < characters.len() && characters[next_word].character.is_whitespace() {
+        next_word += 1;
+    }
     if abbreviation.len() == 1
-        && abbreviation.chars().next().is_some_and(char::is_ascii_alphabetic)
-        && characters.get(after).is_some_and(|value| value.character.is_ascii_uppercase())
+        && abbreviation.chars().next().is_some_and(|character| character.is_ascii_alphabetic())
+        && characters
+            .get(next_word)
+            .is_some_and(|value| value.character.is_ascii_uppercase())
     {
         return false;
     }
