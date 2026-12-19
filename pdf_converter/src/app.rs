@@ -402,9 +402,13 @@ impl PdfConverterApp {
                 WorkerEvent::Finished {
                     outputs_created,
                     failed_operations,
+                    cancelled,
                 } => {
                     self.worker_output_count = outputs_created;
                     self.worker_failure_count = failed_operations;
+                    if cancelled {
+                        self.status = "Job cancelled. Completed outputs have been kept.".into();
+                    }
                     finished = true;
                 }
             }
@@ -421,11 +425,13 @@ impl PdfConverterApp {
         if finished {
             self.worker_progress = 1.0;
             self.worker = None;
-            self.status = format!(
-                "Conversion finished: {} output file(s) created, {} failed operation(s).",
-                self.worker_output_count,
-                self.worker_failure_count
-            );
+            if !self.status.starts_with("Job cancelled.") {
+                self.status = format!(
+                    "Conversion finished: {} output file(s) created, {} failed operation(s).",
+                    self.worker_output_count,
+                    self.worker_failure_count
+                );
+            }
             self.stage = Stage::Results;
         }
     }
@@ -903,13 +909,19 @@ impl eframe::App for PdfConverterApp {
                     }
                 }
                 Stage::Processing => {
-                    let _ = gui::processing::show(
+                    let cancel_clicked = gui::processing::show(
                         ui,
                         &self.items,
                         &self.methods,
                         &self.status,
                         self.worker_progress,
                     );
+                    if cancel_clicked {
+                        if let Some(worker) = self.worker.as_ref() {
+                            worker.cancel();
+                            self.status = "Cancellation requested. Waiting for the current safe checkpoint...".into();
+                        }
+                    }
                 }
                 Stage::Results => {
                     if gui::results::show(
