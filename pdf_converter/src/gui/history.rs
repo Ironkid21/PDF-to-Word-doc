@@ -6,6 +6,7 @@ pub enum HistoryAction {
     Refresh,
     Select(String),
     Delete(String),
+    Resume(String),
 }
 
 pub fn show(
@@ -80,6 +81,10 @@ pub fn show(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if matches!(entry.status.as_str(), "Interrupted" | "Cancelled" | "Failed" | "CompletedWithErrors")
+                                            && ui.button("Resume").clicked() {
+                                            action = Some(HistoryAction::Resume(entry.job_id.clone()));
+                                        }
                                         if ui.button("Delete history").clicked() {
                                             action = Some(HistoryAction::Delete(
                                                 entry.job_id.clone(),
