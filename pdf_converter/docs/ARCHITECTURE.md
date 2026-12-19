@@ -25,3 +25,7 @@ Separate worker executable is preferred for LAN host mode. GUI communicates thro
 
 ## Storage
 SQLite stores job metadata, statuses, selected methods, per-file events and output references. The History UI deletes metadata without deleting generated outputs. Startup recovery marks unfinished jobs Interrupted only when the app acquires the recovery session lock. Filesystem stores source files, extracted content, temporary artifacts and output documents. PDF contents, OCR text and passwords must not be persisted or logged.
+
+## Worker process supervision
+
+The GUI starts a child process using the current executable and the `--worker` argument. It sends a serialized `WorkerProcessRequest` on stdin, receives `WorkerEvent` JSON Lines on stdout, and sends a JSON cancellation control message over stdin. The parent monitors child exit and reports abnormal termination if no `Finished` event was received. This is process isolation and cooperative cancellation, not durable resume or crash recovery.
