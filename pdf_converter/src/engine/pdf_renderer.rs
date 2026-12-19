@@ -1,0 +1,245 @@
+//! Optional PDFium rasterization backend.
+//!
+//! pdfium-render does not bundle the native Pdfium library. The application
+//! therefore requires a user-selected, compatible pdfium.dll (or an existing
+//! PDFium DLL path supplied by the user). This module never downloads or
+//! installs native libraries.
+//!
+//! The renderer opens a PDF once, rasterizes one page at a time to a temporary
+//! PNG, invokes the supplied callback while that page image exists, and then
+//! removes the PNG before moving to the next page.
+
+use anyhow::{anyhow, Context, Result};
+use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PdfRenderOptions {
+    /// Target width while preserving the source page aspect ratio.
+    pub target_width_px: i32,
+    /// Upper bound for rendered width and height.
+    pub maximum_width_px: i32,
+    pub maximum_height_px: i32,
+}
+
+impl Default for PdfRenderOptions {
+    fn default() -> Self {
+        Self {
+            target_width_px: 2200,
+            maximum_width_px: 2400,
+            maximum_height_px: 3200,
+        }
+    }
+}
+
+impl PdfRenderOptions {
+    fn validate(self) -> Result<Self> {
+        // These bounds constrain the temporary raster image, not the size of
+        // the source PDF. They help keep peak memory predictable on 8 GB PCs.
+        if !(400..=6000).contains(&self.target_width_px) {
+            return Err(anyhow!("PDF render target width must be between 400 and 6000 pixels."));
+        }
+        if !(400..=6000).contains(&self.maximum_width_px) {
+            return Err(anyhow!("PDF maximum render width must be between 400 and 6000 pixels."));
+        }
+        if !(400..=6000).contains(&self.maximum_height_px) {
+            return Err(anyhow!("PDF maximum render height must be between 400 and 6000 pixels."));
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedPdfPage {
+    /// One-based PDF page number.
+    pub page_number: u32,
+    /// Temporary PNG path. Valid only while the page callback is executing.
+    pub image_path: PathBuf,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfRenderSummary {
+    pub page_count: usize,
+    pub rendered_page_count: usize,
+}
+
+/// Holds the single process-wide Pdfium binding for this application instance.
+///
+/// Pdfium itself does not guarantee thread safety. The thread_safe feature
+/// serializes access internally; this application still processes documents
+/// sequentially and should construct only one renderer per process.
+pub struct PdfiumRenderer {
+    pdfium: Pdfium,
+    library_path: PathBuf,
+}
+
+impl PdfiumRenderer {
+    /// Bind to a Pdfium DLL that the user has already selected or configured.
+    /// This is intentionally explicit: no download or installation is performed.
+    pub fn from_library_path(library_path: &Path) -> Result<Self> {
+        if !library_path.is_file() {
+            return Err(anyhow!(
+                "The selected PDFium library does not exist: {}",
+                library_path.display()
+            ));
+        }
+
+        #[cfg(target_os = "windows")]
+        if !library_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
+        {
+            return Err(anyhow!(
+                "On Windows, select a PDFium DLL file (pdfium.dll)."
+            ));
+        }
+
+        let bindings = Pdfium::bind_to_library(library_path)
+            .with_context(|| {
+                format!(
+                    "Could not load the selected PDFium library '{}'. Check that it is a compatible 64-bit Windows PDFium DLL and that its required runtime components are available.",
+                    library_path.display()
+                )
+            })?;
+
+        Ok(Self {
+            pdfium: Pdfium::new(bindings),
+            library_path: library_path.to_path_buf(),
+        })
+    }
+
+    pub fn library_path(&self) -> &Path {
+        &self.library_path
+    }
+
+    /// Renders each PDF page sequentially, invoking on_page while its PNG
+    /// is available. The PDF is opened once and is not loaded again per page.
+    ///
+    /// The callback is the intended OCR handoff. For each page, it can pass
+    /// image_path to Tesseract and consume its text/word-box result. The image
+    /// is removed after the callback returns.
+    ///
+    /// The callback should run on a worker thread because PDFium rendering and
+    /// Tesseract process execution are blocking operations.
+    pub fn render_pdf_pages<F>(
+        &self,
+        pdf_path: &Path,
+        password: Option<&str>,
+        options: PdfRenderOptions,
+        mut on_page: F,
+    ) -> Result<PdfRenderSummary>
+    where
+        F: FnMut(RenderedPdfPage) -> Result<()>,
+    {
+        if !pdf_path.is_file() {
+            return Err(anyhow!("PDF file does not exist: {}", pdf_path.display()));
+        }
+        let options = options.validate()?;
+
+        let document = self
+            .pdfium
+            .load_pdf_from_file(pdf_path, password)
+            .with_context(|| {
+                format!(
+                    "PDFium could not open '{}'. The PDF may be damaged or password-protected.",
+                    pdf_path.display()
+                )
+            })?;
+
+        let page_count = document.pages().len();
+        let workspace = tempfile::Builder::new()
+            .prefix("pdf-converter-render-")
+            .tempdir()
+            .context("Could not create the temporary PDF render workspace")?;
+
+        let render_config = PdfRenderConfig::new()
+            .set_target_width(options.target_width_px)
+            .set_maximum_width(options.maximum_width_px)
+            .set_maximum_height(options.maximum_height_px)
+            .render_annotations(true)
+            .render_form_data(true);
+
+        let mut rendered_page_count = 0usize;
+
+        for (index, page) in document.pages().iter().enumerate() {
+            let page_number = u32::try_from(index + 1)
+                .context("PDF page number exceeded the supported range")?;
+            let image_path = workspace
+                .path()
+                .join(format!("page_{page_number:08}.png"));
+
+            let image = page
+                .render_with_config(&render_config)
+                .with_context(|| format!("Could not render PDF page {page_number}"))?
+                .as_image()
+                .with_context(|| format!("Could not convert PDF page {page_number} to an image"))?;
+
+            let width_px = image.width();
+            let height_px = image.height();
+
+            image
+                .save(&image_path)
+                .with_context(|| format!("Could not save temporary image for PDF page {page_number}"))?;
+
+            on_page(RenderedPdfPage {
+                page_number,
+                image_path: image_path.clone(),
+                width_px,
+                height_px,
+            })?;
+
+            fs::remove_file(&image_path).with_context(|| {
+                format!(
+                    "Could not remove temporary raster image for PDF page {page_number}"
+                )
+            })?;
+            rendered_page_count += 1;
+        }
+
+        // The workspace is intentionally dropped here. Page images are
+        // short-lived OCR inputs, not persistent user outputs.
+        drop(workspace);
+
+        Ok(PdfRenderSummary {
+            page_count,
+            rendered_page_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_render_resolution_is_bounded_for_desktop_memory() {
+        let options = PdfRenderOptions::default().validate().unwrap();
+        assert_eq!(options.target_width_px, 2200);
+        assert!(options.maximum_width_px <= 2400);
+        assert!(options.maximum_height_px <= 3200);
+    }
+
+    #[test]
+    fn rejects_extreme_render_dimensions() {
+        let options = PdfRenderOptions {
+            target_width_px: 20_000,
+            maximum_width_px: 20_000,
+            maximum_height_px: 20_000,
+        };
+        assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn reports_missing_user_selected_pdfium_library() {
+        let path = std::env::temp_dir()
+            .join(format!("missing-pdfium-{}.dll", uuid::Uuid::new_v4()));
+        assert!(PdfiumRenderer::from_library_path(&path).is_err());
+    }
+}
