@@ -70,6 +70,7 @@ pub fn discover_pdfs(
                     &selected.path,
                     "PDF",
                     None,
+                    None,
                 ) {
                     warnings.push(error.to_string());
                 }
@@ -130,6 +131,7 @@ pub fn discover_pdfs(
                         &file,
                         "Folder",
                         None,
+                        None,
                     ) {
                         warnings.push(error.to_string());
                     }
@@ -150,6 +152,7 @@ pub fn discover_pdfs(
                                 &extracted.path,
                                 "ZIP",
                                 Some(extracted.display_name.clone()),
+                                Some(selected.path.clone()),
                             ) {
                                 warnings.push(error.to_string());
                             }
@@ -181,6 +184,7 @@ fn add_pdf(
     path: &Path,
     kind: &str,
     display_name_override: Option<String>,
+    archive_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
     let mut file = File::open(path)
         .with_context(|| format!("Cannot open {}", path.display()))?;
@@ -212,6 +216,7 @@ fn add_pdf(
         display_name,
         sha256: Some(hash),
         source_kind: kind.to_string(),
+        archive_path,
     });
     Ok(())
 }

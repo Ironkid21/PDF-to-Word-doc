@@ -1064,6 +1064,7 @@ mod tests {
                 display_name: "sample.pdf".to_string(),
                 sha256: Some("test-hash".to_string()),
                 source_kind: "PDF".to_string(),
+                archive_path: None,
             }],
             methods: vec![ConversionMethod::WordConversion],
             settings: AppSettings::default(),

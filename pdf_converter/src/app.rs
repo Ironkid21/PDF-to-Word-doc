@@ -669,6 +669,7 @@ impl PdfConverterApp {
         let settings = resume.settings.clone();
         self.job_id = Some(resume.job_id.clone());
         self.mode = Some(resume.mode);
+        self._archive_workspace = resume.archive_workspace;
         self.items = resume.items;
         self.methods = resume.methods;
         self.output_paths = resume.completed.iter().map(|entry| entry.output_path.clone()).collect();
@@ -676,7 +677,6 @@ impl PdfConverterApp {
         self.worker_failure_count = 0;
         self.worker_messages.clear();
         self.worker_progress = 0.0;
-        self._archive_workspace = None;
         self.selected_items.clear();
         self.archive_passwords.clear();
         self.skipped_archives.clear();
