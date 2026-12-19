@@ -105,7 +105,7 @@ pub fn run_worker_process() -> Result<()> {
     let mut output = stdout.lock();
     while let Ok(event) = receiver.recv() {
         serde_json::to_writer(&mut output, &event).context("Could not serialize worker event")?;
-        output.write_all(b"\\n").context("Could not write worker event")?;
+        output.write_all(b"\n").context("Could not write worker event")?;
         output.flush().context("Could not flush worker event")?;
     }
     worker.join().map_err(|_| anyhow!("Worker execution thread panicked"))?;
@@ -138,7 +138,7 @@ impl WorkerHandle {
         let mut child_stdin = child.stdin.take().ok_or_else(|| anyhow!("Worker stdin was unavailable"))?;
         let child_stdout = child.stdout.take().ok_or_else(|| anyhow!("Worker stdout was unavailable"))?;
         serde_json::to_writer(&mut child_stdin, &request).context("Could not send conversion request")?;
-        child_stdin.write_all(b"\\n")?;
+        child_stdin.write_all(b"\n")?;
         child_stdin.flush()?;
 
         let (event_sender, receiver) = mpsc::channel();
@@ -169,7 +169,7 @@ impl WorkerHandle {
                 let status = loop {
                     if !cancel_sent && cancel_receiver.try_recv().is_ok() {
                         if serde_json::to_writer(&mut child_stdin, &serde_json::json!({"type":"cancel"})).is_ok()
-                            && child_stdin.write_all(b"\\n").is_ok() {
+                            && child_stdin.write_all(b"\n").is_ok() {
                             let _ = child_stdin.flush();
                             cancel_sent = true;
                         }
