@@ -2,3 +2,4 @@
 pub mod pdf_reader;
 pub mod ocr;
 pub mod pdf_renderer;
+pub mod ocr_pipeline;
