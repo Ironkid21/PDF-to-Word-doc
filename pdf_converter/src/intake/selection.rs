@@ -122,3 +122,72 @@ fn add_pdf(
     });
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pdf-converter-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn selected_folder_counts_as_one_item_and_discovers_nested_pdfs() {
+        let root = temp_dir("folder");
+        fs::create_dir_all(root.join("nested/deeper")).unwrap();
+        fs::write(root.join("a.PDF"), b"first test pdf").unwrap();
+        fs::write(root.join("nested/deeper/b.pdf"), b"second test pdf").unwrap();
+
+        let mut selected = Vec::new();
+        add_path(&mut selected, &root).unwrap();
+
+        assert_eq!(selected.len(), 1, "a folder counts as one selected item");
+        assert_eq!(selected[0].kind, "Folder");
+
+        let (pdfs, warnings) = discover_pdfs(&selected);
+        assert!(warnings.is_empty());
+        assert_eq!(pdfs.len(), 2, "nested PDFs are discovered for processing");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_one_zip_is_allowed() {
+        let root = temp_dir("zip");
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("one.zip");
+        let second = root.join("two.zip");
+        fs::write(&first, b"placeholder").unwrap();
+        fs::write(&second, b"placeholder").unwrap();
+
+        let mut selected = Vec::new();
+        add_path(&mut selected, &first).unwrap();
+        assert!(add_path(&mut selected, &second).is_err());
+        assert_eq!(selected.len(), 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn submission_is_limited_to_thirty_selected_items() {
+        let root = temp_dir("limit");
+        fs::create_dir_all(&root).unwrap();
+        let mut selected = Vec::new();
+
+        for index in 0..31 {
+            let path = root.join(format!("file-{index}.pdf"));
+            fs::write(&path, format!("pdf {index}")).unwrap();
+            let result = add_path(&mut selected, &path);
+            if index < 30 {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+
+        assert_eq!(selected.len(), 30);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
