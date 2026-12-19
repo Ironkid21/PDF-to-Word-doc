@@ -256,22 +256,23 @@ mod tests {
     }
 
     fn page(lines: Vec<TextBlock>) -> PageLayoutModel {
-        PageLayoutModel {
-            page_number: 1,
-            content_kind: PageContentKind::DigitalText,
-            geometry: PageGeometry {
-                media_box: Some([0.0, 0.0, 612.0, 792.0]),
-                crop_box: Some([0.0, 0.0, 612.0, 792.0]),
-                rotation_degrees: Some(0),
+        let mut page = PageLayoutModel::from_extracted_page(
+            crate::engine::pdf_reader::ExtractedPage {
+                page_number: 1,
+                content_kind: PageContentKind::DigitalText,
+                extracted_text: None,
+                positioned_text: None,
+                geometry: PageGeometry {
+                    media_box: Some([0.0, 0.0, 612.0, 792.0]),
+                    crop_box: Some([0.0, 0.0, 612.0, 792.0]),
+                    rotation_degrees: Some(0),
+                },
+                images: Vec::new(),
+                warnings: Vec::new(),
             },
-            text_blocks: lines,
-            images: Vec::new(),
-            tables: Vec::new(),
-            columns: Vec::new(),
-            warnings: Vec::new(),
-            next_block_id: 100,
-            next_image_id: 1,
-        }
+        );
+        page.text_blocks = lines;
+        page
     }
 
     #[test]
