@@ -19,11 +19,12 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The first PDF inspection module uses lopdf in sequential mode. It loads one PDF, visits pages in PDF order, extracts selectable text with a per-page decompression bound, reads inherited MediaBox/CropBox/rotation, and inventories page image XObjects.
 - PDF inspection sends one page's extracted text to a callback at a time. Its summary stores page metadata and text counts rather than retaining every page's text.
 - Page classification distinguishes digital text, image-based OCR candidates, mixed pages, pages with no extractable text, and uncertain pages. Image-only is treated as an OCR candidate rather than proof that the page is a scan.
+- The initial Tesseract adapter detects an existing executable via TESSERACT_EXE, common Windows install folders or PATH; it reports installed language packs and can call Tesseract on a supplied raster image, returning text and word coordinates/confidence from TSV.
 - Unit tests cover folder item accounting, recursive discovery, single-ZIP validation, the 30-item limit, archive-order handling, nested ZIPs, unsafe paths, damaged nested archives, protected archive password flows, and synthetic digital/image/mixed PDF inspection.
 
 ## Not implemented yet
 
-- OCR and automatic language detection.
+- Connecting Tesseract to an actual PDF rasterization pipeline, automatic page-level language detection, and UI permission flow for user-approved language-pack downloads/installations. The current adapter does not install or download any resources.
 - PDF page rendering, text bounding boxes/coordinates, font and colour extraction, vector-shape analysis, reading-order reconstruction and full layout analysis.
 - The PDF inspection module is not yet connected to a production processing worker or document-layout model.
 - Password-protected PDF user prompts are not implemented.
