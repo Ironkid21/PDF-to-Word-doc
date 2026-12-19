@@ -42,5 +42,6 @@
 - [x] Launch conversion through a supervised `--worker` child process.
 - [x] Forward JSON Lines worker events to the existing GUI event receiver.
 - [x] Send cooperative cancellation to the child over stdin.
-- [ ] Add durable job checkpoints and resume after an unexpected process exit.
+- [x] Persist per-file/per-method conversion checkpoints and retain completed method outcomes when a job is marked Interrupted.
+- [ ] Add a user-facing resume flow that safely reopens eligible interrupted jobs and skips verified completed outputs.
 - [ ] Add bounded worker restart policy and explicit timeout handling.
