@@ -136,6 +136,15 @@ impl JobHistoryStore {
         )?;
 
         for (index, item) in items.iter().enumerate() {
+            // ZIP members are staged under a temporary extraction directory.
+            // Do not persist that ephemeral path as though it were a reusable
+            // source path in history.
+            let input_path = if item.source_kind.eq_ignore_ascii_case("ZIP") {
+                "(extracted from selected ZIP; temporary path not retained)".to_string()
+            } else {
+                item.path.to_string_lossy().to_string()
+            };
+
             transaction.execute(
                 "INSERT INTO job_items (
                     job_id, file_index, input_name, input_path, source_kind,
@@ -145,7 +154,7 @@ impl JobHistoryStore {
                     job_id,
                     (index + 1) as i64,
                     item.display_name,
-                    item.path.to_string_lossy(),
+                    input_path,
                     item.source_kind,
                     item.sha256,
                 ],
