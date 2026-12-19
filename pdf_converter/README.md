@@ -13,6 +13,8 @@ This repository is the **initial application foundation**, not the completed con
 - Submission-item accounting: each selected PDF, folder or ZIP counts as one item toward the 30-item limit; only one ZIP is accepted per submission.
 - Recursive folder scanning that expands nested PDFs into the processing list without counting each discovered PDF as a separate selected item.
 - SHA-256 duplicate detection across discovered PDFs.
+- Initial pure-Rust PDF inspection module using lopdf: page-by-page selectable-text extraction with a per-page decompression bound, inherited MediaBox/CropBox/rotation inspection, and embedded image XObject metadata.
+- The PDF reader reports digital-text, image-based OCR-candidate, mixed and uncertain page classifications, and streams one extracted page at a time to a callback.
 - Recursive ZIP and nested ZIP extraction in archive order, with PDF-only extraction into a temporary job workspace.
 - ZIP safeguards for unsafe entry paths, symbolic links, damaged entries and low free disk space. Unsupported archive file types are skipped and reported.
 - ZIP password prompt and decryption for encrypted entries using traditional ZIP encryption and AES; wrong-password retry, skip-protected-archive and cancel actions.
@@ -20,7 +22,7 @@ This repository is the **initial application foundation**, not the completed con
 - Conversion-method selection UI.
 - Initial job/result screen placeholders.
 
-Not implemented yet: OCR, PDF layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
+Not implemented yet: OCR, PDF page rendering, text coordinates/font and colour reconstruction, vector-shape analysis, full layout reconstruction, Word generation, genuine legacy `.doc` export, SQLite job history, background worker, LAN discovery/election/security and full cancellation/retry behaviours. The prototype processing/results screens do not perform conversions.
 
 ## Prerequisites
 
