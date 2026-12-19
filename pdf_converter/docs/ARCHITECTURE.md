@@ -11,7 +11,7 @@ One shared conversion engine serves both Standalone and LAN modes. GUI, orchestr
 5. Document model: coordinate-aware intermediate representation shared by both generators.
 6. Conversion: Color_Table and Color_Source generators, DOCX intermediate generation and legacy DOC export.
 7. Execution adapters: standalone executor and LAN host/client adapter.
-8. Worker: the standalone wizard currently uses an in-process FIFO thread and mpsc events; LAN host mode will require a separate managed worker process and local IPC.
+8. Worker: the standalone wizard currently uses an in-process FIFO thread and mpsc events; document-export failures receive one bounded retry and retry events are persisted. A separate managed worker process and local IPC remain the next execution-layer step.
 9. Storage: SQLite metadata/history and filesystem input/temp/output storage.
 
 ## Document Layout Model
