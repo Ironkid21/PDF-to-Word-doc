@@ -29,7 +29,7 @@ Implemented foundation and engine components:
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
 - Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
 - Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
-- A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI.
+- A sequential in-process background worker now runs the standalone conversion queue FIFO, performs PDF inspection and required OCR, calls the selected output method(s), and sends progress, output paths, warnings and errors back to the GUI. LAN mode is explicitly rejected by the local worker rather than silently running as standalone.
 
 ## Important output distinction
 
@@ -39,14 +39,14 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 
 ## Not implemented yet
 
-- The standalone Processing/Results flow is now connected to an in-process background thread. The worker is not yet an independent process and does not survive application exit.
+- The standalone Processing/Results flow is connected to an in-process background thread. The worker is not yet an independent process and does not survive application exit. LAN mode is not implemented; selecting it produces an explicit worker error instead of local fallback.
 - The standalone Processing/Results flow invokes the unified output API through an in-process worker thread. Each file is inspected, OCR is run for candidate pages when configured, and the selected method(s) create final legacy .doc outputs through the configured LibreOffice executable.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
 - Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
-- SQLite Job History, persistent queue recovery, independent worker process, cancellation/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
+- Persistent queue resume/recovery, independent worker process, cancellation/pause/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
 - The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The in-process worker has no cancellation control and closing the app interrupts in-progress work.
 
 ## Prerequisites
