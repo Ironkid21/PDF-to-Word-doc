@@ -357,6 +357,51 @@ impl JobHistoryStore {
         Ok(())
     }
 
+    /// Marks a cooperatively stopped job as Cancelled and closes any
+    /// active or queued file records without deleting generated outputs.
+    pub fn cancel_job(
+        &mut self,
+        job_id: &str,
+        outputs_created: usize,
+        failed_operations: usize,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let summary = format!(
+            "Cancelled; {outputs_created} output file(s) created before cancellation; {failed_operations} failed operation(s)."
+        );
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE jobs
+             SET status = 'Cancelled', completed_at = ?1, outputs_created = ?2,
+                 failed_operations = ?3, summary = ?4
+             WHERE job_id = ?5",
+            params![
+                now,
+                outputs_created as i64,
+                failed_operations as i64,
+                summary,
+                job_id
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE job_items
+             SET status = 'Cancelled', completed_at = ?1
+             WHERE job_id = ?2 AND status IN ('Queued', 'Running')",
+            params![now, job_id],
+        )?;
+        insert_event(
+            &transaction,
+            job_id,
+            None,
+            "job_cancelled",
+            None,
+            &summary,
+            &now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobHistoryEntry>> {
         let limit = limit.clamp(1, 500) as i64;
         let mut statement = self.connection.prepare(
@@ -767,6 +812,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(item_status, "Failed");
+
+        drop(history);
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn cancellation_marks_job_and_unfinished_items_cancelled() {
+        let db_path = temporary_database_path();
+        let items = vec![sample_item(
+            &env::temp_dir().join("cancelled-input.pdf"),
+            "cancelled-input.pdf",
+        )];
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history
+            .create_job(
+                "job-cancelled",
+                AppMode::Standalone,
+                &items,
+                &[ConversionMethod::BilingualTable],
+            )
+            .unwrap();
+        history.cancel_job("job-cancelled", 0, 0).unwrap();
+
+        let jobs = history.list_recent_jobs(10).unwrap();
+        assert_eq!(jobs[0].status, "Cancelled");
+        let item_status: String = history
+            .connection
+            .query_row(
+                "SELECT status FROM job_items WHERE job_id = 'job-cancelled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_status, "Cancelled");
 
         drop(history);
         fs::remove_file(&db_path).ok();
