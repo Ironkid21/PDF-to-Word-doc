@@ -732,7 +732,8 @@ fn create_schema(connection: &Connection) -> Result<()> {
             method_count INTEGER NOT NULL,
             outputs_created INTEGER NOT NULL DEFAULT 0,
             failed_operations INTEGER NOT NULL DEFAULT 0,
-            summary TEXT NOT NULL DEFAULT ''
+            summary TEXT NOT NULL DEFAULT '',
+            settings_json TEXT NOT NULL DEFAULT '{}'
         );
 
         CREATE TABLE IF NOT EXISTS job_items (
