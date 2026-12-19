@@ -232,28 +232,41 @@ fn run_worker(
 ) {
     let mut history = match JobHistoryStore::open_default() {
         Ok(mut store) => {
-            let result = if resume {
+            let initialized = if resume {
                 store.mark_job_resuming(&job_id)
             } else {
                 store.create_job(&job_id, mode, &items, &methods, &settings)
             };
-            match result {
-            Ok(()) => Some(store),
-            Err(error) => {
-                send_history_warning(
-                    &sender,
-                    format!("Could not initialize the SQLite job-history record: {error:#}"),
-                );
-                None
+            match initialized {
+                Ok(()) => Some(store),
+                Err(error) => {
+                    let _ = sender.send(WorkerEvent::Error {
+                        input_name: None,
+                        method: None,
+                        message: format!("Could not initialize job history: {error:#}"),
+                    });
+                    let _ = sender.send(WorkerEvent::Finished {
+                        outputs_created: 0,
+                        failed_operations: items.len().saturating_mul(methods.len()).max(1),
+                        cancelled: false,
+                    });
+                    return;
+                }
             }
         }
-        },
         Err(error) => {
-            send_history_warning(
-                &sender,
-                format!("SQLite job history is unavailable: {error:#}"),
-            );
-            None
+            let message = format!("SQLite job history is unavailable: {error:#}");
+            let _ = sender.send(WorkerEvent::Error {
+                input_name: None,
+                method: None,
+                message,
+            });
+            let _ = sender.send(WorkerEvent::Finished {
+                outputs_created: 0,
+                failed_operations: items.len().saturating_mul(methods.len()).max(1),
+                cancelled: false,
+            });
+            return;
         }
     };
 
@@ -348,9 +361,16 @@ fn run_worker(
                 pending_methods.push(method);
             }
         }
+        skipped_completed += valid_completed_methods.len();
+        completed_units += valid_completed_methods.len();
         if pending_methods.is_empty() {
-            completed_units += methods.len();
-            skipped_completed += valid_completed_methods.len();
+            record_file_finished(
+                &sender,
+                &mut history,
+                &job_id,
+                one_based_file_index,
+                "Completed",
+            );
             send_status_progress(&sender, completed_units, total_units,
                 format!("Retained all completed outputs for {}", item.display_name));
             continue;
