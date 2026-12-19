@@ -27,7 +27,8 @@ Implemented foundation and engine components:
   - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
   - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting and modelled tables; page models are loaded one at a time.
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
-- Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File signature and refuses to rename DOCX data as .doc.
+- Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
+- Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
 
 ## Important output distinction
 
@@ -38,7 +39,7 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 ## Not implemented yet
 
 - The production PDF/OCR/conversion worker is not connected to the Processing/Results wizard flow. The current UI still uses prototype processing and results screens.
-- The DOCX-to-DOC exporter is implemented as a callable module and the LibreOffice Settings integration is present, but it is not yet invoked by a production conversion job.
+- The DOCX-to-DOC exporter and unified method-to-output API are implemented, and LibreOffice Settings integration is present, but the API is not yet invoked by the Processing UI or a production background job.
 - PDF glyph coordinates, character-level font/colour extraction and precise element positioning.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
