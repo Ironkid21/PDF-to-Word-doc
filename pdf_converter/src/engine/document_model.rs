@@ -375,6 +375,8 @@ impl PageLayoutModel {
             summary.ocr_lines_added += 1;
         }
 
+        self.rebuild_ocr_spatial_reading_order();
+
         if summary.duplicate_lines_suppressed > 0 {
             self.warnings.push(format!(
                 "{} OCR line(s) were suppressed because the same text was already available from the PDF text layer or appeared more than once in the OCR result.",
@@ -387,6 +389,93 @@ impl PageLayoutModel {
         }
 
         summary
+    }
+
+    /// Reorders positioned OCR lines in a conservative, column-aware pass.
+    ///
+    /// Unpositioned PDF text blocks keep their original order and remain ahead
+    /// of OCR recovery text. OCR lines are grouped by their left-edge alignment;
+    /// within each inferred column they are ordered top-to-bottom. This is a
+    /// heuristic, not a full PDF glyph-layout engine, and only applies to
+    /// blocks whose bounds share raster-pixel coordinates.
+    fn rebuild_ocr_spatial_reading_order(&mut self) {
+        let mut unpositioned = self.text_blocks
+            .iter()
+            .filter(|block| block.origin != TextOrigin::Ocr)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut positioned = self.text_blocks
+            .iter()
+            .filter(|block| block.origin == TextOrigin::Ocr
+                && block.bounds.is_some_and(|bounds| bounds.coordinate_space == CoordinateSpace::RasterPixels))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        if positioned.len() < 2 {
+            return;
+        }
+
+        let mut heights = positioned.iter()
+            .filter_map(|block| block.bounds.map(|bounds| bounds.height))
+            .filter(|height| height.is_finite() && *height > 0.0)
+            .collect::<Vec<_>>();
+        heights.sort_by(f64::total_cmp);
+        let median_height = heights.get(heights.len() / 2).copied().unwrap_or(10.0);
+        let column_gap_threshold = (median_height * 3.0).max(18.0);
+
+        positioned.sort_by(|a, b| {
+            a.bounds.unwrap().x.total_cmp(&b.bounds.unwrap().x)
+                .then_with(|| a.bounds.unwrap().y.total_cmp(&b.bounds.unwrap().y))
+        });
+
+        let mut columns: Vec<Vec<TextBlock>> = Vec::new();
+        let mut column_right_edges: Vec<f64> = Vec::new();
+        for block in positioned {
+            let bounds = block.bounds.unwrap();
+            let selected = column_right_edges.iter().position(|right_edge| {
+                (bounds.x - *right_edge).abs() <= column_gap_threshold
+                    || bounds.x <= *right_edge
+            });
+            if let Some(index) = selected {
+                column_right_edges[index] = column_right_edges[index].max(bounds.x);
+                columns[index].push(block);
+            } else {
+                column_right_edges.push(bounds.x);
+                columns.push(vec![block]);
+            }
+        }
+
+        self.columns.clear();
+        let mut ordered_ocr = Vec::new();
+        for (column_index, mut column) in columns.into_iter().enumerate() {
+            column.sort_by(|a, b| {
+                a.bounds.unwrap().y.total_cmp(&b.bounds.unwrap().y)
+                    .then_with(|| a.bounds.unwrap().x.total_cmp(&b.bounds.unwrap().x))
+            });
+            let mut region: Option<LayoutRect> = None;
+            for mut block in column {
+                block.column_index = Some(u16::try_from(column_index).unwrap_or(u16::MAX));
+                region = match (region, block.bounds) {
+                    (Some(current), Some(bounds)) => current.union(bounds),
+                    (None, bounds) => bounds,
+                    (current, None) => current,
+                };
+                ordered_ocr.push(block);
+            }
+            if let Some(bounds) = region {
+                self.columns.push(ColumnRegion {
+                    column_index: u16::try_from(column_index).unwrap_or(u16::MAX),
+                    bounds,
+                    reading_order: u32::try_from(column_index).unwrap_or(u32::MAX),
+                });
+            }
+        }
+
+        unpositioned.extend(ordered_ocr);
+        for (index, block) in unpositioned.iter_mut().enumerate() {
+            block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+        self.text_blocks = unpositioned;
     }
 
     /// Keeps a failed OCR page visibly represented in the editable output.
@@ -587,6 +676,49 @@ mod tests {
         assert_eq!(ocr_block.bounds.unwrap().x, 10.0);
         assert_eq!(ocr_block.bounds.unwrap().width, 45.0);
         assert_eq!(ocr_block.spans[0].style.language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn spatial_reading_order_reads_down_first_column_then_second_column() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        // Deliberately supply OCR lines in row-major order. A two-column page
+        // should be reconstructed column-major for normal reading flow.
+        let result = ocr_result(vec![
+            word("Left", 1, 1, 40, 20),
+            word("TopRight", 2, 1, 420, 20),
+            word("BottomLeft", 3, 1, 40, 60),
+            word("BottomRight", 4, 1, 420, 60),
+        ]);
+        page.append_ocr_result(&result, 1200, 1600);
+
+        assert_eq!(
+            page.all_plain_text(),
+            "Left\nBottomLeft\nTopRight\nBottomRight"
+        );
+        assert_eq!(page.columns.len(), 2);
+        assert_eq!(page.text_blocks[0].column_index, Some(0));
+        assert_eq!(page.text_blocks[2].column_index, Some(1));
+    }
+
+    #[test]
+    fn spatial_order_keeps_unpositioned_pdf_text_before_ocr_recovery() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("Selectable text"),
+            PageContentKind::MixedContent,
+        ));
+        let result = ocr_result(vec![
+            word("Right", 1, 1, 420, 20),
+            word("Left", 2, 1, 40, 20),
+        ]);
+        page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(
+            page.all_plain_text(),
+            "Selectable text\nLeft\nRight"
+        );
+        assert_eq!(page.text_blocks[0].column_index, None);
     }
 
     #[test]
