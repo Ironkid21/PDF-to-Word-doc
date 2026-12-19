@@ -4,7 +4,6 @@ use crate::intake::archive_manager::{
     ArchivePasswordRequest, ArchivePasswords, SkippedArchives,
 };
 use eframe::egui;
-use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,9 +77,9 @@ impl PdfConverterApp {
                     // Remove the rejected password before displaying the retry prompt.
                     self.archive_passwords.remove(&request.archive_label);
                     self.password_input.clear();
-                    self.status = "The password was not accepted. Please try again.";
+                    self.status = "The password was not accepted. Please try again.".into();
                 } else {
-                    self.status = "A password is required to continue extracting this archive.";
+                    self.status = "A password is required to continue extracting this archive.".into();
                 }
                 self.password_request = Some(request);
                 self._archive_workspace = None;
