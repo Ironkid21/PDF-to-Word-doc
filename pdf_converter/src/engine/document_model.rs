@@ -408,7 +408,7 @@ impl PageLayoutModel {
         self.warnings.push(format!(
             "OCR failed on page {}: {}",
             self.page_number,
-            reason.replace(['\\r', '\\n'], " ").trim()
+            reason.replace('\r', " ").replace('\n', " ").trim()
         ));
     }
 
