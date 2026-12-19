@@ -21,13 +21,15 @@ use crate::{
     },
 };
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
 use std::{
     path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}, Arc},
     thread::{self, JoinHandle},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerEvent {
     FileStarted {
         file_index: usize,
@@ -58,6 +60,56 @@ pub enum WorkerEvent {
         failed_operations: usize,
         cancelled: bool,
     },
+}
+
+/// Serializable request accepted by the dedicated worker-process entry point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerProcessRequest {
+    pub job_id: String,
+    pub mode: AppMode,
+    pub items: Vec<JobItem>,
+    pub methods: Vec<ConversionMethod>,
+    pub settings: AppSettings,
+}
+
+/// Runs one conversion request in worker-process mode. The parent sends one
+/// JSON request on stdin; worker events are streamed as JSON Lines on stdout.
+pub fn run_worker_process() -> Result<()> {
+    let stdin = io::stdin();
+    let mut request_line = String::new();
+    stdin.lock().read_line(&mut request_line)
+        .context("Could not read worker request from stdin")?;
+    if request_line.trim().is_empty() {
+        return Err(anyhow!("Worker request was empty"));
+    }
+    let request: WorkerProcessRequest = serde_json::from_str(&request_line)
+        .context("Worker request was not valid JSON")?;
+    let (sender, receiver) = mpsc::channel();
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let worker = thread::Builder::new()
+        .name("pdf-converter-process-worker".to_string())
+        .spawn(move || run_worker(
+            request.job_id,
+            request.mode,
+            request.items,
+            request.methods,
+            request.settings,
+            sender,
+            cancel_requested,
+        ))
+        .context("Could not start conversion inside worker process")?;
+
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    while let Ok(event) = receiver.recv() {
+        serde_json::to_writer(&mut output, &event)
+            .context("Could not serialize worker event")?;
+        output.write_all(b"\\n")
+            .context("Could not write worker event")?;
+        output.flush().context("Could not flush worker event")?;
+    }
+    worker.join().map_err(|_| anyhow!("Worker execution thread panicked"))?;
+    Ok(())
 }
 
 /// Receiver-side handle owned by the desktop app.
