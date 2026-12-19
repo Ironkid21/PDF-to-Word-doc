@@ -491,7 +491,15 @@ pub fn acquire_history_session_lock(database_path: &Path) -> Result<Option<File>
 
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(file)),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                // Windows may report a failed byte-range lock as
+                // ERROR_LOCK_VIOLATION (33) or ERROR_SHARING_VIOLATION (32)
+                // instead of mapping it to WouldBlock.
+                || matches!(error.raw_os_error(), Some(32 | 33)) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error).with_context(|| {
             format!("Could not acquire history session lock '{}'", lock_path.display())
         }),
