@@ -666,18 +666,7 @@ impl PdfConverterApp {
                 return;
             }
         };
-        let mut settings = resume.settings.clone();
-        if !settings.output_directory.is_dir() {
-            self.history_status = format!("The original output folder '{}' is unavailable. Restore it before resuming.", settings.output_directory.display());
-            return;
-        }
-        match JobHistoryStore::open_default().and_then(|mut history| history.mark_job_resuming(job_id)) {
-            Ok(()) => {}
-            Err(error) => {
-                self.history_status = format!("Could not reopen this job for resume: {error:#}");
-                return;
-            }
-        }
+        let settings = resume.settings.clone();
         self.job_id = Some(resume.job_id.clone());
         self.mode = Some(resume.mode);
         self.items = resume.items;
