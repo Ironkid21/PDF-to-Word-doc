@@ -234,6 +234,7 @@ pub fn extract_positioned_text(
                     font_family: active_font.and_then(|font| font.family.clone()),
                     bold: active_font.is_some_and(|font| font.bold),
                     italic: active_font.is_some_and(|font| font.italic),
+                    width_points: None,
                 });
             } else {
                 text.clear();
