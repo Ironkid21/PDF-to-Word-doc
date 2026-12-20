@@ -15,11 +15,12 @@ use crate::engine::{
 use anyhow::{anyhow, Context, Result};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::Write,
+    fs::{self, File},
+    io::{self, Write},
+    path::PathBuf,
     path::Path,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use zip::{
     write::SimpleFileOptions,
     CompressionMethod, ZipArchive, ZipWriter,
@@ -152,7 +153,11 @@ pub fn generate_word_conversion_docx(
     write_streaming_package(output_path, |writer| {
         writer.write_all(DOCUMENT_XML_START)?;
         let page_numbers = store.page_numbers();
-        let mut embedded_images: Vec<(String, Vec<u8>)> = Vec::new();
+        // Keep unique image payloads on disk while the document XML is written.
+        // A dense PDF can contain hundreds of large images; retaining every JPEG
+        // Vec until the ZIP is finished would defeat page-at-a-time processing.
+        let image_workspace = TempDir::new().context("Could not create temporary image spool")?;
+        let mut embedded_images: Vec<(String, PathBuf)> = Vec::new();
         let mut image_relationships: BTreeMap<(u32, u16), String> = BTreeMap::new();
         let mut next_drawing_id = 1u64;
 
@@ -237,7 +242,9 @@ pub fn generate_word_conversion_docx(
                     Some(existing)
                 } else if let Some(bytes) = image.encoded_jpeg.as_ref() {
                     let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
-                    embedded_images.push((relationship_id.clone(), bytes.clone()));
+                    let image_path = image_workspace.path().join(format!("image{}.jpg", embedded_images.len() + 1));
+                    fs::write(&image_path, bytes).with_context(|| format!("Could not spool embedded PDF image to '{}'", image_path.display()))?;
+                    embedded_images.push((relationship_id.clone(), image_path));
                     report.image_assets_embedded += 1;
                     if let Some(object_id) = image.pdf_object_id {
                         image_relationships.insert(object_id, relationship_id.clone());
@@ -305,14 +312,15 @@ pub fn generate_word_conversion_docx(
         if !embedded_images.is_empty() {
             writer.start_file("word/_rels/document.xml.rels", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
             writer.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)?;
-            for (index, (relationship_id, _)) in embedded_images.iter().enumerate() {
+            for (index, (relationship_id, _image_path)) in embedded_images.iter().enumerate() {
                 let filename = format!("image{}.jpg", index + 1);
                 write!(writer, r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#)?;
             }
             writer.write_all(b"</Relationships>")?;
-            for (index, (_, bytes)) in embedded_images.iter().enumerate() {
+            for (index, (_relationship_id, image_path)) in embedded_images.iter().enumerate() {
                 writer.start_file(format!("word/media/image{}.jpg", index + 1), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
-                writer.write_all(bytes)?;
+                let mut image_file = File::open(image_path).with_context(|| format!("Could not reopen spooled PDF image '{}'", image_path.display()))?;
+                io::copy(&mut image_file, writer).with_context(|| format!("Could not stream PDF image '{}' into the DOCX package", image_path.display()))?;
             }
         }
         Ok(())
