@@ -905,6 +905,63 @@ mod tests {
     }
 
     #[test]
+    fn word_conversion_embeds_supported_pdf_jpeg_and_relationship() {
+        use lopdf::{content::{Content, Operation}, dictionary, Document, Object, Stream};
+        let pdf_path = std::env::temp_dir().join(format!("image-docx-{}.pdf", Uuid::new_v4()));
+        let jpeg_bytes = vec![0xFF, 0xD8, 0x31, 0x32, 0xFF, 0xD9];
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 2, "Height" => 3, "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+        }, jpeg_bytes.clone()));
+        let resources_id = document.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => image_id },
+        });
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 10.into(), 20.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "Contents" => content_id, "Resources" => resources_id,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+        let catalog_id = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog_id);
+        document.save(&pdf_path).unwrap();
+
+        let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
+        let output = output_path("word-image");
+        let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
+        assert_eq!(report.image_assets_embedded, 1);
+        assert_eq!(report.image_assets_not_embedded, 0);
+
+        let file = File::open(&output).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut media = Vec::new();
+        archive.by_name("word/media/image1.jpg").unwrap().read_to_end(&mut media).unwrap();
+        assert_eq!(media, jpeg_bytes);
+        let mut relationships = String::new();
+        archive.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut relationships).unwrap();
+        assert!(relationships.contains("rIdImage1"));
+        let mut xml = String::new();
+        archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"r:embed="rIdImage1""#));
+
+        std::fs::remove_file(pdf_path).unwrap();
+        std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
     fn bilingual_table_streams_sentence_rows_into_editable_docx() {
         let pdf_path = make_store_pdf("First sentence. Second sentence. Value 3.14.");
         let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
