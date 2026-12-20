@@ -515,11 +515,11 @@ mod tests {
     #[test]
     fn skips_word_rows_with_invalid_geometry_or_confidence() {
         let tsv = concat!(
-            "level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n",
-            "5\\t1\\t1\\t1\\t1\\t1\\t-1\\t20\\t10\\t12\\t90\\tNegativeLeft\\n",
-            "5\\t1\\t1\\t1\\t1\\t2\\t10\\t20\\t0\\t12\\t90\\tZeroWidth\\n",
-            "5\\t1\\t1\\t1\\t1\\t3\\t10\\t20\\t10\\t12\\tNaN\\tBadConfidence\\n",
-            "5\\t1\\t1\\t1\\t1\\t4\\t10\\t20\\t10\\t12\\t90\\tValid\\n"
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "5\t1\t1\t1\t1\t1\t-1\t20\t10\t12\t90\tNegativeLeft\n",
+            "5\t1\t1\t1\t1\t2\t10\t20\t0\t12\t90\tZeroWidth\n",
+            "5\t1\t1\t1\t1\t3\t10\t20\t10\t12\tNaN\tBadConfidence\n",
+            "5\t1\t1\t1\t1\t4\t10\t20\t10\t12\t90\tValid\n"
         );
         let (text, words, warnings) = parse_tesseract_tsv(tsv);
         assert_eq!(text, "Valid");
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn reads_installed_languages_from_tesseract_list_output() {
         let output = concat!(
-            "List of available languages in \"C:\\Program Files\\Tesseract-OCR\\tessdata\" (3):\n",
+            "List of available languages in \"C:\\Program Files\\Tesseract-OCR\tessdata\" (3):\n",
             "eng\n",
             "osd\n",
             "chi_sim\n"
