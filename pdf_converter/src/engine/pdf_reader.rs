@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use lopdf::{Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -53,13 +53,25 @@ pub struct PageGeometry {
     pub rotation_degrees: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfImageInfo {
     pub width: i64,
     pub height: i64,
     pub color_space: Option<String>,
     pub bits_per_component: Option<i64>,
     pub filters: Vec<String>,
+    /// Indirect object identity used to match content-stream Do operators.
+    #[serde(default)]
+    pub object_id: Option<(u32, u16)>,
+    /// Axis-aligned image bounds in PDF user-space points, when safely resolved.
+    #[serde(default)]
+    pub placement_pdf_points: Option<[f64; 4]>,
+    /// False when a referenced image was found but its transform could not be represented safely.
+    #[serde(default)]
+    pub placement_supported: bool,
+    /// Content-stream order for this XObject invocation.
+    #[serde(default)]
+    pub reading_order: u32,
     /// Original JPEG stream bytes when the image uses DCTDecode. Other PDF
     /// image encodings are left metadata-only until their colour/predictor
     /// decoding can be performed without changing source pixels.
@@ -154,10 +166,18 @@ where
             }
         };
 
+        let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
+        let image_invocations = inspect_image_invocations(
+            &document,
+            page_id,
+            geometry.rotation_degrees,
+            &mut page_warnings,
+        );
         let images = match document.get_page_images(page_id) {
-            Ok(images) => images
-                .into_iter()
-                .map(|image| {
+            Ok(images) => {
+                let mut output = Vec::new();
+                let mut fallback_order = 0u32;
+                for image in images {
                     let filters = image.filters.unwrap_or_default();
                     let encoded_jpeg = if filters.iter().any(|filter| filter == "DCTDecode")
                         && image.content.len() <= MAX_EMBEDDED_JPEG_BYTES
@@ -174,16 +194,44 @@ where
                             MAX_EMBEDDED_JPEG_BYTES / (1024 * 1024)
                         ));
                     }
-                    PdfImageInfo {
-                        width: image.width,
-                        height: image.height,
-                        color_space: image.color_space,
-                        bits_per_component: image.bits_per_component,
-                        filters,
-                        encoded_jpeg,
+                    let object_id = image.id;
+                    let mut placements = image_invocations.get(&object_id).cloned().unwrap_or_default();
+                    if placements.is_empty() {
+                        // Retain one conservative inline instance when this image
+                        // could not be resolved in the page content stream.
+                        placements.push((u32::MAX - fallback_order, None));
+                        fallback_order = fallback_order.saturating_add(1);
                     }
-                })
-                .collect::<Vec<_>>(),
+                    let mut first_instance = true;
+                    for (reading_order, placement) in placements {
+                        let placement_pdf_points = placement;
+                        let placement_supported = placement_pdf_points.is_some();
+                        if !first_instance {
+                            page_warnings.push(format!(
+                                "PDF image XObject {:?} is reused on page {page_number}; an additional invocation is retained as a separate image instance.",
+                                object_id
+                            ));
+                        }
+                        output.push(PdfImageInfo {
+                            width: image.width,
+                            height: image.height,
+                            color_space: image.color_space.clone(),
+                            bits_per_component: image.bits_per_component,
+                            filters: filters.clone(),
+                            object_id: Some(object_id),
+                            placement_pdf_points,
+                            placement_supported,
+                            // Keep the JPEG payload once per source XObject. Later
+                            // invocations refer to the same object ID and reuse its
+                            // relationship during DOCX package generation.
+                            encoded_jpeg: if first_instance { encoded_jpeg.clone() } else { None },
+                            reading_order,
+                        });
+                        first_instance = false;
+                    }
+                }
+                output
+            }
             Err(error) => {
                 page_warnings.push(format!(
                     "Image inspection failed on page {page_number}: {error}"
@@ -191,8 +239,9 @@ where
                 Vec::new()
             }
         };
+        let mut images = images;
+        images.sort_by_key(|image| image.reading_order);
 
-        let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
         let positioned_text = if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
             && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
         {
@@ -272,6 +321,175 @@ where
         pages: page_summaries,
         warnings: document_warnings,
     })
+}
+
+
+/// Resolves image XObject invocations from the page content stream. The
+/// resulting rectangles are conservative axis-aligned bounds in PDF points.
+/// Rotated, sheared, malformed or unresolved invocations are omitted so the
+/// DOCX writer can retain its documented fallback instead of guessing.
+/// Returns each image XObject's ordered invocation rectangles. A missing
+/// rectangle is preserved as an explicit inline-fallback instance rather than
+/// dropping a repeated placement or pretending its coordinates are known.
+fn inspect_image_invocations(
+    document: &Document,
+    page_id: ObjectId,
+    rotation_degrees: Option<i64>,
+    warnings: &mut Vec<String>,
+) -> HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>> {
+    if rotation_degrees.unwrap_or(0).rem_euclid(360) != 0 {
+        warnings.push("Exact image placement is deferred for rotated PDF pages; image invocations use the inline fallback.".into());
+        return HashMap::new();
+    }
+    use lopdf::content::Content;
+
+    let mut xobjects: HashMap<Vec<u8>, ObjectId> = HashMap::new();
+    match document.get_page_resources(page_id) {
+        Ok((direct, referenced)) => {
+            if let Some(resources) = direct {
+                collect_page_xobjects(document, resources, &mut xobjects);
+            } else if let Some(resource_id) = referenced.first() {
+                if let Ok(resources) = document.get_dictionary(*resource_id) {
+                    collect_page_xobjects(document, resources, &mut xobjects);
+                }
+            }
+        }
+        Err(error) => warnings.push(format!(
+            "Image placement resources could not be resolved: {error}"
+        )),
+    }
+
+    let content_bytes = match document.get_page_content_with_limit(
+        page_id,
+        MAX_PAGE_DECOMPRESSED_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warnings.push(format!(
+                "Image placement content could not be decoded within the page limit: {error}"
+            ));
+            return HashMap::new();
+        }
+    };
+    let content = match Content::decode(&content_bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            warnings.push(format!(
+                "Image placement operators could not be decoded: {error}"
+            ));
+            return HashMap::new();
+        }
+    };
+
+    let mut result: HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>> = HashMap::new();
+    let mut next_reading_order = 0u32;
+    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut stack = Vec::new();
+    for operation in content.operations {
+        match operation.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(saved) = stack.pop() {
+                    ctm = saved;
+                } else {
+                    warnings.push("Unbalanced PDF graphics-state restore encountered while reading image placement.".into());
+                }
+            }
+            "cm" if operation.operands.len() == 6 => {
+                let values = operation.operands.iter()
+                    .map(lopdf::Object::as_float_f64)
+                    .collect::<lopdf::Result<Vec<_>>>();
+                match values {
+                    Ok(v) if v.iter().all(|value| value.is_finite()) => {
+                        let next = [v[0], v[1], v[2], v[3], v[4], v[5]];
+                        ctm = multiply_pdf_matrices(ctm, next);
+                    }
+                    _ => {
+                        ctm = [f64::NAN; 6];
+                        warnings.push("A malformed PDF cm transform prevented exact image placement.".into());
+                    }
+                }
+            }
+            "cm" => {
+                ctm = [f64::NAN; 6];
+                warnings.push("A PDF cm operator with an invalid operand count prevented exact image placement.".into());
+            }
+            "Do" if operation.operands.len() == 1 => {
+                let Ok(name) = operation.operands[0].as_name() else { continue };
+                let Some(object_id) = xobjects.get(name).copied() else { continue };
+                result.entry(object_id).or_default().push((next_reading_order, transform_unit_square(ctm)));
+                next_reading_order = next_reading_order.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        warnings.push("Unbalanced PDF graphics-state save encountered while reading image placement.".into());
+    }
+    result
+}
+
+fn collect_page_xobjects(
+    document: &Document,
+    resources: &lopdf::Dictionary,
+    output: &mut HashMap<Vec<u8>, ObjectId>,
+) {
+    let Ok(xobjects) = resources.get(b"XObject") else { return };
+    let xobjects = match xobjects {
+        Object::Dictionary(dictionary) => Some(dictionary),
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        _ => None,
+    };
+    let Some(xobjects) = xobjects else { return };
+    for (name, value) in xobjects.iter() {
+        if let Ok(id) = value.as_reference() {
+            if document.get_object(id)
+                .and_then(Object::as_stream)
+                .and_then(|stream| stream.dict.get(b"Subtype"))
+                .and_then(Object::as_name)
+                .is_ok_and(|subtype| subtype == b"Image")
+            {
+                output.insert(name.clone(), id);
+            }
+        }
+    }
+}
+
+/// Concatenates PDF affine matrices using the PDF content-stream convention.
+fn multiply_pdf_matrices(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
+    [
+        left[0] * right[0] + left[2] * right[1],
+        left[1] * right[0] + left[3] * right[1],
+        left[0] * right[2] + left[2] * right[3],
+        left[1] * right[2] + left[3] * right[3],
+        left[0] * right[4] + left[2] * right[5] + left[4],
+        left[1] * right[4] + left[3] * right[5] + left[5],
+    ]
+}
+
+fn transform_unit_square(matrix: [f64; 6]) -> Option<[f64; 4]> {
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    // Word's page-relative anchor currently represents axis-aligned images.
+    // Do not claim exact placement for rotation or shear.
+    if matrix[1].abs() > 0.001 || matrix[2].abs() > 0.001
+        || matrix[0] <= 0.0 || matrix[3] <= 0.0
+    {
+        return None;
+    }
+    let x1 = matrix[4];
+    let y1 = matrix[5];
+    let x2 = matrix[0] + matrix[4];
+    let y2 = matrix[3] + matrix[5];
+    let left = x1.min(x2);
+    let bottom = y1.min(y2);
+    let right = x1.max(x2);
+    let top = y1.max(y2);
+    if right - left <= 0.0 || top - bottom <= 0.0 {
+        return None;
+    }
+    Some([left, bottom, right, top])
 }
 
 fn classify_page(text: Option<&str>, image_count: usize) -> PageContentKind {
@@ -590,6 +808,7 @@ mod tests {
             assert_eq!(page.images[0].width, 2);
             assert_eq!(page.images[0].height, 2);
             assert_eq!(page.images[0].encoded_jpeg.as_deref(), Some(&[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9][..]));
+            assert!(!page.images[0].placement_supported, "rotated pages must use the safe fallback");
             Ok(())
         }).unwrap();
 
@@ -654,6 +873,95 @@ mod tests {
 
         assert!(captured.unwrap_or_default().contains("Hello PDF"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_page_relative_image_placement_for_supported_transform() {
+        let path = temporary_pdf("image-placement");
+        build_test_pdf(&path, false, true, 0);
+
+        let summary = inspect_pdf(&path, |page| {
+            assert_eq!(page.images.len(), 1);
+            assert!(page.images[0].placement_supported);
+            assert_eq!(page.images[0].placement_pdf_points, Some([10.0, 10.0, 20.0, 20.0]));
+            Ok(())
+        }).unwrap();
+
+        assert!(summary.pages[0].warnings.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn records_repeated_image_xobject_invocations_in_content_order() {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 3,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        }, vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]));
+        let resources = dictionary! {
+            "XObject" => dictionary! { "Im1" => image_id },
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 10.into(), 20.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![20.into(), 0.into(), 0.into(), 20.into(), 40.into(), 50.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+
+        let mut warnings = Vec::new();
+        let placements = inspect_image_invocations(&document, page_id, Some(0), &mut warnings);
+        assert_eq!(
+            placements.get(&image_id),
+            Some(&vec![
+                (0, Some([10.0, 20.0, 20.0, 30.0])),
+                (1, Some([40.0, 50.0, 60.0, 70.0])),
+            ])
+        );
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn image_transform_rejects_rotation_and_shear() {
+        assert_eq!(
+            transform_unit_square([0.0, 1.0, -1.0, 0.0, 50.0, 60.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([1.0, 0.25, 0.0, 1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([-10.0, 0.0, 0.0, 20.0, 5.0, 7.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([10.0, 0.0, 0.0, 20.0, 5.0, 7.0]),
+            Some([5.0, 7.0, 15.0, 27.0])
+        );
     }
 
 }

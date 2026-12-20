@@ -22,13 +22,13 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The initial Tesseract adapter detects an existing executable via TESSERACT_EXE, common Windows install folders or PATH; it reports installed language packs and can call Tesseract on a supplied raster image, returning text and word coordinates/confidence from TSV.
 - The PDFium renderer binds to an explicitly selected native DLL at runtime and does not download or install the native library. It opens a PDF once, rasterizes selected pages in PDF order to a single temporary PNG at a time, and removes each PNG after the callback returns.
 - The OCR pipeline selects image-based candidate, mixed, no-extractable-text and uncertain pages from the PDF inspection summary, renders only those pages, and passes their raster images to Tesseract. Digital-text-only pages are skipped.
-- The page-oriented document-layout model contains text spans/styles, origin, image inventory, table/cell and column structures, page geometry, raster OCR bounds and reading-order fields. Unknown formatting/positions remain unset rather than guessed.
+- The page-oriented document-layout model contains text spans/styles, origin, image inventory, table/cell and column structures, page geometry, raster OCR bounds and reading-order fields. Each supported page image `Do` invocation becomes a separate instance with its own bounds and reading-order index. Unknown formatting/positions remain unset rather than guessed.
 - The page-layout pipeline writes one JSON page model at a time into a temporary disk-backed workspace, then reloads one page at a time when OCR is merged. The workspace is removed when the store is dropped.
 - The resilient OCR pipeline records a visible warning placeholder on pages where individual rendering or recognition fails and continues with later pages. Missing language models and invalid language configuration still return a configuration error for user action.
 - The Settings window supports local selection of PDFium, Tesseract, LibreOffice and output directory. Settings contain paths/preferences only; they do not contain archive passwords.
 - The sentence splitter preserves existing TextStyle spans while splitting on likely sentence-ending full stops. It avoids selected decimals, versions, common abbreviations, initials, URLs/filenames and ellipses.
 - Color_Table has a streaming OOXML/DOCX writer that writes one sentence row at a time into the Word document ZIP part while loading only one source page model at a time.
-- Color_Source has a streaming OOXML/DOCX writer that emits editable paragraphs, supported character formatting, populated modelled tables and one Word section per source PDF page, using page size and rotation where known.
+- Color_Source has a streaming OOXML/DOCX writer that emits editable paragraphs, supported character formatting, populated modelled tables and one Word section per source PDF page, using page size and rotation where known. Supported repeated placements of one image XObject become separate page-relative Word drawings while sharing a single embedded JPEG package part.
 - The writer creates the minimum OOXML package parts directly through the ZIP writer, validates the resulting package and moves the temporary package to the requested output path only after completion. Existing outputs are not overwritten.
 
 ## Not implemented or not yet production-ready
@@ -40,7 +40,7 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 - The current first-pass lopdf text extraction does not provide glyph coordinates, per-character fonts/colours or accurate paragraph and column geometry.
 - OCR text and PDF text do not yet have a validated natural reading-order interleaving algorithm. The current duplicate check is conservative normalized-line matching, not glyph-position matching.
 - OCR word coordinates remain in raster-pixel space. A tested mapping back to PDF points, including rotated pages, is still required.
-- Embedded image XObject metadata is inventoried, but image bytes are not yet extracted and placed in the Word document.
+- Nested Form XObject image placement, rotated/sheared/mirrored image transforms, and non-JPEG image decoding are not implemented. Simple axis-aligned image invocations from page resources are supported; unsupported cases retain a conservative inline fallback when JPEG bytes are available.
 - TableElement structures can be exported if populated, but raw-PDF table detection and full merged-cell/border/width/height reconstruction are not implemented.
 - Multi-column reading order, vector graphics/text, headers/footers, logos, backgrounds, watermarks, page decorations and high-fidelity visual positioning are not implemented.
 - Automatic page-level language detection and the UI permission flow for installing missing OCR language packs are not implemented. No resources are downloaded or installed automatically.

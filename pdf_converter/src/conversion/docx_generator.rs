@@ -52,6 +52,8 @@ pub struct DocxGenerationReport {
     pub sentence_row_count: usize,
     pub image_assets_embedded: usize,
     pub image_assets_not_embedded: usize,
+    pub image_assets_positioned: usize,
+    pub image_assets_inline_fallback: usize,
     pub merged_table_cells_not_reconstructed: usize,
     pub invalid_xml_characters_replaced: usize,
     pub warning_count: usize,
@@ -151,6 +153,8 @@ pub fn generate_word_conversion_docx(
         writer.write_all(DOCUMENT_XML_START)?;
         let page_numbers = store.page_numbers();
         let mut embedded_images: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut image_relationships: BTreeMap<(u32, u16), String> = BTreeMap::new();
+        let mut next_drawing_id = 1u64;
 
         for (page_index, page_number) in page_numbers.iter().enumerate() {
             let page = store.load_page(*page_number)?;
@@ -189,11 +193,47 @@ pub fn generate_word_conversion_docx(
             }
 
             for image in &page.images {
-                if let Some(bytes) = image.encoded_jpeg.as_ref() {
+                let existing_relationship = image.pdf_object_id
+                    .and_then(|object_id| image_relationships.get(&object_id).cloned());
+                let relationship_id = if let Some(existing) = existing_relationship {
+                    Some(existing)
+                } else if let Some(bytes) = image.encoded_jpeg.as_ref() {
                     let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
-                    write_inline_jpeg(writer, &relationship_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
-                    embedded_images.push((relationship_id, bytes.clone()));
+                    embedded_images.push((relationship_id.clone(), bytes.clone()));
                     report.image_assets_embedded += 1;
+                    if let Some(object_id) = image.pdf_object_id {
+                        image_relationships.insert(object_id, relationship_id.clone());
+                    }
+                    Some(relationship_id)
+                } else {
+                    None
+                };
+
+                if let Some(relationship_id) = relationship_id {
+                    let bounds = image.bounds.filter(|bounds| {
+                        image.placement_supported
+                            && bounds.coordinate_space == crate::engine::document_model::CoordinateSpace::PdfPoints
+                            && bounds.x.is_finite() && bounds.y.is_finite()
+                            && bounds.width.is_finite() && bounds.height.is_finite()
+                            && bounds.width > 0.0 && bounds.height > 0.0
+                    });
+                    let drawing_id = next_drawing_id;
+                    next_drawing_id = next_drawing_id.saturating_add(1);
+                    if let (Some(bounds), Some(left), Some(top)) = (bounds, page_left, page_top) {
+                        write_anchored_jpeg(
+                            writer, &relationship_id, drawing_id,
+                            bounds.x - left,
+                            top - (bounds.y + bounds.height),
+                            bounds.width, bounds.height,
+                        )?;
+                        report.image_assets_positioned += 1;
+                    } else {
+                        write_inline_jpeg(writer, &relationship_id, drawing_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
+                        report.image_assets_inline_fallback += 1;
+                        if !image.placement_supported {
+                            report.warning_count += 1;
+                        }
+                    }
                 } else {
                     report.image_assets_not_embedded += 1;
                 }
@@ -245,12 +285,38 @@ pub fn generate_word_conversion_docx(
 }
 
 
-fn write_inline_jpeg<W: Write>(writer: &mut W, relationship_id: &str, width_px: u32, height_px: u32) -> Result<()> {
-    // Inline sizing preserves aspect ratio from the source pixel dimensions.
-    // Placement remains conservative: PDF Do/CTM placement is not yet mapped.
+fn write_inline_jpeg<W: Write>(writer: &mut W, relationship_id: &str, image_id: u64, width_px: u32, height_px: u32) -> Result<()> {
+    // Fallback for images whose PDF transform cannot be represented safely.
     let cx = u64::from(width_px.max(1)).saturating_mul(9525).min(5_486_400);
     let cy = u64::from(height_px.max(1)).saturating_mul(9525).min(7_315_200);
-    write!(writer, r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Embedded PDF image"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="Embedded PDF image"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#)?;
+    write!(writer, r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{image_id}" name="Embedded PDF image {image_id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{image_id}" name="Embedded PDF image {image_id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#)?;
+    Ok(())
+}
+
+/// Writes a floating image at its page-relative PDF position. PDF points are
+/// converted to EMUs (12,700 EMUs per point) without raster resampling. Images
+/// are placed behind editable text because the current model does not retain
+/// the original cross-type paint order.
+fn write_anchored_jpeg<W: Write>(
+    writer: &mut W,
+    relationship_id: &str,
+    image_id: u64,
+    x_points: f64,
+    top_points: f64,
+    width_points: f64,
+    height_points: f64,
+) -> Result<()> {
+    if [x_points, top_points, width_points, height_points].iter().any(|v| !v.is_finite())
+        || width_points <= 0.0 || height_points <= 0.0
+    {
+        return Err(anyhow!("The PDF image placement rectangle is invalid."));
+    }
+    const EMU_PER_POINT: f64 = 12_700.0;
+    let x = (x_points.max(0.0) * EMU_PER_POINT).round().clamp(0.0, 9_000_000_000.0) as u64;
+    let y = (top_points.max(0.0) * EMU_PER_POINT).round().clamp(0.0, 9_000_000_000.0) as u64;
+    let cx = (width_points * EMU_PER_POINT).round().clamp(1.0, 9_000_000_000.0) as u64;
+    let cy = (height_points * EMU_PER_POINT).round().clamp(1.0, 9_000_000_000.0) as u64;
+    write!(writer, r#"<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{image_id}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{x}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{y}</wp:posOffset></wp:positionV><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{image_id}" name="PDF image {image_id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{image_id}" name="image{image_id}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#)?;
     Ok(())
 }
 
@@ -925,6 +991,10 @@ mod tests {
                 Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 10.into(), 20.into()]),
                 Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
                 Operation::new("Q", vec![]),
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 40.into(), 50.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
             ],
         }.encode().unwrap()));
         let page_id = document.add_object(dictionary! {
@@ -944,6 +1014,8 @@ mod tests {
         let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
         assert_eq!(report.image_assets_embedded, 1);
         assert_eq!(report.image_assets_not_embedded, 0);
+        assert_eq!(report.image_assets_positioned, 2);
+        assert_eq!(report.image_assets_inline_fallback, 0);
 
         let file = File::open(&output).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
@@ -956,6 +1028,15 @@ mod tests {
         let mut xml = String::new();
         archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
         assert!(xml.contains(r#"r:embed="rIdImage1""#));
+        assert_eq!(xml.matches("<wp:anchor").count(), 2);
+        assert_eq!(xml.matches("r:embed=\"rIdImage1\"").count(), 2);
+        assert!(xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>127000</wp:posOffset>"));
+        // First invocation: (792 - (20 + 3)) * 12,700 EMUs from page top.
+        assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9766300</wp:posOffset>"));
+        // Second invocation is a separate drawing with its own page-relative origin.
+        assert!(xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>508000</wp:posOffset>"));
+        assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9385300</wp:posOffset>"));
+        assert_eq!(archive.file_names().filter(|name| name.starts_with("word/media/")).count(), 1);
 
         std::fs::remove_file(pdf_path).unwrap();
         std::fs::remove_file(output).unwrap();
