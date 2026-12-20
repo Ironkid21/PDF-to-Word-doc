@@ -273,7 +273,7 @@ pub fn extract_positioned_text(
                 in_text_object = true;
             }
             "ET" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 in_text_object = false;
             }
             "Tf" => {
@@ -306,7 +306,7 @@ pub fn extract_positioned_text(
                 if !state.horizontal_baseline() && !current_text.is_empty() {
                     return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
                 }
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 state.matrix = matrix;
             }
             "Td" | "TD" => {
@@ -314,11 +314,11 @@ pub fn extract_positioned_text(
                     .ok_or_else(|| anyhow!("PDF Td/TD operator has invalid operands"))?;
                 if operation.operator == "TD" { state.leading = -ty; }
                 state.translate(tx, ty);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
             }
             "T*" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
             }
             "Tj" | "TJ" => {
                 let encoding = active_encoding
@@ -333,15 +333,15 @@ pub fn extract_positioned_text(
             }
             "'" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF quote operator has no active font encoding"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, &operation.operands)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
             }
             "\"" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF double-quote operator has no active font encoding"))?;
                 let string = operation.operands.get(2)
@@ -392,7 +392,7 @@ pub fn extract_positioned_text(
             _ => {}
         }
     }
-    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
     Ok(lines)
 }
 
