@@ -320,9 +320,8 @@ fn inspect_image_placements(
         Ok((direct, referenced)) => {
             if let Some(resources) = direct {
                 collect_page_xobjects(document, resources, &mut xobjects);
-            }
-            for resource_id in referenced {
-                if let Ok(resources) = document.get_dictionary(resource_id) {
+            } else if let Some(resource_id) = referenced.first() {
+                if let Ok(resources) = document.get_dictionary(*resource_id) {
                     collect_page_xobjects(document, resources, &mut xobjects);
                 }
             }
