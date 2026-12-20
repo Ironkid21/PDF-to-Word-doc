@@ -25,7 +25,7 @@ Implemented foundation and engine components:
 - Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
 - Resilient page-level OCR/render failure handling, including a visible placeholder and continuation with later pages.
 - Settings window for selecting existing PDFium, Tesseract and LibreOffice executables, viewing detected OCR language packs, setting fallback OCR language codes and changing the output directory. Settings store local paths/preferences, not passwords.
-- Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree.
+- Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree. Unique embedded JPEG payloads are staged in a temporary disk-backed spool and copied into the ZIP as streams, avoiding retention of all document image bytes in RAM.
   - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
   - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting, modelled tables and supported embedded JPEG images. Simple axis-aligned image `Do`/`cm` placements are mapped to page-relative Word anchors, including repeated invocations of the same XObject. Repeated instances reuse one embedded JPEG media part; unsupported transforms retain an inline fallback. Page models are loaded one at a time.
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
@@ -76,7 +76,7 @@ cargo build --release
 
 ## Notes
 
-Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table still materializes the current page's spans and sentence list while segmenting that page, so unusually dense single pages can temporarily use more memory than ordinary pages. Exact visual reproduction is not guaranteed: the current PDF extraction stage does not provide all glyph coordinates, font runs, image encodings or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
+Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table writes sentence rows incrementally instead of retaining the full sentence collection, but its current-page styled text and character scan remain in memory; unusually dense single pages can still use more memory than ordinary pages. Color_Source disk-spools unique JPEG payloads and streams them into the package, rather than keeping every image byte array resident until ZIP completion. Exact visual reproduction is not guaranteed: the current PDF extraction stage does not provide all glyph coordinates, font runs, image encodings or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
 
 ## Project decisions
 

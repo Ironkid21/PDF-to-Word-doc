@@ -37,6 +37,9 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A14 | Cancel a queued job and restart the app | Cancellation/history state is accurate; current limitations around in-progress operations are documented. | Not run |
 | A15 | Multilingual OCR with multiple selected language models | Unicode scripts are recorded; sufficiently long, reliable lines are labelled only when the inferred language belongs to the selected OCR model set. Short or ambiguous lines remain unlabelled. | Automated script/language regression coverage; real-document check pending |
 | A16 | OCR paragraph reconstruction | Nearby lines with aligned geometry are grouped into editable paragraphs; large vertical gaps remain separate paragraphs. | Automated synthetic layout coverage; visual check pending |
+| A17 | Dense PDF with repeated and unique JPEG images | DOCX generation embeds each unique JPEG media asset once, preserves each supported image invocation as a separate drawing, and spools image payloads to disk instead of retaining all image bytes in RAM. | Automated package/placement regression; 8 GB memory check pending |
+| A18 | Genuine legacy DOC export | With an existing compatible LibreOffice installation, export creates a binary Word 97–2003 file, does not overwrite existing output, and the resulting document opens and round-trips in Word/LibreOffice. | Automated exporter/header checks; real Windows round-trip pending |
+| A19 | Dense single-page text and image output | Color_Table emits sentence rows incrementally; Color_Source spools unique JPEG payloads to disk. Peak memory remains bounded by the current page and its styled-character scan rather than all document pages and image bytes. | Automated streaming-path coverage; 8 GB memory profile pending |
 
 ## Visual review criteria
 

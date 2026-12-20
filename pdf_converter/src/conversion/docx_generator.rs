@@ -15,11 +15,11 @@ use crate::engine::{
 use anyhow::{anyhow, Context, Result};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::Write,
-    path::Path,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use zip::{
     write::SimpleFileOptions,
     CompressionMethod, ZipArchive, ZipWriter,
@@ -96,15 +96,13 @@ pub fn generate_bilingual_table_docx(
             report.warning_count += page.warnings.len();
 
             let page_spans = page_spans_for_sentence_table(&page);
-            let sentences =
-                super::sentence_splitter::split_styled_spans_into_sentences(&page_spans);
-
-            for sentence in &sentences {
-                write_table_row(writer, sentence, &mut report)?;
+            super::sentence_splitter::for_each_styled_sentence(&page_spans, |sentence| {
+                write_table_row(writer, &sentence, &mut report)?;
                 report.sentence_row_count += 1;
                 report.paragraph_count += 1;
                 any_sentence = true;
-            }
+                Ok::<(), anyhow::Error>(())
+            })?;
             Ok(())
         })?;
 
@@ -152,7 +150,11 @@ pub fn generate_word_conversion_docx(
     write_streaming_package(output_path, |writer| {
         writer.write_all(DOCUMENT_XML_START)?;
         let page_numbers = store.page_numbers();
-        let mut embedded_images: Vec<(String, Vec<u8>)> = Vec::new();
+        // Keep unique image payloads on disk while the document XML is written.
+        // A dense PDF can contain hundreds of large images; retaining every JPEG
+        // Vec until the ZIP is finished would defeat page-at-a-time processing.
+        let image_workspace = TempDir::new().context("Could not create temporary image spool")?;
+        let mut embedded_images: Vec<(String, PathBuf)> = Vec::new();
         let mut image_relationships: BTreeMap<(u32, u16), String> = BTreeMap::new();
         let mut next_drawing_id = 1u64;
 
@@ -237,7 +239,9 @@ pub fn generate_word_conversion_docx(
                     Some(existing)
                 } else if let Some(bytes) = image.encoded_jpeg.as_ref() {
                     let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
-                    embedded_images.push((relationship_id.clone(), bytes.clone()));
+                    let image_path = image_workspace.path().join(format!("image{}.jpg", embedded_images.len() + 1));
+                    fs::write(&image_path, bytes).with_context(|| format!("Could not spool embedded PDF image to '{}'", image_path.display()))?;
+                    embedded_images.push((relationship_id.clone(), image_path));
                     report.image_assets_embedded += 1;
                     if let Some(object_id) = image.pdf_object_id {
                         image_relationships.insert(object_id, relationship_id.clone());
@@ -305,14 +309,15 @@ pub fn generate_word_conversion_docx(
         if !embedded_images.is_empty() {
             writer.start_file("word/_rels/document.xml.rels", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
             writer.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)?;
-            for (index, (relationship_id, _)) in embedded_images.iter().enumerate() {
+            for (index, (relationship_id, _image_path)) in embedded_images.iter().enumerate() {
                 let filename = format!("image{}.jpg", index + 1);
                 write!(writer, r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#)?;
             }
             writer.write_all(b"</Relationships>")?;
-            for (index, (_, bytes)) in embedded_images.iter().enumerate() {
+            for (index, (_relationship_id, image_path)) in embedded_images.iter().enumerate() {
                 writer.start_file(format!("word/media/image{}.jpg", index + 1), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
-                writer.write_all(bytes)?;
+                let mut image_file = File::open(image_path).with_context(|| format!("Could not reopen spooled PDF image '{}'", image_path.display()))?;
+                io::copy(&mut image_file, writer).with_context(|| format!("Could not stream PDF image '{}' into the DOCX package", image_path.display()))?;
             }
         }
         Ok(())
@@ -404,6 +409,9 @@ where
 
     let temporary = zip.finish()
         .context("Could not finish the streaming DOCX package")?;
+    // Validate the complete temporary package before publishing it. If ZIP
+    // integrity or required OOXML parts fail, the destination remains absent.
+    validate_docx_package(temporary.path())?;
     temporary
         .persist_noclobber(output_path)
         .map_err(|error| {
@@ -1013,6 +1021,16 @@ pub fn validate_docx_package(path: &Path) -> Result<()> {
             .with_context(|| format!("The generated Word package is missing '{required}'"))?;
     }
 
+    // Read every ZIP member through the decoder to verify its CRC and stream
+    // integrity without materializing media parts or document XML in memory.
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .with_context(|| format!("Could not read Word package entry {index}"))?;
+        io::copy(&mut entry, &mut io::sink())
+            .with_context(|| format!("Word package entry '{}' failed integrity validation", entry.name()))?;
+    }
+
     Ok(())
 }
 
@@ -1101,6 +1119,29 @@ mod tests {
             .read_to_string(&mut xml)
             .unwrap();
         xml
+    }
+
+    #[test]
+    fn package_validation_rejects_a_corrupted_zip_member_before_output_is_published() {
+        let path = output_path("corrupt-package");
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("[Content_Types].xml", options).unwrap();
+        zip.write_all(b"<Types/>").unwrap();
+        zip.start_file("_rels/.rels", options).unwrap();
+        zip.write_all(b"<Relationships/>").unwrap();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(b"integrity-marker-document-content").unwrap();
+        zip.finish().unwrap();
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let marker = b"integrity-marker-document-content";
+        let offset = bytes.windows(marker.len()).position(|window| window == marker).unwrap();
+        bytes[offset] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(validate_docx_package(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
