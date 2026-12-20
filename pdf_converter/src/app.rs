@@ -258,7 +258,7 @@ impl PdfConverterApp {
         let (stop_tx, stop_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         thread::Builder::new().name("pdf-converter-lan-host".into()).spawn(move || {
-            let host = match crate::lan::LanHost::bind(("0.0.0.0", 0), std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PDF Converter Host".into()), pairing) {
+            let host = match crate::lan::LanHost::bind(("0.0.0.0", crate::lan::LAN_TCP_PORT), std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PDF Converter Host".into()), pairing) {
                 Ok(host) => host,
                 Err(error) => { let _ = event_tx.send(format!("Host startup failed: {error:#}")); return; }
             };
