@@ -21,6 +21,24 @@ struct StyledChar {
 /// independent PDF text blocks should insert an intentional separator span
 /// between blocks before calling this function.
 pub fn split_styled_spans_into_sentences(spans: &[TextSpan]) -> Vec<Vec<TextSpan>> {
+    let mut sentences = Vec::new();
+    for_each_styled_sentence(spans, |sentence| {
+        sentences.push(sentence);
+        Ok::<(), std::convert::Infallible>(())
+    }).expect("infallible sentence collector");
+    sentences
+}
+
+/// Segments styled text and delivers one sentence at a time.
+///
+/// The character scan remains page-scoped so abbreviations and decimal/version
+/// checks retain their existing look-ahead behaviour, but completed sentence
+/// span vectors are released immediately after the callback. DOCX generation
+/// can therefore write rows without retaining every sentence in a dense page.
+pub fn for_each_styled_sentence<F, E>(spans: &[TextSpan], mut on_sentence: F) -> Result<(), E>
+where
+    F: FnMut(Vec<TextSpan>) -> Result<(), E>,
+{
     let characters = spans
         .iter()
         .flat_map(|span| {
@@ -32,23 +50,18 @@ pub fn split_styled_spans_into_sentences(spans: &[TextSpan]) -> Vec<Vec<TextSpan
         .collect::<Vec<_>>();
 
     if characters.is_empty() {
-        return Vec::new();
+        return Ok(());
     }
 
-    let mut sentences = Vec::new();
     let mut sentence_start = 0usize;
-
     for index in 0..characters.len() {
-        if characters[index].character != '.' {
-            continue;
-        }
-        if !is_sentence_full_stop(&characters, index) {
+        if characters[index].character != '.' || !is_sentence_full_stop(&characters, index) {
             continue;
         }
 
         let sentence = build_spans(&characters[sentence_start..=index]);
         if !spans_are_whitespace_only(&sentence) {
-            sentences.push(sentence);
+            on_sentence(sentence)?;
         }
         sentence_start = index + 1;
 
@@ -64,11 +77,11 @@ pub fn split_styled_spans_into_sentences(spans: &[TextSpan]) -> Vec<Vec<TextSpan
     if sentence_start < characters.len() {
         let remainder = build_spans(&characters[sentence_start..]);
         if !spans_are_whitespace_only(&remainder) {
-            sentences.push(remainder);
+            on_sentence(remainder)?;
         }
     }
 
-    sentences
+    Ok(())
 }
 
 fn is_sentence_full_stop(characters: &[StyledChar], index: usize) -> bool {
