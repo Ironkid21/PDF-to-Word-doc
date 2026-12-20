@@ -264,7 +264,10 @@ impl PdfConverterApp {
             };
             let _ = event_tx.send(format!("LAN host active on TCP port {}. Share the pairing code with your client.", host.advertisement().port));
             loop {
-                if stop_rx.try_recv().is_ok() { break; }
+                match stop_rx.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
                 match host.accept_request(Duration::from_millis(500)) {
                     Ok(crate::lan::LanRequest::Job(job)) => {
                         let id = job.manifest.job_id.clone();
