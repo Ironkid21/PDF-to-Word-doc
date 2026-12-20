@@ -26,7 +26,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const LAN_PROTOCOL_VERSION: u16 = 1;
 pub const LAN_DISCOVERY_PORT: u16 = 39_210;
-pub const MAX_LAN_FILES: usize = 30;
+pub const LAN_TCP_PORT: u16 = 39_211;
+/// A folder or ZIP counts as one UI submission; it may expand into many PDFs.
+pub const MAX_LAN_FILES: usize = 1_000;
 pub const MAX_LAN_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_LAN_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DISCOVERY_REQUEST: &[u8] = b"PDFCONVERTER_DISCOVER_V1";
