@@ -35,7 +35,7 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A12 | 30-file submission / ZIP input / duplicate PDFs | Intake limits, ZIP-as-one-item handling and duplicate detection behave as specified. | Not run |
 | A13 | Long PDF on an 8 GB Windows machine | Page-at-a-time processing remains usable without unbounded memory growth. | Not run |
 | A14 | Cancel a queued job and restart the app | Cancellation/history state is accurate; current limitations around in-progress operations are documented. | Not run |
-| A15 | Multilingual OCR containing multiple writing systems | Detected writing systems are recorded without assigning an unsupported language label to mixed-language output. | Automated Unicode-script coverage; real-document check pending |
+| A15 | Multilingual OCR with multiple selected language models | Unicode scripts are recorded; sufficiently long, reliable lines are labelled only when the inferred language belongs to the selected OCR model set. Short or ambiguous lines remain unlabelled. | Automated script/language regression coverage; real-document check pending |
 | A16 | OCR paragraph reconstruction | Nearby lines with aligned geometry are grouped into editable paragraphs; large vertical gaps remain separate paragraphs. | Automated synthetic layout coverage; visual check pending |
 
 ## Visual review criteria
