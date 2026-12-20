@@ -686,7 +686,86 @@ pub fn process_received_job(
     if outputs.is_empty() {
         return Err(anyhow!("The host completed the LAN job without producing any output files"));
     }
-    persist_results(&job_id, &outputs)
+    let manifest = persist_results(&job_id, &outputs)?;
+    // Results are already durable before transmission begins. If this socket
+    // has dropped, the client can reconnect and request the same job_id.
+    let root = lan_data_directory()?.join("results").join(&job_id);
+    write_json_frame(&mut received.stream, &LanResultReply {
+        ready: true,
+        message: "Conversion completed; results are ready".into(),
+        manifest: Some(manifest.clone()),
+    })?;
+    let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
+    for item in &manifest.files {
+        let mut file = File::open(root.join(&item.file_name))?;
+        let mut remaining = item.byte_length;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..wanted])?;
+            if read == 0 { return Err(anyhow!("A retained LAN result ended unexpectedly")); }
+            received.stream.write_all(&buffer[..read])?;
+            remaining -= read as u64;
+        }
+    }
+    Ok(manifest)
+}
+
+/// Uploads a job and waits on the same connection for the host's converted
+/// outputs. If the connection drops, the host still retains results by job ID.
+pub fn submit_job_and_receive_results(
+    address: impl ToSocketAddrs,
+    pairing_code: &str,
+    job_id: impl Into<String>,
+    files: &[PathBuf],
+    methods: &[String],
+    destination: &Path,
+) -> Result<Vec<PathBuf>> {
+    let (manifest, mut stream) = upload_job_stream(address, pairing_code, job_id, files, methods)?;
+    let reply: LanResultReply = read_json_frame(&mut stream)
+        .context("Upload succeeded, but the client connection ended before results arrived. Reconnect with the job ID to retrieve them.")?;
+    if !reply.ready {
+        return Err(anyhow!("Host has not completed the conversion: {}", reply.message));
+    }
+    let result_manifest = reply.manifest.ok_or_else(|| anyhow!("Host returned no result manifest"))?;
+    if result_manifest.job_id != manifest.job_id
+        || result_manifest.protocol_version != LAN_PROTOCOL_VERSION
+        || result_manifest.files.is_empty()
+        || result_manifest.files.len() > MAX_LAN_FILES * 2 {
+        return Err(anyhow!("Host returned an invalid result manifest"));
+    }
+    std::fs::create_dir_all(destination)?;
+    let job_folder = destination.join(&manifest.job_id);
+    std::fs::create_dir_all(&job_folder)?;
+    let mut outputs = Vec::with_capacity(result_manifest.files.len());
+    let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
+    for item in &result_manifest.files {
+        if item.file_name.is_empty() || item.file_name.len() > 255
+            || item.file_name.chars().any(|character| matches!(character, '/' | '\\' | ':'))
+            || item.byte_length > MAX_LAN_FILE_BYTES
+            || item.sha256.len() != 64
+            || !item.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(anyhow!("Host returned unsafe result metadata"));
+        }
+        let path = job_folder.join(&item.file_name);
+        let mut output = File::create(&path)?;
+        let mut hasher = Sha256::new();
+        let mut remaining = item.byte_length;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            stream.read_exact(&mut buffer[..wanted])
+                .context("Client connection dropped while receiving converted files. Reconnect using the saved job ID.")?;
+            output.write_all(&buffer[..wanted])?;
+            hasher.update(&buffer[..wanted]);
+            remaining -= wanted as u64;
+        }
+        output.sync_all()?;
+        if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(&item.sha256) {
+            let _ = std::fs::remove_file(&path);
+            return Err(anyhow!("Downloaded result '{}' failed SHA-256 verification", item.file_name));
+        }
+        outputs.push(path);
+    }
+    Ok(outputs)
 }
 
 fn validate_job_id(job_id: &str) -> Result<()> {
