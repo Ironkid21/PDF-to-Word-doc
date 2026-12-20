@@ -593,7 +593,8 @@ mod tests {
 
     #[test]
     fn text_state_translation_respects_text_matrix() {
-        let mut state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 12.0, 40.0], ..TextState::default() };
+        let mut state = TextState::default();
+        state.set_text_matrix([1.0, 0.0, 0.0, 1.0, 12.0, 40.0]);
         state.translate_line(8.0, -5.0);
         assert_eq!(state.matrix[4], 20.0);
         assert_eq!(state.matrix[5], 35.0);
