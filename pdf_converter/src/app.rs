@@ -253,7 +253,7 @@ impl PdfConverterApp {
             self.lan_host_status = "Pairing code must contain at least 8 characters.".into();
             return;
         }
-        let pairing = self.lan_pairing_code.to_string();
+        let pairing = self.lan_pairing_code.as_str().to_owned();
         let settings = self.settings.clone();
         let (stop_tx, stop_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -321,47 +321,49 @@ impl PdfConverterApp {
     }
 
     fn poll_lan(&mut self) {
+        let mut host_messages = Vec::new();
         if let Some(events) = self.lan_host_events.as_ref() {
             loop {
                 match events.try_recv() {
-                    Ok(message) => {
-                        self.lan_host_status = message;
-                        if self.lan_host_status == "LAN host stopped." || self.lan_host_status.starts_with("Host startup failed:") {
-                            self.lan_host_running = false;
-                            self.lan_host_stop = None;
-                        }
-                    }
+                    Ok(message) => host_messages.push(message),
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
             }
         }
-        if let Some(result_rx) = self.lan_client_result.as_ref() {
-            match result_rx.try_recv() {
-                Ok(result) => {
-                    self.lan_client_result = None;
-                    match result {
-                        Ok(paths) => {
-                            self.output_paths = paths;
-                            self.worker_output_count = self.output_paths.len();
-                            self.worker_failure_count = 0;
-                            self.worker_progress = 1.0;
-                            self.status = format!("LAN conversion completed: {} output file(s) received.", self.output_paths.len());
-                            self.stage = Stage::Results;
-                        }
-                        Err(error) => {
-                            self.worker_failure_count = 1;
-                            self.status = format!("LAN job {}: {error}", self.job_id.as_deref().unwrap_or("unknown"));
-                            self.stage = Stage::Results;
-                        }
+        for message in host_messages {
+            self.lan_host_status = message;
+            if self.lan_host_status == "LAN host stopped." || self.lan_host_status.starts_with("Host startup failed:") {
+                self.lan_host_running = false;
+                self.lan_host_stop = None;
+            }
+        }
+
+        let client_result = self.lan_client_result.as_ref().map(|receiver| receiver.try_recv());
+        match client_result {
+            Some(Ok(result)) => {
+                self.lan_client_result = None;
+                match result {
+                    Ok(paths) => {
+                        self.output_paths = paths;
+                        self.worker_output_count = self.output_paths.len();
+                        self.worker_failure_count = 0;
+                        self.worker_progress = 1.0;
+                        self.status = format!("LAN conversion completed: {} output file(s) received.", self.output_paths.len());
+                        self.stage = Stage::Results;
+                    }
+                    Err(error) => {
+                        self.worker_failure_count = 1;
+                        self.status = format!("LAN job {}: {error}. The job ID is available for reconnect retrieval.", self.job_id.as_deref().unwrap_or("unknown"));
+                        self.stage = Stage::Results;
                     }
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.lan_client_result = None;
-                    self.status = "LAN client task stopped unexpectedly.".into();
-                    self.stage = Stage::Results;
-                }
             }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.lan_client_result = None;
+                self.status = "LAN client task stopped unexpectedly. Use the saved job ID to reconnect if the host completed the job.".into();
+                self.stage = Stage::Results;
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
     }
 
