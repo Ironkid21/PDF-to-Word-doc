@@ -1048,7 +1048,7 @@ fn block_text_covers_ocr_line(native: &str, ocr: &str) -> bool {
     if ocr_tokens.is_empty() {
         return false;
     }
-    let matched = ocr_tokens.iter().filter(|token| native_tokens.contains(**token)).count();
+    let matched = ocr_tokens.iter().filter(|token| native_tokens.contains(*token)).count();
     matched as f64 / ocr_tokens.len() as f64 >= 0.80
 }
 
