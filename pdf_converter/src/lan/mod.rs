@@ -631,6 +631,53 @@ pub fn download_results(
     Ok(outputs)
 }
 
+
+/// Runs one uploaded LAN job on the host's local conversion worker and
+/// retains every completed output before reporting success to the caller.
+/// The received workspace remains alive until the worker has finished.
+pub fn process_received_job(
+    received: ReceivedLanJob,
+    settings: crate::storage::settings::AppSettings,
+) -> Result<LanResultManifest> {
+    use crate::{
+        core::models::{ConversionMethod, JobItem},
+        worker::{WorkerEvent, WorkerHandle},
+    };
+    let methods = received.manifest.methods.iter().map(|method| match method.as_str() {
+        "Color_Table" => Ok(ConversionMethod::BilingualTable),
+        "Color_Source" => Ok(ConversionMethod::WordConversion),
+        _ => Err(anyhow!("Unsupported LAN conversion method")),
+    }).collect::<Result<Vec<_>>>()?;
+    let items = received.files.iter().zip(&received.manifest.files).map(|(path, metadata)| {
+        Ok(JobItem {
+            path: path.clone(),
+            display_name: metadata.file_name.clone(),
+            sha256: Some(metadata.sha256.clone()),
+            source_kind: "LAN".into(),
+            archive_path: None,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    let job_id = received.manifest.job_id.clone();
+    let worker = WorkerHandle::spawn_lan_host_job(job_id.clone(), items, methods, settings)?;
+    let mut outputs = Vec::new();
+    let mut finished = false;
+    while !finished {
+        match worker.try_recv() {
+            Ok(WorkerEvent::OutputCreated { output_path, .. }) => outputs.push(output_path),
+            Ok(WorkerEvent::Finished { .. }) => finished = true,
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(50)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(anyhow!("LAN conversion worker disconnected before completion"));
+            }
+        }
+    }
+    if outputs.is_empty() {
+        return Err(anyhow!("The host completed the LAN job without producing any output files"));
+    }
+    persist_results(&job_id, &outputs)
+}
+
 fn validate_job_id(job_id: &str) -> Result<()> {
     if job_id.is_empty() || job_id.len() > 128
         || !job_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
