@@ -46,7 +46,12 @@ pub struct OcrWordBox {
 pub struct OcrPageResult {
     pub text: String,
     pub words: Vec<OcrWordBox>,
+    /// Languages requested from Tesseract. This is not a per-word language
+    /// classification when more than one traineddata model was selected.
     pub languages: Vec<String>,
+    /// Unicode writing systems actually observed in recognized text. This is
+    /// script classification, not a claim that a specific language was found.
+    pub detected_scripts: Vec<String>,
     pub engine_version: String,
     pub warnings: Vec<String>,
 }
@@ -274,10 +279,12 @@ impl TesseractEngine {
         let tsv = String::from_utf8(stdout)?;
         let (text, words, warnings) = parse_tesseract_tsv(&tsv);
 
+        let detected_scripts = detect_scripts(&text);
         Ok(OcrPageResult {
             text,
             words,
             languages: requested_languages.to_vec(),
+            detected_scripts,
             engine_version: self.version.clone(),
             warnings,
         })
@@ -320,6 +327,39 @@ fn is_valid_language_code(language: &str) -> bool {
         && language
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Classifies writing systems from recognized Unicode letters without
+/// downloading language models or guessing a language within a shared script.
+fn detect_scripts(text: &str) -> Vec<String> {
+    let mut counts = BTreeMap::<&'static str, usize>::new();
+    for character in text.chars().filter(|character| character.is_alphabetic()) {
+        let code = character as u32;
+        let script = match code {
+            0x0041..=0x024F => Some("Latin"),
+            0x0370..=0x03FF => Some("Greek"),
+            0x0400..=0x052F => Some("Cyrillic"),
+            0x0590..=0x05FF => Some("Hebrew"),
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => Some("Arabic"),
+            0x0900..=0x097F => Some("Devanagari"),
+            0x0980..=0x09FF => Some("Bengali"),
+            0x0B80..=0x0BFF => Some("Tamil"),
+            0x0C00..=0x0C7F => Some("Telugu"),
+            0x0E00..=0x0E7F => Some("Thai"),
+            0x3040..=0x309F => Some("Hiragana"),
+            0x30A0..=0x30FF => Some("Katakana"),
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF => Some("Han"),
+            0xAC00..=0xD7AF => Some("Hangul"),
+            _ => None,
+        };
+        if let Some(script) = script {
+            *counts.entry(script).or_default() += 1;
+        }
+    }
+    counts.into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(script, _)| script.to_string())
+        .collect()
 }
 
 fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
@@ -510,6 +550,19 @@ mod tests {
         assert_eq!(text, "Okay");
         assert_eq!(words.len(), 1);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn detects_multiple_unicode_scripts_without_claiming_languages() {
+        assert_eq!(
+            detect_scripts("Hello தமிழ் العربية"),
+            vec!["Arabic".to_string(), "Latin".to_string(), "Tamil".to_string()]
+        );
+        assert_eq!(
+            detect_scripts("中文かなカナ한글"),
+            vec!["Han".to_string(), "Hangul".to_string(), "Hiragana".to_string(), "Katakana".to_string()]
+        );
+        assert!(detect_scripts("123 !?").is_empty());
     }
 
     #[test]
