@@ -577,7 +577,6 @@ fn write_glyph_positioned_lines<W: Write>(
             write_run(writer, &TextSpan { text: glyph.text.clone(), style: style.clone() }, report)?;
         }
         writer.write_all(b"</w:p>")?;
-        let _ = source_line;
     }
     *previous_position = Some((block.column_index, page_top - glyphs.iter().map(|glyph| glyph.y).fold(f64::NEG_INFINITY, f64::max)));
     Ok(true)
