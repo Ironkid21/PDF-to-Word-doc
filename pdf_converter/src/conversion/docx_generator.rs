@@ -17,8 +17,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
-    path::PathBuf,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, TempDir};
 use zip::{
