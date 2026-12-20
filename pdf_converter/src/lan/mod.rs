@@ -1002,4 +1002,3 @@ mod tests {
         assert_eq!(std::fs::read(&received.files[0]).unwrap(), b"%PDF-1.7\nminimal test fixture");
     }
 }
-            methods: vec!["Color_Source".into()],
