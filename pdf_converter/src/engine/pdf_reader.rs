@@ -377,7 +377,15 @@ fn inspect_image_placements(
                 let Ok(name) = operation.operands[0].as_name() else { continue };
                 let Some(object_id) = xobjects.get(name).copied() else { continue };
                 let bounds = transform_unit_square(ctm);
-                result.insert(object_id, bounds);
+                if result.contains_key(&object_id) {
+                    // The current page model stores one image element per XObject.
+                    // Repeated Do invocations need a multi-instance model; do not
+                    // silently position the image at only the last invocation.
+                    result.insert(object_id, None);
+                    warnings.push("A PDF image XObject is invoked more than once on the page; exact multi-instance placement is deferred.".into());
+                } else {
+                    result.insert(object_id, bounds);
+                }
             }
             _ => {}
         }
