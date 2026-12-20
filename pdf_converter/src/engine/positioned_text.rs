@@ -469,4 +469,24 @@ mod tests {
         let state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0], ..TextState::default() };
         assert!(state.horizontal_baseline());
     }
+    #[test]
+    fn measures_simple_font_glyph_advances_with_pdf_spacing_and_scaling() {
+        let document = Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("FirstChar", Object::Integer(65));
+        font.set("Widths", Object::Array(vec![Object::Integer(500), Object::Integer(600)]));
+        let metrics = simple_font_metrics(&font, &document).unwrap();
+        let state = TextState { font_size: 10.0, character_spacing: 1.0, word_spacing: 2.0, horizontal_scaling: 0.5, ..TextState::default() };
+        let advance = measure_string_advance(b"AB", &metrics, state).unwrap();
+        assert!((advance - 6.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simple_font_metrics_reject_type0_fonts() {
+        let document = Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        assert!(simple_font_metrics(&font, &document).is_none());
+    }
 }
