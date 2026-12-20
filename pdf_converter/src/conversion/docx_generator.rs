@@ -90,16 +90,7 @@ pub fn generate_bilingual_table_docx(
         let mut any_sentence = false;
 
         store.for_each_page(|page| {
-            for image in &page.images {
-                if let Some(bytes) = image.encoded_jpeg.as_ref() {
-                    let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
-                    write_inline_jpeg(writer, &relationship_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
-                    embedded_images.push((relationship_id, bytes.clone()));
-                    report.image_assets_embedded += 1;
-                } else {
-                    report.image_assets_not_embedded += 1;
-                }
-            }
+            report.image_assets_not_embedded += page.images.len();
             report.warning_count += page.warnings.len();
 
             let page_spans = page_spans_for_sentence_table(&page);
@@ -197,7 +188,16 @@ pub fn generate_word_conversion_docx(
                 report.table_count += 1;
             }
 
-            report.image_assets_not_embedded += page.images.len();
+            for image in &page.images {
+                if let Some(bytes) = image.encoded_jpeg.as_ref() {
+                    let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
+                    write_inline_jpeg(writer, &relationship_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
+                    embedded_images.push((relationship_id, bytes.clone()));
+                    report.image_assets_embedded += 1;
+                } else {
+                    report.image_assets_not_embedded += 1;
+                }
+            }
             report.warning_count += page.warnings.len();
 
             let is_last_page = page_index + 1 == page_numbers.len();
@@ -227,7 +227,6 @@ pub fn generate_word_conversion_docx(
         if !embedded_images.is_empty() {
             writer.start_file("word/_rels/document.xml.rels", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
             writer.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)?;
-            writer.write_all(br#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#)?;
             for (index, (relationship_id, _)) in embedded_images.iter().enumerate() {
                 let filename = format!("image{}.jpg", index + 1);
                 write!(writer, r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#)?;
