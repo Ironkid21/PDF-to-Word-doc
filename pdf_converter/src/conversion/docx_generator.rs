@@ -153,6 +153,8 @@ pub fn generate_word_conversion_docx(
         writer.write_all(DOCUMENT_XML_START)?;
         let page_numbers = store.page_numbers();
         let mut embedded_images: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut image_relationships: BTreeMap<(u32, u16), String> = BTreeMap::new();
+        let mut next_drawing_id = 1u64;
 
         for (page_index, page_number) in page_numbers.iter().enumerate() {
             let page = store.load_page(*page_number)?;
@@ -191,8 +193,22 @@ pub fn generate_word_conversion_docx(
             }
 
             for image in &page.images {
-                if let Some(bytes) = image.encoded_jpeg.as_ref() {
+                let existing_relationship = image.pdf_object_id
+                    .and_then(|object_id| image_relationships.get(&object_id).cloned());
+                let relationship_id = if let Some(existing) = existing_relationship {
+                    Some(existing)
+                } else if let Some(bytes) = image.encoded_jpeg.as_ref() {
                     let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
+                    embedded_images.push((relationship_id.clone(), bytes.clone()));
+                    if let Some(object_id) = image.pdf_object_id {
+                        image_relationships.insert(object_id, relationship_id.clone());
+                    }
+                    Some(relationship_id)
+                } else {
+                    None
+                };
+
+                if let Some(relationship_id) = relationship_id {
                     let bounds = image.bounds.filter(|bounds| {
                         image.placement_supported
                             && bounds.coordinate_space == crate::engine::document_model::CoordinateSpace::PdfPoints
@@ -200,7 +216,8 @@ pub fn generate_word_conversion_docx(
                             && bounds.width.is_finite() && bounds.height.is_finite()
                             && bounds.width > 0.0 && bounds.height > 0.0
                     });
-                    let drawing_id = embedded_images.len() as u64 + 1;
+                    let drawing_id = next_drawing_id;
+                    next_drawing_id = next_drawing_id.saturating_add(1);
                     if let (Some(bounds), Some(left), Some(top)) = (bounds, page_left, page_top) {
                         write_anchored_jpeg(
                             writer, &relationship_id, drawing_id,
@@ -216,7 +233,6 @@ pub fn generate_word_conversion_docx(
                             report.warning_count += 1;
                         }
                     }
-                    embedded_images.push((relationship_id, bytes.clone()));
                     report.image_assets_embedded += 1;
                 } else {
                     report.image_assets_not_embedded += 1;
