@@ -1158,6 +1158,7 @@ impl eframe::App for PdfConverterApp {
                         &self.methods,
                         &self.status,
                         self.worker_progress,
+                        self.worker.is_some(),
                     );
                     if cancel_clicked {
                         if let Some(worker) = self.worker.as_ref() {
