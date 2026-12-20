@@ -560,8 +560,9 @@ impl PageLayoutModel {
             summary.ocr_lines_added += 1;
         }
 
+        let mut inferred_table = None;
         if raster_width_px > 0 && raster_height_px > 0 {
-            let inferred_table = infer_ocr_table(
+            inferred_table = infer_ocr_table(
                 &result.words,
                 result.languages.as_slice(),
                 self.geometry.rotation_degrees,
@@ -571,13 +572,12 @@ impl PageLayoutModel {
             ).filter(|(_, row_keys)| {
                 !row_keys.iter().any(|key| existing_keys.contains(key))
             });
-            if let Some((table, table_row_keys)) = inferred_table {
+            if let Some((_, table_row_keys)) = inferred_table.as_ref() {
                 self.text_blocks.retain(|block| {
                     block.origin != TextOrigin::Ocr
                         || !table_row_keys.contains(&duplicate_key(&block.plain_text()))
                 });
                 self.next_block_id = self.next_block_id.saturating_add(1);
-                self.tables.push(table);
                 self.warnings.push(
                     "A tabular OCR region was reconstructed from repeated word-column alignment; verify its row and column boundaries.".into()
                 );
@@ -585,6 +585,21 @@ impl PageLayoutModel {
         }
 
         self.rebuild_ocr_spatial_reading_order();
+        if let Some((mut table, _)) = inferred_table {
+            let table_top = table.bounds
+                .filter(|bounds| bounds.coordinate_space == CoordinateSpace::PdfPoints)
+                .map(|bounds| bounds.y + bounds.height);
+            let insertion_order = table_top.and_then(|top| {
+                self.text_blocks.iter().position(|block| {
+                    block.bounds.is_some_and(|bounds| {
+                        bounds.coordinate_space == CoordinateSpace::PdfPoints
+                            && bounds.y + bounds.height < top
+                    })
+                })
+            }).unwrap_or(self.text_blocks.len());
+            table.reading_order = u32::try_from(insertion_order).unwrap_or(u32::MAX);
+            self.tables.push(table);
+        }
         self.reconstruct_ocr_paragraphs();
 
         if summary.duplicate_lines_suppressed > 0 {
