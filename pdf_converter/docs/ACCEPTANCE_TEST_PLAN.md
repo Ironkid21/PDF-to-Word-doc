@@ -41,6 +41,15 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A18 | Genuine legacy DOC export | With an existing compatible LibreOffice installation, export creates a binary Word 97–2003 file, does not overwrite existing output, and the resulting document opens and round-trips in Word/LibreOffice. | Automated exporter/header checks; real Windows round-trip pending |
 | A19 | Dense single-page text and image output | Color_Table emits sentence rows incrementally; Color_Source spools unique JPEG payloads to disk. Peak memory remains bounded by the current page and its styled-character scan rather than all document pages and image bytes. | Automated streaming-path coverage; 8 GB memory profile pending |
 
+| A20 | LAN host discovery on two Windows PCs in the same Private LAN | Client discovers the host and displays the correct host address and TCP port. | Not run |
+| A21 | LAN upload with a valid pairing code and multiple PDFs | Host authenticates the client, verifies SHA-256, queues the job FIFO and runs the selected conversion methods on the host. | Automated protocol tests; two-PC check pending |
+| A22 | LAN upload with an incorrect pairing code or tampered file | Host rejects authentication or integrity mismatch and does not process invalid input. | Automated auth/hash tests; two-PC check pending |
+| A23 | LAN client remains connected through conversion | Host retains outputs, then automatically sends them to the client over the original connection. | Automated active-session protocol test; two-PC check pending |
+| A24 | LAN client disconnects during conversion or result transfer | Host finishes the job and retains outputs; client can reconnect with the job ID and download the retained results. | Reconnect protocol implemented; two-PC check pending |
+| A25 | LAN transfer limits and unsafe names | File count, per-file and total byte limits, manifest size, hashes and Windows path traversal checks are enforced. | Automated validation coverage; large-file performance check pending |
+| A26 | LAN security and firewall | TCP 39211 and UDP 39210 work only on the trusted Private profile; verify the unencrypted payload limitation is acceptable for the test network. | Not run; transport encryption outstanding |
+| A27 | Worker cancellation and timeout | Worker receives cooperative cancellation and is forcibly terminated after the configured grace period if unresponsive. | Automated supervisor coverage; native OCR cancellation check pending |
+
 ## Visual review criteria
 
 For each Word Conversion sample, check:
