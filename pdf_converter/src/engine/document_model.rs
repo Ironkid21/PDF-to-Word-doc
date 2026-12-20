@@ -1372,6 +1372,27 @@ mod tests {
     }
 
     #[test]
+    fn applies_reliable_detected_language_to_ocr_block_and_page_metadata() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let sentence = "Ceci est une longue phrase française avec plusieurs mots courants et une grammaire française très reconnaissable.";
+        let words = sentence.split_whitespace().enumerate()
+            .map(|(index, token)| word(token, 1, index as u32 + 1, index as i32 * 30, 20))
+            .collect::<Vec<_>>();
+        let mut result = ocr_result(words);
+        result.languages = vec!["eng".into(), "fra".into()];
+        page.append_ocr_result(&result, 1200, 1600);
+
+        let block = page.text_blocks.iter()
+            .find(|block| block.origin == TextOrigin::Ocr)
+            .unwrap();
+        assert_eq!(block.spans[0].style.language.as_deref(), Some("fra"));
+        assert_eq!(page.detected_languages, vec!["fra".to_string()]);
+    }
+
+    #[test]
     fn retains_detected_scripts_at_page_level() {
         let mut page = PageLayoutModel::from_extracted_page(pdf_page(
             None,
