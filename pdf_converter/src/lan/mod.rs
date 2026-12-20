@@ -9,13 +9,14 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -91,6 +92,70 @@ pub struct LanHost {
     pairing_code: String,
     advertisement: LanHostAdvertisement,
     discovery: LanDiscoveryResponder,
+    auth_failures: Mutex<HashMap<IpAddr, AuthFailureState>>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthFailureState {
+    failures: u8,
+    blocked_until: Instant,
+}
+
+const AUTH_FAILURE_THRESHOLD: u8 = 5;
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
+
+fn is_auth_blocked(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+    now: Instant,
+) -> bool {
+    let Ok(mut entries) = failures.lock() else { return true; };
+    let state = entries.get(&peer).map(|state| (state.failures, state.blocked_until));
+    match state {
+        Some((failures, blocked_until))
+            if failures >= AUTH_FAILURE_THRESHOLD && blocked_until > now => true,
+        Some((failures, _)) if failures >= AUTH_FAILURE_THRESHOLD => {
+            entries.remove(&peer);
+            false
+        }
+        Some(_) => false,
+        // If every tracking slot is occupied by an active lockout, fail closed
+        // for new peers instead of allowing untracked authentication attempts.
+        None => entries.len() >= MAX_TRACKED_AUTH_PEERS,
+    }
+}
+
+fn record_auth_failure(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+    now: Instant,
+) {
+    if let Ok(mut entries) = failures.lock() {
+        if !entries.contains_key(&peer) && entries.len() >= MAX_TRACKED_AUTH_PEERS {
+            entries.retain(|_, state| state.failures >= AUTH_FAILURE_THRESHOLD && state.blocked_until > now);
+            if entries.len() >= MAX_TRACKED_AUTH_PEERS {
+                return;
+            }
+        }
+        let state = entries.entry(peer).or_insert(AuthFailureState {
+            failures: 0,
+            blocked_until: now,
+        });
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= AUTH_FAILURE_THRESHOLD {
+            state.blocked_until = now + AUTH_LOCKOUT;
+        }
+    }
+}
+
+fn clear_auth_failures(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+) {
+    if let Ok(mut entries) = failures.lock() {
+        entries.remove(&peer);
+    }
 }
 
 impl LanHost {
@@ -113,7 +178,13 @@ impl LanHost {
             port: local.port(),
         };
         let discovery = LanDiscoveryResponder::start(local.port())?;
-        Ok(Self { listener, pairing_code, advertisement, discovery })
+        Ok(Self {
+            listener,
+            pairing_code,
+            advertisement,
+            discovery,
+            auth_failures: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn advertisement(&self) -> &LanHostAdvertisement {
@@ -144,7 +215,15 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, &self.pairing_code)?;
+        let peer = stream.peer_addr()?.ip();
+        if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
+            return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
+        }
+        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
+            record_auth_failure(&self.auth_failures, peer, Instant::now());
+            return Err(error);
+        }
+        clear_auth_failures(&self.auth_failures, peer);
         let value: serde_json::Value = read_json_frame(&mut stream)?;
         if value.get("action").and_then(serde_json::Value::as_str) == Some("download_results") {
             let request: LanResultRequest = serde_json::from_value(value)?;
@@ -174,7 +253,15 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, &self.pairing_code)?;
+        let peer = stream.peer_addr()?.ip();
+        if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
+            return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
+        }
+        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
+            record_auth_failure(&self.auth_failures, peer, Instant::now());
+            return Err(error);
+        }
+        clear_auth_failures(&self.auth_failures, peer);
         receive_job(&mut stream)
     }
 }
@@ -923,6 +1010,46 @@ mod tests {
             manifest.files[0].file_name = unsafe_name.into();
             assert!(validate_manifest(&manifest).is_err(), "accepted {unsafe_name}");
         }
+    }
+
+    #[test]
+    fn repeated_failed_pairing_attempts_are_temporarily_rate_limited() {
+        let failures = Mutex::new(HashMap::new());
+        let peer: IpAddr = "192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        assert!(!is_auth_blocked(&failures, peer, now));
+        for attempt in 1..=AUTH_FAILURE_THRESHOLD {
+            record_auth_failure(&failures, peer, now);
+            assert_eq!(
+                is_auth_blocked(&failures, peer, now),
+                attempt == AUTH_FAILURE_THRESHOLD,
+                "unexpected lockout state after {attempt} failures"
+            );
+        }
+        assert!(!is_auth_blocked(&failures, peer, now + AUTH_LOCKOUT + Duration::from_secs(1)));
+        clear_auth_failures(&failures, peer);
+        assert!(!is_auth_blocked(&failures, peer, now));
+    }
+
+    #[test]
+    fn saturated_pairing_table_rejects_untracked_peers() {
+        let failures = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        {
+            let mut entries = failures.lock().unwrap();
+            for index in 0..MAX_TRACKED_AUTH_PEERS {
+                let peer: IpAddr = format!("2001:db8::{index:x}").parse().unwrap();
+                entries.insert(peer, AuthFailureState {
+                    failures: AUTH_FAILURE_THRESHOLD,
+                    blocked_until: now + AUTH_LOCKOUT,
+                });
+            }
+        }
+
+        let untracked_peer: IpAddr = "2001:db8::ffff".parse().unwrap();
+        assert!(is_auth_blocked(&failures, untracked_peer, now));
+        record_auth_failure(&failures, untracked_peer, now);
+        assert_eq!(failures.lock().unwrap().len(), MAX_TRACKED_AUTH_PEERS);
     }
 
     #[test]

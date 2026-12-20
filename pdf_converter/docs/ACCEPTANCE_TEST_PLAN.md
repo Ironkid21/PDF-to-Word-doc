@@ -47,7 +47,7 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A23 | LAN client remains connected through conversion | Host retains outputs, then automatically sends them to the client over the original connection. | Automated active-session protocol test; two-PC check pending |
 | A24 | LAN client disconnects during conversion or result transfer | Host finishes the job and retains outputs; client can reconnect with the job ID and download the retained results. | Reconnect protocol implemented; two-PC check pending |
 | A25 | LAN transfer limits and unsafe names | File count, per-file and total byte limits, manifest size, hashes and Windows path traversal checks are enforced. | Automated validation coverage; large-file performance check pending |
-| A26 | LAN security and firewall | TCP 39211 and UDP 39210 work only on the trusted Private profile; verify the unencrypted payload limitation is acceptable for the test network. | Not run; transport encryption outstanding |
+| A26 | LAN security and firewall | TCP 39211 and UDP 39210 work only on the trusted Private profile; verify repeated failed pairing attempts are rate-limited and confirm the unencrypted payload limitation is understood. Do not use confidential documents. | Not run; transport encryption outstanding |
 | A27 | Worker cancellation and timeout | Worker receives cooperative cancellation and is forcibly terminated after the configured grace period if unresponsive. | Automated supervisor coverage; native OCR cancellation check pending |
 
 ## Visual review criteria
