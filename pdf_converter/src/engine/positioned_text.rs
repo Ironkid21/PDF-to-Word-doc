@@ -156,10 +156,10 @@ pub fn extract_positioned_text(
     let fonts = document.get_page_fonts(page_id)
         .context("Could not resolve PDF page fonts for positioned extraction")?;
     let mut encodings: BTreeMap<Vec<u8>, Encoding<'_>> = BTreeMap::new();
-    for (name, font) in fonts {
+    for (name, font) in &fonts {
         let encoding = font.get_font_encoding_with_limit(document, max_decompressed_bytes)
             .with_context(|| format!("Could not decode PDF font '{}'", String::from_utf8_lossy(&name)))?;
-        encodings.insert(name, encoding);
+        encodings.insert(name.clone(), encoding);
     }
 
     let content_bytes = document.get_page_content_with_limit(page_id, max_decompressed_bytes)
@@ -332,6 +332,30 @@ pub fn extract_positioned_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_font_family_and_style_hints_from_subset_font_name() {
+        let font = lopdf::dictionary! {
+            "Type" => "Font",
+            "BaseFont" => "ABCDEF+Arial-BoldItalic",
+        };
+        let metadata = font_metadata(&font);
+        assert_eq!(metadata.family.as_deref(), Some("Arial BoldItalic"));
+        assert!(metadata.bold);
+        assert!(metadata.italic);
+    }
+
+    #[test]
+    fn does_not_infer_font_style_without_explicit_name_markers() {
+        let font = lopdf::dictionary! {
+            "Type" => "Font",
+            "BaseFont" => "LiberationSans",
+        };
+        let metadata = font_metadata(&font);
+        assert_eq!(metadata.family.as_deref(), Some("LiberationSans"));
+        assert!(!metadata.bold);
+        assert!(!metadata.italic);
+    }
 
     #[test]
     fn converts_device_gray_to_rgb() {
