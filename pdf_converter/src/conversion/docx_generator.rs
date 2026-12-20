@@ -991,6 +991,8 @@ mod tests {
         let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
         assert_eq!(report.image_assets_embedded, 1);
         assert_eq!(report.image_assets_not_embedded, 0);
+        assert_eq!(report.image_assets_positioned, 1);
+        assert_eq!(report.image_assets_inline_fallback, 0);
 
         let file = File::open(&output).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
@@ -1003,6 +1005,10 @@ mod tests {
         let mut xml = String::new();
         archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
         assert!(xml.contains(r#"r:embed="rIdImage1""#));
+        assert!(xml.contains("<wp:anchor"));
+        assert!(xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>127000</wp:posOffset>"));
+        // Source image top is 23 points below the page top: (792 - 23) * 12,700 EMUs.
+        assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9766300</wp:posOffset>"));
 
         std::fs::remove_file(pdf_path).unwrap();
         std::fs::remove_file(output).unwrap();
