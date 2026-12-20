@@ -64,6 +64,7 @@ pub struct ReceivedLanJob {
     pub manifest: LanJobManifest,
     pub workspace: TempDir,
     pub files: Vec<PathBuf>,
+    stream: TcpStream,
 }
 
 impl ReceivedLanJob {
@@ -235,6 +236,16 @@ pub fn upload_job_with_methods(
     files: &[PathBuf],
     methods: &[String],
 ) -> Result<LanJobManifest> {
+    upload_job_stream(address, pairing_code, job_id, files, methods).map(|(manifest, _stream)| manifest)
+}
+
+fn upload_job_stream(
+    address: impl ToSocketAddrs,
+    pairing_code: &str,
+    job_id: impl Into<String>,
+    files: &[PathBuf],
+    methods: &[String],
+) -> Result<(LanJobManifest, TcpStream)> {
     if files.is_empty() || files.len() > MAX_LAN_FILES {
         return Err(anyhow!("A LAN job must contain between 1 and {MAX_LAN_FILES} PDF files"));
     }
@@ -290,7 +301,7 @@ pub fn upload_job_with_methods(
     if !acknowledgement.accepted {
         return Err(anyhow!("LAN host rejected the upload: {}", acknowledgement.message));
     }
-    Ok(manifest)
+    Ok((manifest, stream))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,7 +341,7 @@ fn receive_job(stream: &mut TcpStream) -> Result<ReceivedLanJob> {
         accepted: true,
         message: format!("Validated {} PDF file(s)", paths.len()),
     })?;
-    Ok(ReceivedLanJob { manifest, workspace, files: paths })
+    Ok(ReceivedLanJob { manifest, workspace, files: paths, stream: stream.try_clone()? })
 }
 
 fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
