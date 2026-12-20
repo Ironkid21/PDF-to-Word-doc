@@ -846,4 +846,36 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn extracts_page_relative_image_placement_for_supported_transform() {
+        let path = temporary_pdf("image-placement");
+        build_test_pdf(&path, false, true, 0);
+
+        let summary = inspect_pdf(&path, |page| {
+            assert_eq!(page.images.len(), 1);
+            assert!(page.images[0].placement_supported);
+            assert_eq!(page.images[0].placement_pdf_points, Some([10.0, 10.0, 20.0, 20.0]));
+            Ok(())
+        }).unwrap();
+
+        assert!(summary.pages[0].warnings.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn image_transform_rejects_rotation_and_shear() {
+        assert_eq!(
+            transform_unit_square([0.0, 1.0, -1.0, 0.0, 50.0, 60.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([1.0, 0.25, 0.0, 1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([10.0, 0.0, 0.0, 20.0, 5.0, 7.0]),
+            Some([5.0, 7.0, 15.0, 27.0])
+        );
+    }
+
 }
