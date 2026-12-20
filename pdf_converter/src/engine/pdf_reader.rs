@@ -17,6 +17,8 @@ use std::{
 /// Maximum decompressed PDF page-content/font data used by one text extraction.
 /// This is a per-page safety bound, not an input PDF file-size limit.
 pub const MAX_PAGE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum encoded JPEG payload retained for a single image on one page.
+pub const MAX_EMBEDDED_JPEG_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageContentKind {
@@ -58,6 +60,11 @@ pub struct PdfImageInfo {
     pub color_space: Option<String>,
     pub bits_per_component: Option<i64>,
     pub filters: Vec<String>,
+    /// Original JPEG stream bytes when the image uses DCTDecode. Other PDF
+    /// image encodings are left metadata-only until their colour/predictor
+    /// decoding can be performed without changing source pixels.
+    #[serde(default)]
+    pub encoded_jpeg: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,12 +157,31 @@ where
         let images = match document.get_page_images(page_id) {
             Ok(images) => images
                 .into_iter()
-                .map(|image| PdfImageInfo {
-                    width: image.width,
-                    height: image.height,
-                    color_space: image.color_space,
-                    bits_per_component: image.bits_per_component,
-                    filters: image.filters.unwrap_or_default(),
+                .map(|image| {
+                    let filters = image.filters.unwrap_or_default();
+                    let encoded_jpeg = if filters.iter().any(|filter| filter == "DCTDecode")
+                        && image.content.len() <= MAX_EMBEDDED_JPEG_BYTES
+                    {
+                        Some(image.content.to_vec())
+                    } else {
+                        None
+                    };
+                    if filters.iter().any(|filter| filter == "DCTDecode")
+                        && image.content.len() > MAX_EMBEDDED_JPEG_BYTES
+                    {
+                        page_warnings.push(format!(
+                            "An embedded JPEG on page {page_number} exceeded the {} MiB extraction limit and was not copied.",
+                            MAX_EMBEDDED_JPEG_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    PdfImageInfo {
+                        width: image.width,
+                        height: image.height,
+                        color_space: image.color_space,
+                        bits_per_component: image.bits_per_component,
+                        filters,
+                        encoded_jpeg,
+                    }
                 })
                 .collect::<Vec<_>>(),
             Err(error) => {
