@@ -33,6 +33,8 @@ pub struct PositionedTextLine {
     /// Inferred only from explicit PDF font naming conventions.
     #[serde(default)]
     pub italic: bool,
+    #[serde(default)]
+    pub width_points: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,11 +69,14 @@ struct TextState {
     font_size: f64,
     leading: f64,
     fill_color: Option<[u8; 3]>,
+    character_spacing: f64,
+    word_spacing: f64,
+    horizontal_scaling: f64,
 }
 
 impl Default for TextState {
     fn default() -> Self {
-        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None }
+        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None, character_spacing: 0.0, word_spacing: 0.0, horizontal_scaling: 1.0 }
     }
 }
 
