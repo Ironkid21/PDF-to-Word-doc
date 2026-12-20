@@ -562,6 +562,32 @@ impl PageLayoutModel {
             }
         }
 
+        // Convert OCR bounds before either the short-page early return or
+        // the multi-block ordering path. The sort rectangles remain in raster
+        // space, while the stored model bounds become PDF points.
+        if can_merge_pdf_and_ocr {
+            if let (Some(page), Some(dimensions)) = (page_bounds, raster_dimensions) {
+                for block in &mut unpositioned {
+                    if block.origin == TextOrigin::Ocr {
+                        if let Some(bounds) = block.bounds {
+                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
+                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
+                            }
+                        }
+                    }
+                }
+                for (block, _) in &mut positioned {
+                    if block.origin == TextOrigin::Ocr {
+                        if let Some(bounds) = block.bounds {
+                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
+                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if positioned.len() < 2 {
             self.text_blocks = unpositioned.into_iter().chain(positioned.into_iter().map(|(block, _)| block)).collect();
             for (index, block) in self.text_blocks.iter_mut().enumerate() {
@@ -637,24 +663,6 @@ impl PageLayoutModel {
         }
 
         unpositioned.extend(ordered_positioned);
-
-        // Once OCR/native reading order has been reconstructed in raster space,
-        // convert OCR rectangles back to PDF points for downstream Word layout.
-        // Rotated pages and pages without trustworthy geometry retain raster
-        // coordinates rather than receiving a guessed transform.
-        if can_merge_pdf_and_ocr {
-            if let (Some(page), Some(dimensions)) = (page_bounds, raster_dimensions) {
-                for block in &mut unpositioned {
-                    if block.origin == TextOrigin::Ocr {
-                        if let Some(bounds) = block.bounds {
-                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
-                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         for (index, block) in unpositioned.iter_mut().enumerate() {
             block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
