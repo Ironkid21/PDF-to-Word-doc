@@ -613,6 +613,9 @@ fn serve_result_download_stream(stream: &mut TcpStream, job_id: &str) -> Result<
         &std::fs::read(root.join("manifest.json"))
             .context("No completed results are retained for this job")?
     ).context("Saved LAN result manifest is invalid")?;
+    if manifest.job_id != job_id {
+        return Err(anyhow!("Saved LAN result manifest does not match the requested job"));
+    }
     validate_result_manifest(&manifest)?;
     write_json_frame(stream, &LanResultReply {
         ready: true,
