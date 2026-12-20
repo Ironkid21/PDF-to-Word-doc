@@ -312,9 +312,11 @@ fn upload_job_stream(
     if methods.is_empty() || methods.iter().any(|method| !matches!(method.as_str(), "Color_Table" | "Color_Source")) {
         return Err(anyhow!("LAN job contains unsupported conversion methods"));
     }
+    let job_id = job_id.into();
+    validate_job_id(&job_id)?;
     let manifest = LanJobManifest {
         protocol_version: LAN_PROTOCOL_VERSION,
-        job_id: job_id.into(),
+        job_id,
         files: metadata,
         methods: methods.to_vec(),
     };
@@ -398,9 +400,7 @@ fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
     if manifest.protocol_version != LAN_PROTOCOL_VERSION {
         return Err(anyhow!("Unsupported LAN protocol version {}", manifest.protocol_version));
     }
-    if manifest.job_id.trim().is_empty() || manifest.job_id.len() > 128 {
-        return Err(anyhow!("LAN job identifier is invalid"));
-    }
+    validate_job_id(&manifest.job_id)?;
     if manifest.files.is_empty() || manifest.files.len() > MAX_LAN_FILES {
         return Err(anyhow!("LAN job file count must be between 1 and {MAX_LAN_FILES}"));
     }
