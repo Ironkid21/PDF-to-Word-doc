@@ -26,6 +26,15 @@
 5. Worker and history: the standalone wizard uses an in-process FIFO background thread, reports progress/results/errors, and persists jobs/events/output references in SQLite. Previous-session Running jobs are marked Interrupted on app startup, protected by a session lock. Outputs are separated by job and conversion method. Cooperative cancellation is available at safe file/method checkpoints and is persisted as Cancelled in history. Failed document-export operations now receive one bounded retry, with retry events recorded in SQLite. Windows session-lock contention is normalized as an already-held lock. The worker executable entry point and JSON Lines request/event protocol are now implemented and covered by serialization tests. Remaining work: have the GUI launch and supervise this process, add process-level cancellation/timeouts and durable per-method resume state.
 6. LAN: the desktop wizard now has host/client roles, UDP discovery and pairing-code entry. Clients stream PDFs to the host with bounded metadata and SHA-256 checks; the host dispatches each accepted job to the existing conversion worker and processes submissions sequentially. Converted outputs are copied to a durable per-job folder on the host before delivery. The client keeps the authenticated connection open while conversion runs and receives outputs automatically if that connection remains available. If it drops, the host retains the outputs and accepts an authenticated reconnect/download request using the job ID. Result manifests and transfers are size-bounded and filename-validated. Pairing authentication does not encrypt the TCP payload; LAN transfer must not be described as encrypted. Windows firewall/network validation, transport encryption, restart recovery of an in-progress host job, and actual two-machine testing remain outstanding.
 
+### LAN host networking and data handling
+
+- Host TCP listener: port 39211.
+- UDP discovery: broadcast request/reply on port 39210.
+- Windows Firewall must allow inbound TCP 39211 and UDP 39210 on the trusted Private network profile for discovery and job transfer to work. Do not expose these ports on Public networks.
+- Input and output files are streamed in 64 KiB chunks; the whole PDF or DOCX payload is not held in memory by the LAN transfer layer.
+- Completed host-side outputs are retained under the user's local application-data folder at `PDF Converter/LAN/results/<job-id>`. Client output is written beneath the configured output folder in a matching job-ID subfolder.
+- The current HMAC pairing handshake authenticates possession of the pairing code but does not encrypt the TCP stream. Do not use this transport for sensitive documents on an untrusted network until transport encryption is added.
+
 ## Development phases
 
 1. Desktop shell and wizard state.
