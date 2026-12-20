@@ -146,6 +146,12 @@ pub struct ImageElement {
     /// in the disk-backed layout spool and released with that page model.
     #[serde(default)]
     pub encoded_jpeg: Option<Vec<u8>>,
+    /// Original PDF XObject identity used to associate its invocation with its placement.
+    #[serde(default)]
+    pub pdf_object_id: Option<(u32, u16)>,
+    /// Whether the PDF invocation was represented as an axis-aligned page-space rectangle.
+    #[serde(default)]
+    pub placement_supported: bool,
     pub bounds: Option<LayoutRect>,
     pub reading_order: u32,
 }
@@ -242,7 +248,15 @@ impl PageLayoutModel {
                 bits_per_component: u8::try_from(image.bits_per_component.unwrap_or_default()).ok(),
                 asset_reference: None,
                 encoded_jpeg: image.encoded_jpeg,
-                bounds: None,
+                pdf_object_id: image.object_id,
+                placement_supported: image.placement_supported,
+                bounds: image.placement_pdf_points.map(|rect| LayoutRect {
+                    x: rect[0],
+                    y: rect[1],
+                    width: rect[2] - rect[0],
+                    height: rect[3] - rect[1],
+                    coordinate_space: CoordinateSpace::PdfPoints,
+                }),
                 reading_order: u32::try_from(model.images.len()).unwrap_or(u32::MAX),
             });
         }
