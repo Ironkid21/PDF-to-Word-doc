@@ -1186,6 +1186,24 @@ mod tests {
     }
 
     #[test]
+    fn appends_inferred_ocr_table_without_duplicating_its_source_lines() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let result = ocr_result(vec![
+            word("Name", 1, 1, 10, 10), word("Role", 1, 2, 180, 10),
+            word("Alice", 2, 1, 10, 35), word("Designer", 2, 2, 180, 35),
+            word("Bob", 3, 1, 10, 60), word("Engineer", 3, 2, 180, 60),
+        ]);
+        page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(page.tables.len(), 1);
+        assert_eq!(page.tables[0].row_count, 3);
+        assert_eq!(page.tables[0].column_count, 2);
+        assert!(page.text_blocks.iter().all(|block| block.origin != TextOrigin::Ocr));
+    }
+
+    #[test]
     fn does_not_infer_a_table_from_inconsistent_column_alignment() {
         let words = vec![
             word("Name", 1, 1, 10, 10), word("Role", 1, 2, 180, 10),
