@@ -80,7 +80,7 @@ Both Word generators produce editable DOCX intermediates and stream the OOXML pa
 
 ## Project decisions
 
-See docs/PRODUCT_REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/TECHNICAL_ROADMAP.md and docs/KNOWN_LIMITATIONS.md.
+See docs/PRODUCT_REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/TECHNICAL_ROADMAP.md, docs/KNOWN_LIMITATIONS.md and docs/ACCEPTANCE_TEST_PLAN.md.
 
 ## Publish to GitHub
 
