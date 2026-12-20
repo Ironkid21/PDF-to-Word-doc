@@ -6,7 +6,7 @@
 //! This avoids forcing an entire long PDF and all its OCR images into RAM.
 
 use crate::engine::{
-    ocr::OcrPageResult,
+    ocr::{OcrPageResult, OcrWordBox},
     pdf_reader::{ExtractedPage, PageContentKind, PageGeometry, PdfInspectionSummary},
 };
 use serde::{Deserialize, Serialize};
