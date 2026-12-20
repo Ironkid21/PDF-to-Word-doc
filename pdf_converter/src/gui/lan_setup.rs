@@ -25,7 +25,7 @@ pub fn show(
     hosts: &mut Vec<LanHostAdvertisement>,
     host_status: &str,
     host_running: bool,
-    status: &str,
+    status: &mut String,
     reconnect_job_id: &mut String,
 ) -> LanSetupAction {
     let mut action = LanSetupAction::None;
@@ -63,7 +63,17 @@ pub fn show(
                 ui.label("Host address");
                 ui.add(egui::TextEdit::singleline(host_address).hint_text("192.168.1.20:port").desired_width(260.0));
                 if ui.button("Discover hosts").clicked() {
-                    *hosts = crate::lan::discover_hosts(Duration::from_millis(900)).unwrap_or_default();
+                    match crate::lan::discover_hosts(Duration::from_millis(900)) {
+                        Ok(found) => {
+                            *hosts = found;
+                            *status = if hosts.is_empty() {
+                                "No compatible LAN hosts were discovered. Check that the host is running and both computers are on the same private network.".into()
+                            } else {
+                                format!("{} compatible LAN host(s) discovered.", hosts.len())
+                            };
+                        }
+                        Err(error) => *status = format!("LAN discovery failed: {error:#}"),
+                    }
                 }
             });
             for host in hosts.iter() {
