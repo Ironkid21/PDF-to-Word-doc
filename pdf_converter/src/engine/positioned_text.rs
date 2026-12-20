@@ -24,6 +24,41 @@ pub struct PositionedTextLine {
     /// DeviceGray, DeviceRGB or DeviceCMYK non-stroking text colour, converted to RGB.
     #[serde(default)]
     pub color_rgb: Option<[u8; 3]>,
+    /// PDF BaseFont/PostScript name when present.
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// Inferred only from explicit PDF font naming conventions.
+    #[serde(default)]
+    pub bold: bool,
+    /// Inferred only from explicit PDF font naming conventions.
+    #[serde(default)]
+    pub italic: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FontMetadata {
+    family: Option<String>,
+    bold: bool,
+    italic: bool,
+}
+
+fn font_metadata(font: &lopdf::Dictionary) -> FontMetadata {
+    let raw_name = font.get(b"BaseFont").ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned());
+    let family = raw_name.map(|name| {
+        let stripped = name.rsplit_once('+')
+            .filter(|(prefix, _)| prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()))
+            .map(|(_, suffix)| suffix)
+            .unwrap_or(&name);
+        stripped.replace('-', " ")
+    });
+    let normalized = family.as_deref().unwrap_or_default().to_ascii_lowercase();
+    FontMetadata {
+        family,
+        bold: ["bold", "black", "heavy", "demi", "semibold"].iter().any(|part| normalized.contains(part)),
+        italic: normalized.contains("italic") || normalized.contains("oblique"),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +169,7 @@ pub fn extract_positioned_text(
 
     let mut state = TextState::default();
     let mut active_encoding: Option<&Encoding<'_>> = None;
+    let mut active_font: Option<FontMetadata> = None;
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
@@ -144,7 +180,8 @@ pub fn extract_positioned_text(
     let finish_line = |text: &mut String,
                        origin: &mut Option<(f64, f64)>,
                        lines: &mut Vec<PositionedTextLine>,
-                       state: TextState| {
+                       state: TextState,
+                       active_font: Option<&FontMetadata>| {
         if !text.is_empty() {
             if let Some((x, y)) = *origin {
                 lines.push(PositionedTextLine {
@@ -153,6 +190,9 @@ pub fn extract_positioned_text(
                     y,
                     font_size_points: state.line_height().max(state.font_size).max(0.0) as f32,
                     color_rgb: state.fill_color,
+                    font_family: active_font.and_then(|font| font.family.clone()),
+                    bold: active_font.is_some_and(|font| font.bold),
+                    italic: active_font.is_some_and(|font| font.italic),
                 });
             } else {
                 text.clear();
@@ -164,7 +204,7 @@ pub fn extract_positioned_text(
     for operation in &content.operations {
         match operation.operator.as_ref() {
             "BT" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
                 let fill_color = state.fill_color;
                 state = TextState::default();
                 state.fill_color = fill_color;
@@ -172,10 +212,13 @@ pub fn extract_positioned_text(
                 in_text_object = true;
             }
             "ET" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
                 in_text_object = false;
             }
             "Tf" => {
+                if !current_text.is_empty() {
+                    return Err(anyhow!("A PDF text line changes font mid-line; mixed-font spans are not yet supported"));
+                }
                 let font_name = operation.operands.first()
                     .ok_or_else(|| anyhow!("PDF Tf operator is missing its font name"))?
                     .as_name()
@@ -186,6 +229,9 @@ pub fn extract_positioned_text(
                     .context("PDF Tf font size is malformed")?;
                 active_encoding = Some(encodings.get(font_name)
                     .ok_or_else(|| anyhow!("PDF text uses an unresolved font encoding"))?);
+                let font = fonts.get(font_name)
+                    .ok_or_else(|| anyhow!("PDF text uses an unresolved font dictionary"))?;
+                active_font = Some(font_metadata(font));
             }
             "TL" => {
                 state.leading = operation.operands.first()
@@ -198,7 +244,7 @@ pub fn extract_positioned_text(
                 if !state.horizontal_baseline() && !current_text.is_empty() {
                     return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
                 }
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
                 state.matrix = matrix;
             }
             "Td" | "TD" => {
@@ -206,11 +252,11 @@ pub fn extract_positioned_text(
                     .ok_or_else(|| anyhow!("PDF Td/TD operator has invalid operands"))?;
                 if operation.operator == "TD" { state.leading = -ty; }
                 state.translate(tx, ty);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
             }
             "T*" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
             }
             "Tj" | "TJ" => {
                 let encoding = active_encoding
@@ -225,7 +271,7 @@ pub fn extract_positioned_text(
             }
             "'" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF quote operator has no active font encoding"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
@@ -233,7 +279,7 @@ pub fn extract_positioned_text(
             }
             "\"" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF double-quote operator has no active font encoding"))?;
                 let string = operation.operands.get(2)
@@ -279,7 +325,7 @@ pub fn extract_positioned_text(
             _ => {}
         }
     }
-    finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
     Ok(lines)
 }
 
