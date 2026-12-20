@@ -736,6 +736,11 @@ pub fn process_received_job(
         }
     }
     if outputs.is_empty() {
+        let _ = write_json_frame(&mut received.stream, &LanResultReply {
+            ready: false,
+            message: "The host did not produce any converted output files.".into(),
+            manifest: None,
+        });
         return Err(anyhow!("The host completed the LAN job without producing any output files"));
     }
     let manifest = persist_results(&job_id, &outputs)?;
@@ -773,6 +778,9 @@ pub fn submit_job_and_receive_results(
     destination: &Path,
 ) -> Result<Vec<PathBuf>> {
     let (manifest, mut stream) = upload_job_stream(address, pairing_code, job_id, files, methods)?;
+    // Conversion can take substantially longer than the 30-second transfer
+    // timeout. Keep the authenticated client session open while the host works.
+    stream.set_read_timeout(Some(Duration::from_secs(12 * 60 * 60)))?;
     let reply: LanResultReply = read_json_frame(&mut stream)
         .context("Upload succeeded, but the client connection ended before results arrived. Reconnect with the job ID to retrieve them.")?;
     if !reply.ready {
