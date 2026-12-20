@@ -32,13 +32,15 @@ pub fn show(
     ui.heading(egui::RichText::new("LAN workspace").size(30.0));
     ui.label("Choose whether this computer will process jobs or submit PDFs to another computer.");
     ui.add_space(18.0);
-    ui.horizontal(|ui| {
-        if ui.selectable_label(*role == LanRole::Host, "HOST — process jobs").clicked() {
-            *role = LanRole::Host;
-        }
-        if ui.selectable_label(*role == LanRole::Client, "CLIENT — submit PDFs").clicked() {
-            *role = LanRole::Client;
-        }
+    ui.add_enabled_ui(!host_running, |ui| {
+        ui.horizontal(|ui| {
+            if ui.selectable_label(*role == LanRole::Host, "HOST — process jobs").clicked() {
+                *role = LanRole::Host;
+            }
+            if ui.selectable_label(*role == LanRole::Client, "CLIENT — submit PDFs").clicked() {
+                *role = LanRole::Client;
+            }
+        });
     });
     ui.add_space(14.0);
     ui.label("Pairing code (minimum 8 characters)");
