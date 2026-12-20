@@ -224,6 +224,9 @@ pub struct PageLayoutModel {
     /// PDF-point anchors into the same coordinate space as OCR boxes.
     #[serde(default)]
     pub raster_dimensions: Option<(u32, u32)>,
+    /// Writing systems observed in OCR text. This is not a language guess.
+    #[serde(default)]
+    pub detected_scripts: Vec<String>,
     next_block_id: u64,
     next_image_id: u64,
 }
@@ -247,6 +250,7 @@ impl PageLayoutModel {
             columns: Vec::new(),
             warnings: page.warnings,
             raster_dimensions: None,
+            detected_scripts: Vec::new(),
             next_block_id: 1,
             next_image_id: 1,
         };
@@ -387,6 +391,11 @@ impl PageLayoutModel {
     ) -> OcrMergeSummary {
         if raster_width_px > 0 && raster_height_px > 0 {
             self.raster_dimensions = Some((raster_width_px, raster_height_px));
+        }
+        for script in &result.detected_scripts {
+            if !self.detected_scripts.contains(script) {
+                self.detected_scripts.push(script.clone());
+            }
         }
         let existing_pdf_blocks = self
             .text_blocks
@@ -921,6 +930,7 @@ mod tests {
             text: words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
             words,
             languages: vec!["eng".into()],
+            detected_scripts: vec!["Latin".into()],
             engine_version: "Tesseract 5".into(),
             warnings: Vec::new(),
         }
@@ -1009,6 +1019,18 @@ mod tests {
         assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    #[test]
+    fn retains_detected_scripts_at_page_level() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let mut result = ocr_result(vec![word("Vanakkam", 1, 1, 10, 20)]);
+        result.detected_scripts = vec!["Latin".into(), "Tamil".into()];
+        page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(page.detected_scripts, vec!["Latin".to_string(), "Tamil".to_string()]);
     }
 
     #[test]
