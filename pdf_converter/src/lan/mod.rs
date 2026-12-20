@@ -75,6 +75,14 @@ impl ReceivedLanJob {
     }
 }
 
+
+/// One authenticated request accepted by a LAN host.
+#[derive(Debug)]
+pub enum LanRequest {
+    Job(ReceivedLanJob),
+    ResultsDownloaded { job_id: String },
+}
+
 /// Starts a TCP listener and a UDP broadcast discovery responder for this host.
 pub struct LanHost {
     listener: TcpListener,
@@ -115,6 +123,37 @@ impl LanHost {
     /// Waits for one authenticated result-download request from a reconnecting client.
     pub fn serve_result_download(&self, timeout: Duration) -> Result<()> {
         serve_result_download(&self.listener, &self.pairing_code, timeout)
+    }
+
+    /// Accepts either a new PDF submission or a reconnecting result request.
+    pub fn accept_request(&self, timeout: Duration) -> Result<LanRequest> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!("Timed out waiting for a LAN client"));
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error).context("Could not accept a LAN client"),
+            }
+        };
+        stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        authenticate_server(&mut stream, &self.pairing_code)?;
+        let value: serde_json::Value = read_json_frame(&mut stream)?;
+        if value.get("action").and_then(serde_json::Value::as_str) == Some("download_results") {
+            let request: LanResultRequest = serde_json::from_value(value)?;
+            validate_job_id(&request.job_id)?;
+            serve_result_download_stream(&mut stream, &request.job_id)?;
+            return Ok(LanRequest::ResultsDownloaded { job_id: request.job_id });
+        }
+        let manifest: LanJobManifest = serde_json::from_value(value)
+            .context("LAN request was neither a valid job nor a result-download request")?;
+        let received = receive_job_with_manifest(&mut stream, manifest)?;
+        Ok(LanRequest::Job(received))
     }
 
     pub fn accept_job(&self, timeout: Duration) -> Result<ReceivedLanJob> {
@@ -317,6 +356,10 @@ struct TransferAcknowledgement {
 
 fn receive_job(stream: &mut TcpStream) -> Result<ReceivedLanJob> {
     let manifest: LanJobManifest = read_json_frame(stream)?;
+    receive_job_with_manifest(stream, manifest)
+}
+
+fn receive_job_with_manifest(stream: &mut TcpStream, manifest: LanJobManifest) -> Result<ReceivedLanJob> {
     validate_manifest(&manifest)?;
     let workspace = tempfile::Builder::new().prefix("pdf-lan-job-").tempdir()
         .context("Could not create a temporary LAN job workspace")?;
@@ -553,13 +596,17 @@ pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout
     if request.action != "download_results" {
         return Err(anyhow!("Unsupported LAN request"));
     }
-    validate_job_id(&request.job_id)?;
-    let root = lan_data_directory()?.join("results").join(&request.job_id);
+    serve_result_download_stream(&mut stream, &request.job_id)
+}
+
+fn serve_result_download_stream(stream: &mut TcpStream, job_id: &str) -> Result<()> {
+    validate_job_id(job_id)?;
+    let root = lan_data_directory()?.join("results").join(job_id);
     let manifest: LanResultManifest = serde_json::from_slice(
         &std::fs::read(root.join("manifest.json"))
             .context("No completed results are retained for this job")?
     ).context("Saved LAN result manifest is invalid")?;
-    write_json_frame(&mut stream, &LanResultReply {
+    write_json_frame(stream, &LanResultReply {
         ready: true,
         message: "Results are ready".into(),
         manifest: Some(manifest.clone()),
