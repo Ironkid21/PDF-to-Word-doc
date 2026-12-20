@@ -602,6 +602,19 @@ mod tests {
     }
 
     #[test]
+    fn text_showing_advances_text_matrix_but_not_text_line_matrix() {
+        let mut state = TextState::default();
+        state.set_text_matrix([1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        state.advance_text(7.5);
+        assert_eq!(state.matrix[4], 17.5);
+        assert_eq!(state.line_matrix[4], 10.0);
+        state.translate_line(0.0, -12.0);
+        assert_eq!(state.matrix[4], 10.0);
+        assert_eq!(state.matrix[5], 8.0);
+        assert_eq!(state.line_matrix, state.matrix);
+    }
+
+    #[test]
     fn text_state_rejects_rotated_or_skewed_baselines() {
         let state = TextState { matrix: [0.0, 1.0, -1.0, 0.0, 10.0, 20.0], ..TextState::default() };
         assert!(!state.horizontal_baseline());
