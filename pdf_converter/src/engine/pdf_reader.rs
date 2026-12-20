@@ -341,50 +341,88 @@ fn inspect_image_invocations(
         warnings.push("Exact image placement is deferred for rotated PDF pages; image invocations use the inline fallback.".into());
         return HashMap::new();
     }
-    use lopdf::content::Content;
 
-    let mut xobjects: HashMap<Vec<u8>, ObjectId> = HashMap::new();
+    let mut resources = lopdf::Dictionary::new();
     match document.get_page_resources(page_id) {
         Ok((direct, referenced)) => {
-            if let Some(resources) = direct {
-                collect_page_xobjects(document, resources, &mut xobjects);
+            if let Some(value) = direct {
+                resources = value.clone();
             } else if let Some(resource_id) = referenced.first() {
-                if let Ok(resources) = document.get_dictionary(*resource_id) {
-                    collect_page_xobjects(document, resources, &mut xobjects);
+                if let Ok(value) = document.get_dictionary(*resource_id) {
+                    resources = value.clone();
                 }
             }
         }
-        Err(error) => warnings.push(format!(
-            "Image placement resources could not be resolved: {error}"
-        )),
+        Err(error) => warnings.push(format!("Image placement resources could not be resolved: {error}")),
     }
 
-    let content_bytes = match document.get_page_content_with_limit(
-        page_id,
-        MAX_PAGE_DECOMPRESSED_BYTES,
-    ) {
+    let content_bytes = match document.get_page_content_with_limit(page_id, MAX_PAGE_DECOMPRESSED_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
-            warnings.push(format!(
-                "Image placement content could not be decoded within the page limit: {error}"
-            ));
-            return HashMap::new();
-        }
-    };
-    let content = match Content::decode(&content_bytes) {
-        Ok(content) => content,
-        Err(error) => {
-            warnings.push(format!(
-                "Image placement operators could not be decoded: {error}"
-            ));
+            warnings.push(format!("Image placement content could not be decoded within the page limit: {error}"));
             return HashMap::new();
         }
     };
 
-    let mut result: HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>> = HashMap::new();
+    let mut result = HashMap::new();
     let mut next_reading_order = 0u32;
-    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut visited_forms = HashSet::new();
+    let mut budget = MAX_PAGE_DECOMPRESSED_BYTES;
+    walk_xobject_content(
+        document,
+        &content_bytes,
+        &resources,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        0,
+        &mut visited_forms,
+        &mut budget,
+        &mut next_reading_order,
+        &mut result,
+        warnings,
+    );
+    result
+}
+
+/// Walks page and Form XObject content with cumulative transforms. Recursion,
+/// decompressed bytes and operator count are bounded to keep hostile PDFs from
+/// consuming unbounded memory or CPU on low-memory machines.
+fn walk_xobject_content(
+    document: &Document,
+    bytes: &[u8],
+    resources: &lopdf::Dictionary,
+    initial_ctm: [f64; 6],
+    depth: usize,
+    visited_forms: &mut HashSet<ObjectId>,
+    remaining_bytes: &mut usize,
+    next_reading_order: &mut u32,
+    output: &mut HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>>,
+    warnings: &mut Vec<String>,
+) {
+    const MAX_FORM_DEPTH: usize = 16;
+    const MAX_OPERATIONS: usize = 100_000;
+    if depth > MAX_FORM_DEPTH || bytes.len() > *remaining_bytes {
+        warnings.push("Nested Form XObject traversal exceeded its safety limit; unresolved images use the inline fallback.".into());
+        return;
+    }
+    *remaining_bytes -= bytes.len();
+
+    let content = match lopdf::content::Content::decode(bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            warnings.push(format!("An XObject content stream could not be decoded: {error}"));
+            return;
+        }
+    };
+    if content.operations.len() > MAX_OPERATIONS {
+        warnings.push("An XObject content stream exceeded the operator safety limit.".into());
+        return;
+    }
+
+    let mut xobjects: HashMap<Vec<u8>, ObjectId> = HashMap::new();
+    collect_page_xobjects(document, resources, &mut xobjects);
+    let mut ctm = initial_ctm;
     let mut stack = Vec::new();
+
     for operation in content.operations {
         match operation.operator.as_str() {
             "q" => stack.push(ctm),
@@ -401,8 +439,7 @@ fn inspect_image_invocations(
                     .collect::<lopdf::Result<Vec<_>>>();
                 match values {
                     Ok(v) if v.iter().all(|value| value.is_finite()) => {
-                        let next = [v[0], v[1], v[2], v[3], v[4], v[5]];
-                        ctm = multiply_pdf_matrices(ctm, next);
+                        ctm = multiply_pdf_matrices(ctm, [v[0], v[1], v[2], v[3], v[4], v[5]]);
                     }
                     _ => {
                         ctm = [f64::NAN; 6];
@@ -417,8 +454,66 @@ fn inspect_image_invocations(
             "Do" if operation.operands.len() == 1 => {
                 let Ok(name) = operation.operands[0].as_name() else { continue };
                 let Some(object_id) = xobjects.get(name).copied() else { continue };
-                result.entry(object_id).or_default().push((next_reading_order, transform_unit_square(ctm)));
-                next_reading_order = next_reading_order.saturating_add(1);
+                let Ok(object) = document.get_object(object_id) else { continue };
+                let Ok(stream) = object.as_stream() else { continue };
+                let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name).unwrap_or_default();
+                if subtype == b"Image" {
+                    output.entry(object_id).or_default().push((
+                        *next_reading_order,
+                        transform_unit_square(ctm),
+                    ));
+                    *next_reading_order = next_reading_order.saturating_add(1);
+                } else if subtype == b"Form" {
+                    if !visited_forms.insert(object_id) {
+                        warnings.push("A cyclic or repeated Form XObject reference was skipped during nested image traversal.".into());
+                        continue;
+                    }
+                    let form_bytes = match stream.decompressed_content() {
+                        Ok(value) => value,
+                        Err(error) => {
+                            warnings.push(format!("A Form XObject content stream could not be decompressed: {error}"));
+                            visited_forms.remove(&object_id);
+                            continue;
+                        }
+                    };
+                    let form_matrix = match stream.dict.get(b"Matrix") {
+                        Ok(Object::Array(values)) if values.len() == 6 => {
+                            let parsed = values.iter().map(Object::as_float_f64).collect::<lopdf::Result<Vec<_>>>();
+                            match parsed {
+                                Ok(v) if v.iter().all(|value| value.is_finite()) =>
+                                    [v[0], v[1], v[2], v[3], v[4], v[5]],
+                                _ => [f64::NAN; 6],
+                            }
+                        }
+                        Ok(_) => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        Err(_) => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    };
+                    let mut form_resources = resources.clone();
+                    if let Ok(value) = stream.dict.get(b"Resources") {
+                        match value {
+                            Object::Dictionary(dictionary) => form_resources = dictionary.clone(),
+                            Object::Reference(id) => {
+                                if let Ok(dictionary) = document.get_dictionary(*id) {
+                                    form_resources = dictionary.clone();
+                                }
+                            }
+                            _ => warnings.push("A Form XObject had malformed resources; inherited resources were used.".into()),
+                        }
+                    }
+                    walk_xobject_content(
+                        document,
+                        &form_bytes,
+                        &form_resources,
+                        multiply_pdf_matrices(ctm, form_matrix),
+                        depth + 1,
+                        visited_forms,
+                        remaining_bytes,
+                        next_reading_order,
+                        output,
+                        warnings,
+                    );
+                    visited_forms.remove(&object_id);
+                }
             }
             _ => {}
         }
@@ -426,7 +521,6 @@ fn inspect_image_invocations(
     if !stack.is_empty() {
         warnings.push("Unbalanced PDF graphics-state save encountered while reading image placement.".into());
     }
-    result
 }
 
 fn collect_page_xobjects(
@@ -447,7 +541,7 @@ fn collect_page_xobjects(
                 .and_then(Object::as_stream)
                 .and_then(|stream| stream.dict.get(b"Subtype"))
                 .and_then(Object::as_name)
-                .is_ok_and(|subtype| subtype == b"Image")
+                .is_ok_and(|subtype| subtype == b"Image" || subtype == b"Form")
             {
                 output.insert(name.clone(), id);
             }
@@ -962,6 +1056,72 @@ mod tests {
             transform_unit_square([10.0, 0.0, 0.0, 20.0, 5.0, 7.0]),
             Some([5.0, 7.0, 15.0, 27.0])
         );
+    }
+
+
+    #[test]
+    fn resolves_image_placement_inside_nested_form_xobject() {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        }, vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]));
+
+        let form_resources = dictionary! {
+            "XObject" => dictionary! { "ImNested" => image_id },
+        };
+        let form_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 5.into(), 5.into()],
+            "Resources" => form_resources,
+        }, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 10.into()]),
+                Operation::new("Do", vec![Object::Name(b"ImNested".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+
+        let page_resources = dictionary! {
+            "XObject" => dictionary! { "Fm1" => form_id },
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![1.into(), 0.into(), 0.into(), 1.into(), 100.into(), 100.into()]),
+                Operation::new("Do", vec![Object::Name(b"Fm1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => page_resources,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+
+        let mut warnings = Vec::new();
+        let placements = inspect_image_invocations(&document, page_id, Some(0), &mut warnings);
+        assert_eq!(
+            placements.get(&image_id),
+            Some(&vec![(0, Some([125.0, 125.0, 127.0, 127.0]))])
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
 }
