@@ -892,6 +892,7 @@ mod tests {
         let mut manifest = LanJobManifest {
             protocol_version: LAN_PROTOCOL_VERSION,
             job_id: "job-1".into(),
+            methods: vec!["Color_Source".into()],
             files: vec![LanFileManifest {
                 file_name: "../outside.pdf".into(),
                 byte_length: 10,
