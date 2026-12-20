@@ -558,6 +558,50 @@ mod tests {
     }
 
     #[test]
+    fn measures_identity_h_cid_widths_and_default_width() {
+        let mut document = Document::with_version("1.7");
+        let descendant_id = document.add_object(lopdf::Dictionary::from_iter([
+            (b"Type".to_vec(), Object::Name(b"Font".to_vec())),
+            (b"Subtype".to_vec(), Object::Name(b"CIDFontType2".to_vec())),
+            (b"DW".to_vec(), Object::Integer(1000)),
+            (b"W".to_vec(), Object::Array(vec![
+                Object::Integer(1),
+                Object::Array(vec![Object::Integer(500), Object::Integer(600)]),
+                Object::Integer(10),
+                Object::Integer(12),
+                Object::Integer(750),
+            ])),
+        ]));
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type0");
+        font.set("Encoding", "Identity-H");
+        font.set("DescendantFonts", vec![Object::Reference(descendant_id)]);
+        let metrics = font_metrics(&font, &document).unwrap();
+        let state = TextState {
+            font_size: 10.0,
+            character_spacing: 1.0,
+            horizontal_scaling: 0.5,
+            ..TextState::default()
+        };
+        let advance = measure_string_advance(&[0, 1, 0, 3], &metrics, state).unwrap();
+        assert!((advance - 8.5).abs() < 1e-9);
+        let range_advance = measure_string_advance(&[0, 10, 0, 11], &metrics, TextState {
+            font_size: 10.0, ..TextState::default()
+        }).unwrap();
+        assert!((range_advance - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn identity_h_metrics_reject_incomplete_character_codes() {
+        let metrics = FontMetrics::IdentityH(CidFontMetrics {
+            widths: BTreeMap::new(),
+            default_width: 1000.0,
+        });
+        assert!(measure_string_advance(&[0x00], &metrics, TextState::default()).is_err());
+    }
+
+    #[test]
     fn simple_font_metrics_reject_type0_fonts() {
         let document = Document::with_version("1.7");
         let mut font = lopdf::Dictionary::new();
