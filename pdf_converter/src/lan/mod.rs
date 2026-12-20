@@ -1013,10 +1013,14 @@ mod tests {
         let peer: IpAddr = "192.0.2.10".parse().unwrap();
         let now = Instant::now();
         assert!(!is_auth_blocked(&failures, peer, now));
-        for _ in 0..AUTH_FAILURE_THRESHOLD {
+        for attempt in 1..=AUTH_FAILURE_THRESHOLD {
             record_auth_failure(&failures, peer, now);
+            assert_eq!(
+                is_auth_blocked(&failures, peer, now),
+                attempt == AUTH_FAILURE_THRESHOLD,
+                "unexpected lockout state after {attempt} failures"
+            );
         }
-        assert!(is_auth_blocked(&failures, peer, now));
         assert!(!is_auth_blocked(&failures, peer, now + AUTH_LOCKOUT + Duration::from_secs(1)));
         clear_auth_failures(&failures, peer);
         assert!(!is_auth_blocked(&failures, peer, now));
