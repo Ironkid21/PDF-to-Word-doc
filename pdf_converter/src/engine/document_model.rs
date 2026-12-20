@@ -1436,6 +1436,21 @@ mod tests {
     }
 
     #[test]
+    fn suppresses_exact_ocr_duplicate_when_native_geometry_is_unavailable() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            Some("Repeated heading"),
+            PageContentKind::MixedContent,
+        ));
+        let merged = page.append_ocr_result(
+            &ocr_result(vec![word("Repeated", 1, 1, 10, 20), word("heading", 1, 2, 35, 20)]),
+            1200, 1600,
+        );
+        assert_eq!(merged.ocr_lines_added, 0);
+        assert_eq!(merged.duplicate_lines_suppressed, 1);
+        assert_eq!(page.text_blocks.len(), 1);
+    }
+
+    #[test]
     fn suppresses_partially_duplicated_ocr_when_native_text_overlaps_spatially() {
         let mut page = PageLayoutModel::from_extracted_page(pdf_page(None, PageContentKind::MixedContent));
         page.text_blocks.push(TextBlock {
