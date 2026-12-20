@@ -46,17 +46,16 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 
 ## Not implemented yet
 
-- A LAN host currently retains completed outputs across client connection loss, but queued/in-progress host jobs are not yet recovered automatically after the host application itself exits or crashes.
+- A LAN host retains completed outputs across client connection loss, but queued/in-progress host jobs are not recovered automatically after the host application itself exits or crashes.
 - LAN pairing currently authenticates the client with an HMAC challenge-response, but the TCP file stream is not encrypted. Use only on a trusted private network; transport encryption and pairing-attempt rate limiting remain outstanding.
 - LAN host/client behaviour still requires Windows firewall validation and real two-computer acceptance testing. Allow inbound TCP 39211 and UDP 39210 on the trusted Private network profile only; do not expose them on Public networks.
-- Worker process crash restart is not yet automatic; timeout, cooperative cancellation and forced termination are implemented.
-- Character/glyph-level coordinates and font/colour extraction, measured text widths, rotated-page coordinate mapping and precise text positioning. Current positioned text records line-origin anchors only; unsupported transforms and rotated pages deliberately use the standard text-only fallback.
-- Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
-- Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
-- Nested Form XObject image placement, rotated/sheared/mirrored image transforms, non-JPEG image decoding, vector-object reconstruction, headers/footers and full layout fidelity. Image placement supports repeated simple axis-aligned invocations of a page-resource image XObject on an unrotated page; nested forms and unsupported transforms remain on conservative fallback paths. Original PDF paint order across text and image objects is not retained; positioned images are placed behind editable text to avoid obscuring it.
-- Automatic page-level language detection and user-approved OCR language-pack installation flow.
-- Persistent queue resume/recovery, independent worker process, pause/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
-- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The image-position regression tests verify generated OOXML coordinates, but visual alignment still requires opening representative output in Microsoft Word or LibreOffice. Cancellation is cooperative and cannot interrupt an active OCR pass or LibreOffice export; closing the app still interrupts in-progress work.
+- Worker process crash restart is not yet automatic. Timeout, cooperative cancellation and forced termination after the cancellation grace period are implemented.
+- Rotated/skewed PDF text matrices, unsupported CMaps, vertical writing, mixed-font line positioning and fonts without usable width metrics still use conservative editable-paragraph fallbacks. Exact glyph placement and visual reproduction in Word/LibreOffice remain subject to manual review.
+- Complex reading-order layouts such as spanning headings, sidebars and mixed column flows remain heuristic. Irregular tables, merged cells, precise borders/row sizing, vector graphics, headers/footers, backgrounds and watermarks are not fully reconstructed.
+- Rotated, sheared, mirrored or otherwise unsupported image transforms and non-JPEG image decoding are not implemented; unsupported placements use conservative fallback paths where possible.
+- The UI flow for installing missing OCR language packs is not implemented. No resources are downloaded or installed automatically.
+- ZIP reselect-and-rebuild resume support remains outstanding. Host-side recovery of queued/in-progress LAN jobs after application restart is also outstanding.
+- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. Visual alignment still requires opening representative output in Microsoft Word or LibreOffice.
 
 ## Prerequisites
 
