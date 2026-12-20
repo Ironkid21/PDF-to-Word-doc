@@ -137,6 +137,8 @@ pub fn extract_positioned_text(
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
+    // PDF q/Q saves and restores the non-stroking colour as part of graphics state.
+    let mut fill_color_stack: Vec<Option<[u8; 3]>> = Vec::new();
     let mut current_origin: Option<(f64, f64)> = None;
 
     let finish_line = |text: &mut String,
@@ -246,6 +248,19 @@ pub fn extract_positioned_text(
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
             "cm" | "q" | "Q" | "Ts" => {}
+            "q" if !in_text_object => fill_color_stack.push(state.fill_color),
+            "Q" if !in_text_object => {
+                state.fill_color = fill_color_stack.pop()
+                    .ok_or_else(|| anyhow!("PDF graphics-state restore has no matching save"))?;
+            }
+            // Custom colour spaces are not decoded yet. Clear the colour rather
+            // than carrying a stale Device colour into the output.
+            "cs" | "sc" | "scn" => {
+                if !current_text.is_empty() {
+                    return Err(anyhow!("A PDF text line uses an unsupported custom fill colour"));
+                }
+                state.fill_color = None;
+            }
             // Non-stroking colour operators control the fill colour used by
             // ordinary PDF text rendering. A mid-line colour change is kept on
             // the conservative text-only path rather than mis-styling the line.
