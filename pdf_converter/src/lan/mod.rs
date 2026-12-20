@@ -119,7 +119,10 @@ fn is_auth_blocked(
             entries.remove(&peer);
             false
         }
-        Some(_) | None => false,
+        Some(_) => false,
+        // If every tracking slot is occupied by an active lockout, fail closed
+        // for new peers instead of allowing untracked authentication attempts.
+        None => entries.len() >= MAX_TRACKED_AUTH_PEERS,
     }
 }
 
@@ -1026,6 +1029,27 @@ mod tests {
         assert!(!is_auth_blocked(&failures, peer, now + AUTH_LOCKOUT + Duration::from_secs(1)));
         clear_auth_failures(&failures, peer);
         assert!(!is_auth_blocked(&failures, peer, now));
+    }
+
+    #[test]
+    fn saturated_pairing_table_rejects_untracked_peers() {
+        let failures = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        {
+            let mut entries = failures.lock().unwrap();
+            for index in 0..MAX_TRACKED_AUTH_PEERS {
+                let peer: IpAddr = format!("2001:db8::{index:x}").parse().unwrap();
+                entries.insert(peer, AuthFailureState {
+                    failures: AUTH_FAILURE_THRESHOLD,
+                    blocked_until: now + AUTH_LOCKOUT,
+                });
+            }
+        }
+
+        let untracked_peer: IpAddr = "2001:db8::ffff".parse().unwrap();
+        assert!(is_auth_blocked(&failures, untracked_peer, now));
+        record_auth_failure(&failures, untracked_peer, now);
+        assert_eq!(failures.lock().unwrap().len(), MAX_TRACKED_AUTH_PEERS);
     }
 
     #[test]
