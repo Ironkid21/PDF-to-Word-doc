@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use lopdf::{Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -53,13 +53,22 @@ pub struct PageGeometry {
     pub rotation_degrees: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfImageInfo {
     pub width: i64,
     pub height: i64,
     pub color_space: Option<String>,
     pub bits_per_component: Option<i64>,
     pub filters: Vec<String>,
+    /// Indirect object identity used to match content-stream Do operators.
+    #[serde(default)]
+    pub object_id: Option<(u32, u16)>,
+    /// Axis-aligned image bounds in PDF user-space points, when safely resolved.
+    #[serde(default)]
+    pub placement_pdf_points: Option<[f64; 4]>,
+    /// False when a referenced image was found but its transform could not be represented safely.
+    #[serde(default)]
+    pub placement_supported: bool,
     /// Original JPEG stream bytes when the image uses DCTDecode. Other PDF
     /// image encodings are left metadata-only until their colour/predictor
     /// decoding can be performed without changing source pixels.
@@ -154,6 +163,11 @@ where
             }
         };
 
+        let image_placements = inspect_image_placements(
+            &document,
+            page_id,
+            &mut page_warnings,
+        );
         let images = match document.get_page_images(page_id) {
             Ok(images) => images
                 .into_iter()
@@ -174,12 +188,21 @@ where
                             MAX_EMBEDDED_JPEG_BYTES / (1024 * 1024)
                         ));
                     }
+                    let object_id = Some(image.id);
+                    let placement_pdf_points = image_placements
+                        .get(&image.id)
+                        .and_then(|placement| *placement);
+                    let placement_supported = image_placements.contains_key(&image.id)
+                        && placement_pdf_points.is_some();
                     PdfImageInfo {
                         width: image.width,
                         height: image.height,
                         color_space: image.color_space,
                         bits_per_component: image.bits_per_component,
                         filters,
+                        object_id,
+                        placement_pdf_points,
+                        placement_supported,
                         encoded_jpeg,
                     }
                 })
@@ -272,6 +295,158 @@ where
         pages: page_summaries,
         warnings: document_warnings,
     })
+}
+
+
+/// Resolves image XObject invocations from the page content stream. The
+/// resulting rectangles are conservative axis-aligned bounds in PDF points.
+/// Rotated, sheared, malformed or unresolved invocations are omitted so the
+/// DOCX writer can retain its documented fallback instead of guessing.
+fn inspect_image_placements(
+    document: &Document,
+    page_id: ObjectId,
+    warnings: &mut Vec<String>,
+) -> HashMap<ObjectId, Option<[f64; 4]>> {
+    use lopdf::content::Content;
+
+    let mut xobjects: HashMap<Vec<u8>, ObjectId> = HashMap::new();
+    match document.get_page_resources(page_id) {
+        Ok((direct, referenced)) => {
+            if let Some(resources) = direct {
+                collect_page_xobjects(document, resources, &mut xobjects);
+            }
+            for resource_id in referenced {
+                if let Ok(resources) = document.get_dictionary(resource_id) {
+                    collect_page_xobjects(document, resources, &mut xobjects);
+                }
+            }
+        }
+        Err(error) => warnings.push(format!(
+            "Image placement resources could not be resolved: {error}"
+        )),
+    }
+
+    let content_bytes = match document.get_page_content_with_limit(
+        page_id,
+        MAX_PAGE_DECOMPRESSED_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warnings.push(format!(
+                "Image placement content could not be decoded within the page limit: {error}"
+            ));
+            return HashMap::new();
+        }
+    };
+    let content = match Content::decode(&content_bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            warnings.push(format!(
+                "Image placement operators could not be decoded: {error}"
+            ));
+            return HashMap::new();
+        }
+    };
+
+    let mut result = HashMap::new();
+    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut stack = Vec::new();
+    for operation in content.operations {
+        match operation.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(saved) = stack.pop() {
+                    ctm = saved;
+                } else {
+                    warnings.push("Unbalanced PDF graphics-state restore encountered while reading image placement.".into());
+                }
+            }
+            "cm" if operation.operands.len() == 6 => {
+                let values = operation.operands.iter()
+                    .map(lopdf::Object::as_float_f64)
+                    .collect::<lopdf::Result<Vec<_>>>();
+                match values {
+                    Ok(v) if v.iter().all(|value| value.is_finite()) => {
+                        let next = [v[0], v[1], v[2], v[3], v[4], v[5]];
+                        ctm = multiply_pdf_matrices(ctm, next);
+                    }
+                    _ => warnings.push("A malformed PDF cm transform prevented exact image placement.".into()),
+                }
+            }
+            "Do" if operation.operands.len() == 1 => {
+                let Ok(name) = operation.operands[0].as_name() else { continue };
+                let Some(object_id) = xobjects.get(name).copied() else { continue };
+                let bounds = transform_unit_square(ctm);
+                result.insert(object_id, bounds);
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        warnings.push("Unbalanced PDF graphics-state save encountered while reading image placement.".into());
+    }
+    result
+}
+
+fn collect_page_xobjects(
+    document: &Document,
+    resources: &lopdf::Dictionary,
+    output: &mut HashMap<Vec<u8>, ObjectId>,
+) {
+    let Ok(xobjects) = resources.get(b"XObject") else { return };
+    let xobjects = match xobjects {
+        Object::Dictionary(dictionary) => Some(dictionary),
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        _ => None,
+    };
+    let Some(xobjects) = xobjects else { return };
+    for (name, value) in xobjects.iter() {
+        if let Ok(id) = value.as_reference() {
+            if document.get_object(id)
+                .and_then(Object::as_stream)
+                .and_then(|stream| stream.dict.get(b"Subtype"))
+                .and_then(Object::as_name)
+                .is_ok_and(|subtype| subtype == b"Image")
+            {
+                output.insert(name.clone(), id);
+            }
+        }
+    }
+}
+
+/// Concatenates PDF affine matrices using the PDF content-stream convention.
+fn multiply_pdf_matrices(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
+    [
+        left[0] * right[0] + left[2] * right[1],
+        left[1] * right[0] + left[3] * right[1],
+        left[0] * right[2] + left[2] * right[3],
+        left[1] * right[2] + left[3] * right[3],
+        left[0] * right[4] + left[2] * right[5] + left[4],
+        left[1] * right[4] + left[3] * right[5] + left[5],
+    ]
+}
+
+fn transform_unit_square(matrix: [f64; 6]) -> Option<[f64; 4]> {
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    // Word's page-relative anchor currently represents axis-aligned images.
+    // Do not claim exact placement for rotation or shear.
+    if matrix[1].abs() > 0.001 || matrix[2].abs() > 0.001 {
+        return None;
+    }
+    let x1 = matrix[4];
+    let y1 = matrix[5];
+    let x2 = matrix[0] + matrix[4];
+    let y2 = matrix[3] + matrix[5];
+    let left = x1.min(x2);
+    let bottom = y1.min(y2);
+    let right = x1.max(x2);
+    let top = y1.max(y2);
+    if right - left <= 0.0 || top - bottom <= 0.0 {
+        return None;
+    }
+    Some([left, bottom, right, top])
 }
 
 fn classify_page(text: Option<&str>, image_count: usize) -> PageContentKind {
