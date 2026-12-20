@@ -185,6 +185,10 @@ pub struct PageLayoutModel {
     pub tables: Vec<TableElement>,
     pub columns: Vec<ColumnRegion>,
     pub warnings: Vec<String>,
+    /// Raster dimensions from the most recent OCR pass, used to map native
+    /// PDF-point anchors into the same coordinate space as OCR boxes.
+    #[serde(default)]
+    pub raster_dimensions: Option<(u32, u32)>,
     next_block_id: u64,
     next_image_id: u64,
 }
@@ -205,6 +209,7 @@ impl PageLayoutModel {
             tables: Vec::new(),
             columns: Vec::new(),
             warnings: page.warnings,
+            raster_dimensions: None,
             next_block_id: 1,
             next_image_id: 1,
         };
@@ -320,6 +325,9 @@ impl PageLayoutModel {
         raster_width_px: u32,
         raster_height_px: u32,
     ) -> OcrMergeSummary {
+        if raster_width_px > 0 && raster_height_px > 0 {
+            self.raster_dimensions = Some((raster_width_px, raster_height_px));
+        }
         let existing_keys = self
             .text_blocks
             .iter()
@@ -448,24 +456,62 @@ impl PageLayoutModel {
     /// heuristic, not a full PDF glyph-layout engine, and only applies to
     /// blocks whose bounds share raster-pixel coordinates.
     fn rebuild_ocr_spatial_reading_order(&mut self) {
-        let mut unpositioned = self.text_blocks
-            .iter()
-            .filter(|block| block.origin != TextOrigin::Ocr)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut positioned = self.text_blocks
-            .iter()
-            .filter(|block| block.origin == TextOrigin::Ocr
-                && block.bounds.is_some_and(|bounds| bounds.coordinate_space == CoordinateSpace::RasterPixels))
-            .cloned()
-            .collect::<Vec<_>>();
+        let can_merge_pdf_and_ocr = self.geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
+            && self.raster_dimensions.is_some()
+            && self.geometry.crop_box.or(self.geometry.media_box).is_some_and(|page| {
+                page.iter().all(|value| value.is_finite())
+                    && page[2] > page[0] && page[3] > page[1]
+            });
+
+        let mut unpositioned = Vec::new();
+        let mut positioned: Vec<(TextBlock, LayoutRect)> = Vec::new();
+        let raster_dimensions = self.raster_dimensions;
+        let page_bounds = self.geometry.crop_box.or(self.geometry.media_box);
+
+        for block in self.text_blocks.iter().cloned() {
+            let Some(bounds) = block.bounds else {
+                unpositioned.push(block);
+                continue;
+            };
+
+            match bounds.coordinate_space {
+                CoordinateSpace::RasterPixels if block.origin == TextOrigin::Ocr => {
+                    positioned.push((block, bounds));
+                }
+                CoordinateSpace::PdfPoints if block.origin == TextOrigin::PdfTextLayer && can_merge_pdf_and_ocr => {
+                    let (raster_width, raster_height) = raster_dimensions.unwrap();
+                    let page = page_bounds.unwrap();
+                    let page_width = page[2] - page[0];
+                    let page_height = page[3] - page[1];
+                    let scale_x = f64::from(raster_width) / page_width;
+                    let scale_y = f64::from(raster_height) / page_height;
+                    let mapped = LayoutRect {
+                        x: (bounds.x - page[0]) * scale_x,
+                        y: (page[3] - (bounds.y + bounds.height)) * scale_y,
+                        width: (bounds.width * scale_x).max(0.0),
+                        height: (bounds.height * scale_y).max(0.0),
+                        coordinate_space: CoordinateSpace::RasterPixels,
+                    };
+                    if [mapped.x, mapped.y, mapped.width, mapped.height].iter().all(|v| v.is_finite()) {
+                        positioned.push((block, mapped));
+                    } else {
+                        unpositioned.push(block);
+                    }
+                }
+                _ => unpositioned.push(block),
+            }
+        }
 
         if positioned.len() < 2 {
+            self.text_blocks = unpositioned.into_iter().chain(positioned.into_iter().map(|(block, _)| block)).collect();
+            for (index, block) in self.text_blocks.iter_mut().enumerate() {
+                block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
+            }
             return;
         }
 
         let mut heights = positioned.iter()
-            .filter_map(|block| block.bounds.map(|bounds| bounds.height))
+            .map(|(_, bounds)| bounds.height)
             .filter(|height| height.is_finite() && *height > 0.0)
             .collect::<Vec<_>>();
         heights.sort_by(f64::total_cmp);
@@ -473,54 +519,64 @@ impl PageLayoutModel {
         let column_gap_threshold = (median_height * 3.0).max(18.0);
 
         positioned.sort_by(|a, b| {
-            a.bounds.unwrap().x.total_cmp(&b.bounds.unwrap().x)
-                .then_with(|| a.bounds.unwrap().y.total_cmp(&b.bounds.unwrap().y))
+            a.1.x.total_cmp(&b.1.x).then_with(|| a.1.y.total_cmp(&b.1.y))
         });
 
-        let mut columns: Vec<Vec<TextBlock>> = Vec::new();
+        let mut columns: Vec<Vec<(TextBlock, LayoutRect)>> = Vec::new();
         let mut column_right_edges: Vec<f64> = Vec::new();
-        for block in positioned {
-            let bounds = block.bounds.unwrap();
+        for item in positioned {
+            let bounds = item.1;
             let selected = column_right_edges.iter().position(|right_edge| {
-                (bounds.x - *right_edge).abs() <= column_gap_threshold
-                    || bounds.x <= *right_edge
+                (bounds.x - *right_edge).abs() <= column_gap_threshold || bounds.x <= *right_edge
             });
             if let Some(index) = selected {
                 column_right_edges[index] = column_right_edges[index].max(bounds.x);
-                columns[index].push(block);
+                columns[index].push(item);
             } else {
                 column_right_edges.push(bounds.x);
-                columns.push(vec![block]);
+                columns.push(vec![item]);
             }
         }
 
         self.columns.clear();
-        let mut ordered_ocr = Vec::new();
+        let mut ordered_positioned = Vec::new();
         for (column_index, mut column) in columns.into_iter().enumerate() {
             column.sort_by(|a, b| {
-                a.bounds.unwrap().y.total_cmp(&b.bounds.unwrap().y)
-                    .then_with(|| a.bounds.unwrap().x.total_cmp(&b.bounds.unwrap().x))
+                a.1.y.total_cmp(&b.1.y).then_with(|| a.1.x.total_cmp(&b.1.x))
             });
             let mut region: Option<LayoutRect> = None;
-            for mut block in column {
+            for (mut block, sort_bounds) in column {
                 block.column_index = Some(u16::try_from(column_index).unwrap_or(u16::MAX));
-                region = match (region, block.bounds) {
-                    (Some(current), Some(bounds)) => current.union(bounds),
-                    (None, bounds) => bounds,
-                    (current, None) => current,
+                region = match region {
+                    Some(current) => current.union(sort_bounds),
+                    None => Some(sort_bounds),
                 };
-                ordered_ocr.push(block);
+                ordered_positioned.push(block);
             }
-            if let Some(bounds) = region {
+            if let Some(region) = region {
+                let pdf_region = match (page_bounds, raster_dimensions) {
+                    (Some(page), Some((width, height))) if width > 0 && height > 0 => {
+                        let scale_x = f64::from(width) / (page[2] - page[0]);
+                        let scale_y = f64::from(height) / (page[3] - page[1]);
+                        LayoutRect {
+                            x: page[0] + region.x / scale_x,
+                            y: page[1] + (f64::from(height) - region.y - region.height) / scale_y,
+                            width: region.width / scale_x,
+                            height: region.height / scale_y,
+                            coordinate_space: CoordinateSpace::PdfPoints,
+                        }
+                    }
+                    _ => region,
+                };
                 self.columns.push(ColumnRegion {
                     column_index: u16::try_from(column_index).unwrap_or(u16::MAX),
-                    bounds,
+                    bounds: pdf_region,
                     reading_order: u32::try_from(column_index).unwrap_or(u32::MAX),
                 });
             }
         }
 
-        unpositioned.extend(ordered_ocr);
+        unpositioned.extend(ordered_positioned);
         for (index, block) in unpositioned.iter_mut().enumerate() {
             block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
         }
@@ -751,6 +807,39 @@ mod tests {
         assert_eq!(page.columns.len(), 2);
         assert_eq!(page.text_blocks[0].column_index, Some(0));
         assert_eq!(page.text_blocks[2].column_index, Some(1));
+    }
+
+    #[test]
+    fn interleaves_positioned_pdf_text_and_ocr_using_page_geometry() {
+        let mut source = pdf_page(None, PageContentKind::MixedContent);
+        source.positioned_text = Some(vec![
+            crate::engine::positioned_text::PositionedTextLine {
+                text: "Native heading".into(),
+                x: 72.0,
+                y: 760.0,
+                font_size_points: 12.0,
+            },
+            crate::engine::positioned_text::PositionedTextLine {
+                text: "Native footer".into(),
+                x: 72.0,
+                y: 100.0,
+                font_size_points: 12.0,
+            },
+        ]);
+        let mut page = PageLayoutModel::from_extracted_page(source);
+        let result = ocr_result(vec![
+            word("Scanned", 1, 1, 150, 300),
+            word("caption", 1, 2, 220, 300),
+        ]);
+        page.append_ocr_result(&result, 1200, 1600);
+
+        let order = page.all_plain_text();
+        assert!(order.find("Native heading").unwrap() < order.find("Scanned caption").unwrap());
+        assert!(order.find("Scanned caption").unwrap() < order.find("Native footer").unwrap());
+        assert_eq!(page.text_blocks.len(), 3);
+        assert_eq!(page.text_blocks[0].origin, TextOrigin::PdfTextLayer);
+        assert_eq!(page.text_blocks[1].origin, TextOrigin::Ocr);
+        assert_eq!(page.text_blocks[2].origin, TextOrigin::PdfTextLayer);
     }
 
     #[test]
