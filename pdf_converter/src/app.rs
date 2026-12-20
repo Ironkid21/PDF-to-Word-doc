@@ -452,7 +452,7 @@ impl PdfConverterApp {
                 return;
             }
             let address = self.lan_host_address.trim().to_string();
-            let pairing = self.lan_pairing_code.to_string();
+            let pairing = self.lan_pairing_code.as_str().to_owned();
             let job_id = self.job_id.clone().unwrap_or_default();
             let paths = self.items.iter().map(|item| item.path.clone()).collect::<Vec<_>>();
             let methods = self.methods.iter().map(|method| match method {
