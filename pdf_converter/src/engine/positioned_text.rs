@@ -1,11 +1,9 @@
-//! Conservative extraction of selectable PDF text with line-origin geometry.
+//! Conservative extraction of selectable PDF text with line and glyph geometry.
 //!
-//! This module deliberately records line anchors rather than inventing glyph
-//! widths. It uses lopdf's own font encodings (including ToUnicode CMaps) so
-//! decoded source text follows the same rules as lopdf's text extractor.
-//! Unsupported text operators or non-horizontal text matrices cause the caller
-//! to retain the established text-only fallback instead of emitting guessed
-//! geometry.
+//! The extractor uses lopdf's font encodings (including ToUnicode CMaps) and
+//! records decoded per-code positions with measured horizontal advances.
+//! Unsupported font encodings and non-horizontal text matrices retain the
+//! established text-only fallback instead of emitting guessed geometry.
 
 use anyhow::{anyhow, Context, Result};
 use lopdf::{content::Content, Document, Encoding, Object, ObjectId};
