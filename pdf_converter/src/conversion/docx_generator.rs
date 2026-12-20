@@ -558,11 +558,42 @@ fn write_table_end<W: Write>(writer: &mut W) -> Result<()> {
     Ok(())
 }
 
+/// Rejects malformed table geometry before table XML is written.
+fn validate_table_model(model: &TableElement) -> Result<()> {
+    if model.row_count == 0 || model.column_count == 0 {
+        return Err(anyhow!("A table element must contain at least one row and one column."));
+    }
+    let mut occupied = std::collections::HashSet::new();
+    for cell in &model.cells {
+        let row_span = u32::from(cell.row_span);
+        let column_span = u32::from(cell.column_span);
+        if row_span == 0 || column_span == 0 {
+            return Err(anyhow!("A table cell has a zero-sized row or column span."));
+        }
+        let row_end = cell.row.checked_add(row_span)
+            .ok_or_else(|| anyhow!("A table cell row span overflows its row index."))?;
+        let column_end = cell.column.checked_add(column_span)
+            .ok_or_else(|| anyhow!("A table cell column span overflows its column index."))?;
+        if row_end > model.row_count || column_end > model.column_count {
+            return Err(anyhow!("A table cell extends beyond the declared table dimensions."));
+        }
+        for row in cell.row..row_end {
+            for column in cell.column..column_end {
+                if !occupied.insert((row, column)) {
+                    return Err(anyhow!("Table cells overlap at row {}, column {}.", row, column));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_model_table<W: Write>(
     writer: &mut W,
     model: &TableElement,
     report: &mut DocxGenerationReport,
 ) -> Result<()> {
+    validate_table_model(model)?;
     let mut rows_by_index: BTreeMap<u32, Vec<&crate::engine::document_model::TableCell>> =
         BTreeMap::new();
     for cell in &model.cells {
@@ -978,6 +1009,25 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn table_model_validation_rejects_invalid_dimensions_and_overlaps() {
+        use crate::engine::document_model::TableCell;
+        let cell = |row, column| TableCell {
+            row, column, row_span: 1, column_span: 1,
+            text: Vec::new(), bounds: None, background: None,
+            vertical_alignment: None,
+        };
+        let mut model = TableElement {
+            table_id: 1, bounds: None, row_count: 2, column_count: 2,
+            cells: vec![cell(0, 0)], reading_order: 0,
+        };
+        assert!(validate_table_model(&model).is_ok());
+        model.cells.push(cell(0, 0));
+        assert!(validate_table_model(&model).is_err());
+        model.cells = vec![cell(2, 0)];
+        assert!(validate_table_model(&model).is_err());
+    }
+
     fn generator_rejects_a_doc_extension_instead_of_renaming_docx() {
         let path = std::env::temp_dir().join("not-a-real-doc.doc");
         assert!(ensure_docx_path(&path).is_err());
