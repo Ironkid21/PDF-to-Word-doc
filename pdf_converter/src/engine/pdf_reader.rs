@@ -445,7 +445,9 @@ fn transform_unit_square(matrix: [f64; 6]) -> Option<[f64; 4]> {
     }
     // Word's page-relative anchor currently represents axis-aligned images.
     // Do not claim exact placement for rotation or shear.
-    if matrix[1].abs() > 0.001 || matrix[2].abs() > 0.001 {
+    if matrix[1].abs() > 0.001 || matrix[2].abs() > 0.001
+        || matrix[0] <= 0.0 || matrix[3] <= 0.0
+    {
         return None;
     }
     let x1 = matrix[4];
@@ -869,6 +871,10 @@ mod tests {
         );
         assert_eq!(
             transform_unit_square([1.0, 0.25, 0.0, 1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            transform_unit_square([-10.0, 0.0, 0.0, 20.0, 5.0, 7.0]),
             None
         );
         assert_eq!(
