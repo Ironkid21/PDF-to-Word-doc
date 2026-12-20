@@ -1369,6 +1369,19 @@ mod tests {
             None,
             PageContentKind::ImageBasedCandidate,
         ));
+        page.text_blocks.push(TextBlock {
+            block_id: 99,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Text below the table".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 72.0, y: 400.0, width: 150.0, height: 12.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        });
         let result = ocr_result(vec![
             word("Name", 1, 1, 10, 10), word("Role", 1, 2, 180, 10),
             word("Alice", 2, 1, 10, 35), word("Designer", 2, 2, 180, 35),
@@ -1378,6 +1391,7 @@ mod tests {
         assert_eq!(page.tables.len(), 1);
         assert_eq!(page.tables[0].row_count, 3);
         assert_eq!(page.tables[0].column_count, 2);
+        assert!(page.tables[0].reading_order <= page.text_blocks[0].reading_order);
         assert!(page.text_blocks.iter().all(|block| block.origin != TextOrigin::Ocr));
     }
 
