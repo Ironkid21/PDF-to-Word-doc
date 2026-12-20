@@ -134,6 +134,7 @@ pub enum ImageOrigin {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageElement {
+    /// Unique page-local image instance, not the underlying PDF image XObject.
     pub image_id: u64,
     pub origin: ImageOrigin,
     pub width_pixels: Option<u32>,
@@ -146,13 +147,16 @@ pub struct ImageElement {
     /// in the disk-backed layout spool and released with that page model.
     #[serde(default)]
     pub encoded_jpeg: Option<Vec<u8>>,
-    /// Original PDF XObject identity used to associate its invocation with its placement.
+    /// Original PDF XObject identity shared by all of its invocation instances.
     #[serde(default)]
     pub pdf_object_id: Option<(u32, u16)>,
-    /// Whether the PDF invocation was represented as an axis-aligned page-space rectangle.
+    /// Whether this specific invocation has a safe axis-aligned page rectangle.
     #[serde(default)]
     pub placement_supported: bool,
+    #[serde(default)]
+    pub pdf_invocation_order: u32,
     pub bounds: Option<LayoutRect>,
+    /// Source page content-stream invocation order.
     pub reading_order: u32,
 }
 
@@ -238,7 +242,7 @@ impl PageLayoutModel {
 
         for image in page.images {
             let image_id = model.next_image_id;
-            model.next_image_id += 1;
+            model.next_image_id = model.next_image_id.saturating_add(1);
             model.images.push(ImageElement {
                 image_id,
                 origin: ImageOrigin::EmbeddedPdfImage,
@@ -250,6 +254,7 @@ impl PageLayoutModel {
                 encoded_jpeg: image.encoded_jpeg,
                 pdf_object_id: image.object_id,
                 placement_supported: image.placement_supported,
+                pdf_invocation_order: image.reading_order,
                 bounds: image.placement_pdf_points.map(|rect| LayoutRect {
                     x: rect[0],
                     y: rect[1],
@@ -257,7 +262,7 @@ impl PageLayoutModel {
                     height: rect[3] - rect[1],
                     coordinate_space: CoordinateSpace::PdfPoints,
                 }),
-                reading_order: u32::try_from(model.images.len()).unwrap_or(u32::MAX),
+                reading_order: image.reading_order,
             });
         }
 
