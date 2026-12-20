@@ -103,12 +103,7 @@ struct AuthFailureState {
 
 const AUTH_FAILURE_THRESHOLD: u8 = 5;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
-const AUTH_MAX_LOCKOUT: Duration = Duration::from_secs(5 * 60);
-
-fn auth_lockout_duration(failures: u8) -> Duration {
-    let exponent = failures.saturating_sub(AUTH_FAILURE_THRESHOLD).min(3) as u32;
-    AUTH_LOCKOUT.saturating_mul(1u32 << exponent).min(AUTH_MAX_LOCKOUT)
-}
+const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
 
 fn is_auth_blocked(
     failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
@@ -117,9 +112,12 @@ fn is_auth_blocked(
 ) -> bool {
     let Ok(mut entries) = failures.lock() else { return true; };
     match entries.get(&peer) {
-        Some(state) if state.blocked_until > now => true,
-        Some(_) => { entries.remove(&peer); false }
-        None => false,
+        Some(state) if state.failures >= AUTH_FAILURE_THRESHOLD && state.blocked_until > now => true,
+        Some(state) if state.failures >= AUTH_FAILURE_THRESHOLD => {
+            entries.remove(&peer);
+            false
+        }
+        Some(_) | None => false,
     }
 }
 
@@ -129,13 +127,19 @@ fn record_auth_failure(
     now: Instant,
 ) {
     if let Ok(mut entries) = failures.lock() {
+        if !entries.contains_key(&peer) && entries.len() >= MAX_TRACKED_AUTH_PEERS {
+            entries.retain(|_, state| state.failures >= AUTH_FAILURE_THRESHOLD && state.blocked_until > now);
+            if entries.len() >= MAX_TRACKED_AUTH_PEERS {
+                return;
+            }
+        }
         let state = entries.entry(peer).or_insert(AuthFailureState {
             failures: 0,
             blocked_until: now,
         });
         state.failures = state.failures.saturating_add(1);
         if state.failures >= AUTH_FAILURE_THRESHOLD {
-            state.blocked_until = now + auth_lockout_duration(state.failures);
+            state.blocked_until = now + AUTH_LOCKOUT;
         }
     }
 }
