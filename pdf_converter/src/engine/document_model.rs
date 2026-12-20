@@ -224,9 +224,13 @@ pub struct PageLayoutModel {
     /// PDF-point anchors into the same coordinate space as OCR boxes.
     #[serde(default)]
     pub raster_dimensions: Option<(u32, u32)>,
-    /// Writing systems observed in OCR text. This is not a language guess.
+    /// Writing systems observed in OCR text.
     #[serde(default)]
     pub detected_scripts: Vec<String>,
+    /// Reliably inferred ISO 639-3 languages for OCR lines when multiple
+    /// language models were selected and the line contains enough evidence.
+    #[serde(default)]
+    pub detected_languages: Vec<String>,
     next_block_id: u64,
     next_image_id: u64,
 }
@@ -251,6 +255,7 @@ impl PageLayoutModel {
             warnings: page.warnings,
             raster_dimensions: None,
             detected_scripts: Vec::new(),
+            detected_languages: Vec::new(),
             next_block_id: 1,
             next_image_id: 1,
         };
@@ -500,6 +505,19 @@ impl PageLayoutModel {
                 continue;
             }
 
+            let line_language = if result.languages.len() == 1 {
+                Some(result.languages[0].clone())
+            } else {
+                detect_ocr_language(&text, &result.languages)
+            };
+            if result.languages.len() > 1 {
+                if let Some(language) = line_language.as_ref() {
+                    if !self.detected_languages.contains(language) {
+                        self.detected_languages.push(language.clone());
+                    }
+                }
+            }
+
             let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
             self.text_blocks.push(TextBlock {
                 block_id: self.next_block_id,
@@ -508,7 +526,7 @@ impl PageLayoutModel {
                 spans: vec![TextSpan {
                     text,
                     style: TextStyle {
-                        language: (result.languages.len() == 1).then(|| result.languages[0].clone()),
+                        language: line_language,
                         ..TextStyle::default()
                     },
                 }],
@@ -863,6 +881,31 @@ fn raster_rect_to_pdf_points(
         .then_some(mapped)
 }
 
+/// Identifies a language only when the local trigram model reports a
+/// reliable result and that language is among the OCR models the user chose.
+/// Short lines and out-of-selection guesses deliberately remain unlabelled.
+fn detect_ocr_language(text: &str, requested_languages: &[String]) -> Option<String> {
+    let alphabetic_count = text.chars().filter(|character| character.is_alphabetic()).count();
+    if alphabetic_count < 20 || requested_languages.is_empty() {
+        return None;
+    }
+    let info = whatlang::detect(text)?;
+    if !info.is_reliable() || info.confidence() < 0.80 {
+        return None;
+    }
+
+    let detected = info.lang().code();
+    let is_requested = requested_languages.iter().any(|requested| {
+        let normalized = match requested.as_str() {
+            "chi_sim" | "chi_tra" => "cmn",
+            "fas" | "per" => "pes",
+            _ => requested.as_str(),
+        };
+        normalized.eq_ignore_ascii_case(detected)
+    });
+    is_requested.then(|| detected.to_string())
+}
+
 /// Conservatively infers a simple OCR table when at least three text rows
 /// have the same number of cells and stable column start positions. It does
 /// not infer borders, merged cells, or irregular layouts.
@@ -948,7 +991,6 @@ fn infer_ocr_table(
         }
     }
 
-    let language = (languages.len() == 1).then(|| languages[0].clone());
     let mut cells = Vec::new();
     let mut table_bounds: Option<LayoutRect> = None;
     let mut row_keys = HashSet::new();
@@ -974,14 +1016,20 @@ fn infer_ocr_table(
                 None => Some(cell_bounds),
             };
 
+            let cell_text = words_in_cell.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ");
+            let cell_language = if languages.len() == 1 {
+                Some(languages[0].clone())
+            } else {
+                detect_ocr_language(&cell_text, languages)
+            };
             cells.push(TableCell {
                 row: u32::try_from(row_index).ok()?,
                 column: u32::try_from(column_index).ok()?,
                 row_span: 1,
                 column_span: 1,
                 text: vec![TextSpan {
-                    text: words_in_cell.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
-                    style: TextStyle { language: language.clone(), ..TextStyle::default() },
+                    text: cell_text,
+                    style: TextStyle { language: cell_language, ..TextStyle::default() },
                 }],
                 bounds: Some(cell_bounds),
                 background: None,
@@ -1306,6 +1354,21 @@ mod tests {
             &words, &["eng".into()], 0, Some([0.0, 0.0, 595.0, 842.0]),
             (1200, 1600), 7,
         ).is_none());
+    }
+
+    #[test]
+    fn identifies_reliable_ocr_language_only_from_selected_models() {
+        let languages = vec!["eng".to_string(), "fra".to_string()];
+        let english = "This is a sufficiently long English sentence with common words.";
+        let french = "Ceci est une phrase française suffisamment longue pour identifier la langue.";
+        assert_eq!(detect_ocr_language(english, &languages).as_deref(), Some("eng"));
+        assert_eq!(detect_ocr_language(french, &languages).as_deref(), Some("fra"));
+        assert_eq!(detect_ocr_language("Hello there", &languages), None);
+        assert_eq!(
+            detect_ocr_language(english, &["deu".to_string()]),
+            None,
+            "a detector result outside the user's selected OCR models must not be assigned"
+        );
     }
 
     #[test]
