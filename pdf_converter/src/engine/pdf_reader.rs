@@ -487,8 +487,9 @@ mod tests {
                     "Height" => 2,
                     "ColorSpace" => "DeviceRGB",
                     "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
                 },
-                vec![0_u8; 12],
+                vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9],
             ));
             let mut xobjects = Dictionary::new();
             xobjects.set("Im1", image_id);
@@ -588,6 +589,7 @@ mod tests {
             assert_eq!(page.images.len(), 1);
             assert_eq!(page.images[0].width, 2);
             assert_eq!(page.images[0].height, 2);
+            assert_eq!(page.images[0].encoded_jpeg.as_deref(), Some(&[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9][..]));
             Ok(())
         }).unwrap();
 
