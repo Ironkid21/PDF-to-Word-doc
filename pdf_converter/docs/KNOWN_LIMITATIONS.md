@@ -59,3 +59,9 @@ This project is still an early application foundation, not a completed PDF-to-Wo
 The Windows GitHub Actions workflow runs cargo check --all-targets and cargo test --all-targets. Check the Actions tab for the latest commit before treating the newest changes as validated.
 
 Do not use this foundation as a production converter until the remaining components are implemented and the application has passed representative Windows conversion tests.
+
+## Composite Type 0/CID font positioning
+
+- Horizontal advance measurement currently supports Type 0 fonts only when the Encoding is `Identity-H`, there is exactly one CIDFontType0/CIDFontType2 descendant, and the descendant's `DW`/`W` metrics are structurally valid.
+- The implementation reads two-byte big-endian character codes as CIDs and supports both CID `W` array forms (explicit width arrays and start/end ranges), with `DW` defaulting to 1000 when absent.
+- Embedded/predefined non-Identity CMaps, Identity-V/vertical writing, multi-descendant fonts, and malformed or incomplete codes remain on the text-only fallback. This does not yet calculate per-glyph coordinates.
