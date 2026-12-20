@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::{
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
     path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender, TryRecvError}, Arc},
     thread::{self, JoinHandle},
@@ -177,14 +177,30 @@ impl WorkerHandle {
                             }
                         }
                     });
+                const MAX_WORKER_RUNTIME: Duration = Duration::from_secs(12 * 60 * 60);
+                const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(10);
+                let started_at = Instant::now();
                 let mut cancel_sent = false;
+                let mut cancel_deadline = None;
+                let mut timeout_triggered = false;
                 let status = loop {
-                    if !cancel_sent && cancel_receiver.try_recv().is_ok() {
+                    let user_cancelled = cancel_receiver.try_recv().is_ok();
+                    let runtime_expired = started_at.elapsed() >= MAX_WORKER_RUNTIME;
+                    if !cancel_sent && (user_cancelled || runtime_expired) {
+                        timeout_triggered = runtime_expired && !user_cancelled;
                         if serde_json::to_writer(&mut child_stdin, &serde_json::json!({"type":"cancel"})).is_ok()
                             && child_stdin.write_all(b"\n").is_ok() {
                             let _ = child_stdin.flush();
                             cancel_sent = true;
+                            cancel_deadline = Some(Instant::now() + CANCEL_GRACE_PERIOD);
                         }
+                    }
+                    if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        // A child may be blocked in a native OCR/PDF/Office call
+                        // and unable to observe cooperative cancellation. Bound
+                        // shutdown so the GUI cannot retain a stuck worker forever.
+                        let _ = child.kill();
+                        break child.wait().ok();
                     }
                     match child.try_wait() {
                         Ok(Some(status)) => break Some(status),
@@ -192,16 +208,23 @@ impl WorkerHandle {
                         Err(error) => {
                             let _ = event_sender.send(WorkerEvent::Error { input_name: None,
                                 method: None, message: format!("Could not monitor worker process: {error}") });
-                            break None;
+                            let _ = child.kill();
+                            break child.wait().ok();
                         }
                     }
                 };
                 drop(child_stdin);
                 if let Ok(reader) = reader { let _ = reader.join(); }
                 if !finished.load(Ordering::Acquire) {
-                    let message = match status {
-                        Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
-                        None => "Worker process monitoring stopped before completion.".to_string(),
+                    let message = if timeout_triggered {
+                        "Worker exceeded the 12-hour safety limit and did not stop within the 10-second cancellation grace period.".to_string()
+                    } else if cancel_sent {
+                        "Worker did not stop within the 10-second cancellation grace period after cancellation; the process was terminated.".to_string()
+                    } else {
+                        match status {
+                            Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
+                            None => "Worker process monitoring stopped before completion.".to_string(),
+                        }
                     };
                     let _ = event_sender.send(WorkerEvent::Error { input_name: None, method: None, message });
                     let _ = event_sender.send(WorkerEvent::Finished {
