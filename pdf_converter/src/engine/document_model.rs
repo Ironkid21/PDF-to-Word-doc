@@ -212,6 +212,10 @@ pub struct PageLayoutModel {
     /// Per-character PDF positions retained independently of paragraph grouping.
     #[serde(default)]
     pub glyph_positions: Vec<GlyphPosition>,
+    /// Maps each original positioned-text line index to its reconstructed paragraph block ID.
+    /// Entries remain page-local and are serialized with the page spool.
+    #[serde(default)]
+    pub glyph_line_block_ids: Vec<u64>,
     pub images: Vec<ImageElement>,
     pub tables: Vec<TableElement>,
     pub columns: Vec<ColumnRegion>,
@@ -237,6 +241,7 @@ impl PageLayoutModel {
             geometry: page.geometry,
             text_blocks: Vec::new(),
             glyph_positions: Vec::new(),
+            glyph_line_block_ids: Vec::new(),
             images: Vec::new(),
             tables: Vec::new(),
             columns: Vec::new(),
@@ -327,6 +332,7 @@ impl PageLayoutModel {
                 continue;
             }
             let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            self.glyph_line_block_ids.push(self.next_block_id);
             self.glyph_positions.extend(line.glyphs.iter().enumerate().map(|(index, glyph)| {
                 GlyphPosition {
                     source_line_index: reading_order,
