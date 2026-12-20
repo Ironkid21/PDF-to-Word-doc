@@ -349,9 +349,9 @@ pub fn extract_positioned_text(
                 current_origin = Some((state.matrix[4], state.matrix[5]));
                 append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, std::slice::from_ref(string), &mut current_width)?;
             }
-            // Graphics-state transforms, text rise, horizontal scaling and
-            // character/word spacing alter glyph placement. Do not claim exact
-            // positions when they are present until they are modelled.
+            // Graphics-state transforms and text rise still affect placement and remain
+            // unsupported. Horizontal scaling and character/word spacing are
+            // modelled in the simple-font advance calculation.
             "cm" | "q" | "Q" | "Ts" if in_text_object => {
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
@@ -381,8 +381,7 @@ pub fn extract_positioned_text(
                     &operation.operands,
                 )?);
             }
-            // These operators change glyph advance, not the line-origin anchor
-            // recorded here. Glyph-level widths are deliberately not emitted.
+            // PDF text-state operators that affect horizontal glyph advance.
             "Tz" => {
                 let value = operation.operands.first().ok_or_else(|| anyhow!("PDF Tz is missing its value"))?.as_float_f64()?;
                 if !value.is_finite() { return Err(anyhow!("PDF Tz is not finite")); }
