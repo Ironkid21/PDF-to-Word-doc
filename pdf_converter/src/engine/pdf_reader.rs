@@ -1058,4 +1058,70 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn resolves_image_placement_inside_nested_form_xobject() {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        }, vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]));
+
+        let form_resources = dictionary! {
+            "XObject" => dictionary! { "ImNested" => image_id },
+        };
+        let form_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 5.into(), 5.into()],
+            "Resources" => form_resources,
+        }, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 10.into(), 10.into()]),
+                Operation::new("Do", vec![Object::Name(b"ImNested".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+
+        let page_resources = dictionary! {
+            "XObject" => dictionary! { "Fm1" => form_id },
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 100.into(), 100.into()]),
+                Operation::new("Do", vec![Object::Name(b"Fm1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => page_resources,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+
+        let mut warnings = Vec::new();
+        let placements = inspect_image_invocations(&document, page_id, Some(0), &mut warnings);
+        assert_eq!(
+            placements.get(&image_id),
+            Some(&vec![(0, Some([210.0, 210.0, 230.0, 230.0]))])
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
 }
