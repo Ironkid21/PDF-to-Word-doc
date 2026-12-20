@@ -7,6 +7,7 @@ pub fn show(
     methods: &[ConversionMethod],
     status: &str,
     progress: f32,
+    can_cancel: bool,
 ) -> bool {
     ui.heading(egui::RichText::new("Processing queue").size(30.0));
     ui.label(status);
@@ -54,5 +55,5 @@ pub fn show(
         .color(egui::Color32::GRAY),
     );
     ui.add_space(8.0);
-    ui.button("Cancel job").clicked()
+    ui.add_enabled(can_cancel, egui::Button::new("Cancel job")).clicked()
 }
