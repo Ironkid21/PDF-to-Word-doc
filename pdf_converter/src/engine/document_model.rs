@@ -477,7 +477,25 @@ impl PageLayoutModel {
                 None
             };
 
-            let exact_duplicate = existing_keys.contains(&key);
+            let exact_duplicate = existing_pdf_blocks.iter().any(|block| {
+                if duplicate_key(&block.plain_text()) != key {
+                    return false;
+                }
+                match (raster_bounds, block.bounds) {
+                    (Some(ocr_bounds), Some(pdf_bounds)) => {
+                        pdf_rect_to_raster_pixels(
+                            pdf_bounds,
+                            self.geometry.crop_box.or(self.geometry.media_box),
+                            (raster_width_px, raster_height_px),
+                        )
+                        .map(|native_bounds| intersection_over_area(native_bounds, ocr_bounds) >= 0.60)
+                        // If a supported transform cannot be established, retain
+                        // the historical exact-text fallback rather than guess.
+                        .unwrap_or(true)
+                    }
+                    _ => true,
+                }
+            });
             let spatial_duplicate = raster_bounds.is_some_and(|bounds| {
                 existing_pdf_blocks.iter().any(|block| {
                     block_text_covers_ocr_line(&block.plain_text(), &text)
@@ -1439,6 +1457,33 @@ mod tests {
         );
         assert_eq!(merged.ocr_lines_added, 0);
         assert_eq!(merged.duplicate_lines_suppressed, 1);
+    }
+
+    #[test]
+    fn retains_exact_matching_text_when_native_and_ocr_geometry_do_not_overlap() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::MixedContent,
+        ));
+        page.text_blocks.push(TextBlock {
+            block_id: 99,
+            kind: TextBlockKind::Unknown,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Repeated heading".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 300.0, y: 400.0, width: 100.0, height: 20.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        });
+        let merged = page.append_ocr_result(
+            &ocr_result(vec![word("Repeated", 1, 1, 10, 20), word("heading", 1, 2, 35, 20)]),
+            1200, 1600,
+        );
+        assert_eq!(merged.ocr_lines_added, 1);
+        assert_eq!(merged.duplicate_lines_suppressed, 0);
     }
 
     #[test]
