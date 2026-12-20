@@ -46,7 +46,7 @@ fn safe_file_name(path: &Path) -> Result<String> {
     let name = path.file_name().and_then(|value| value.to_str())
         .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .ok_or_else(|| anyhow!("LAN input has no valid UTF-8 filename"))?;
-    if name.chars().any(|character| character.is_control() || matches!(character, '/' | '\\\\')) {
+    if name.chars().any(|character| character.is_control() || matches!(character, '/' | '\\')) {
         return Err(anyhow!("LAN input filename contains an unsafe character"));
     }
     Ok(name.to_owned())
