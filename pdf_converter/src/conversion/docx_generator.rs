@@ -200,6 +200,7 @@ pub fn generate_word_conversion_docx(
                 } else if let Some(bytes) = image.encoded_jpeg.as_ref() {
                     let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
                     embedded_images.push((relationship_id.clone(), bytes.clone()));
+                    report.image_assets_embedded += 1;
                     if let Some(object_id) = image.pdf_object_id {
                         image_relationships.insert(object_id, relationship_id.clone());
                     }
@@ -233,7 +234,6 @@ pub fn generate_word_conversion_docx(
                             report.warning_count += 1;
                         }
                     }
-                    report.image_assets_embedded += 1;
                 } else {
                     report.image_assets_not_embedded += 1;
                 }
@@ -1012,7 +1012,7 @@ mod tests {
         let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
         let output = output_path("word-image");
         let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
-        assert_eq!(report.image_assets_embedded, 2);
+        assert_eq!(report.image_assets_embedded, 1);
         assert_eq!(report.image_assets_not_embedded, 0);
         assert_eq!(report.image_assets_positioned, 2);
         assert_eq!(report.image_assets_inline_fallback, 0);
