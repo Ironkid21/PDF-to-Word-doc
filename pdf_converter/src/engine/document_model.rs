@@ -295,8 +295,8 @@ impl PageLayoutModel {
 
     /// Adds selectable PDF text with line-origin anchors in PDF user space.
     ///
-    /// The current extraction phase knows each line's baseline origin and font
-    /// height, but not trustworthy glyph widths. A zero-width anchor is used
+    /// The current extraction phase knows each line's baseline origin, font
+    /// height and supported DeviceGray/RGB/CMYK fill colour, but not trustworthy glyph widths. A zero-width anchor is used
     /// intentionally: downstream code can use its x/y location without treating
     /// an estimated text width as measured geometry.
     fn add_positioned_pdf_text(
@@ -317,6 +317,7 @@ impl PageLayoutModel {
                     text: line.text.clone(),
                     style: TextStyle {
                         font_size_points: Some(line.font_size_points),
+                        color: line.color_rgb.map(|[red, green, blue]| RgbColor { red, green, blue }),
                         ..TextStyle::default()
                     },
                 }],
