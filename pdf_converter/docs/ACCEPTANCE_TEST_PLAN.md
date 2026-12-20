@@ -1,0 +1,57 @@
+# Windows Acceptance Test Plan
+
+This checklist supplements automated Rust tests. It is intentionally explicit about tests that CI cannot perform: opening the generated document in a real office application and checking page-level visual fidelity.
+
+## Automated checks
+
+Run from the `pdf_converter` directory:
+
+```powershell
+cargo check --all-targets
+cargo test --all-targets
+cargo build --release
+.\scripts\build-windows.ps1
+```
+
+The Windows CI workflow runs the compile checks, unit tests, optimized release build and ZIP packaging. The image-placement tests assert the generated DrawingML anchor and page-relative offsets.
+
+## Manual acceptance matrix
+
+Record the application build/commit, Windows version, input PDF, selected output method, and result for each test. Use copies of test files and compare output against the source PDF.
+
+| ID | Input / scenario | Expected result | Status |
+|---|---|---|---|
+| A01 | Digital PDF with selectable text | Text is editable; source wording and reading order are retained as far as supported. | Not run |
+| A02 | Scanned PDF with installed PDFium and Tesseract | OCR output is editable; pages without usable OCR show a visible warning/placeholder. | Not run |
+| A03 | Mixed PDF with native text and scanned pages | Native text and OCR content are both retained without silently dropping either source. | Not run |
+| A04 | One JPEG XObject with a simple axis-aligned transform on an unrotated page | Word Conversion embeds the original JPEG bytes and places the image at the source page-relative rectangle. | Automated regression; visual check pending |
+| A05 | Rotated page, rotated/sheared/mirrored image transform, or repeated image invocation | Conversion completes using the documented inline fallback and reports the unsupported placement. | Automated transform coverage; visual check pending |
+| A06 | Non-JPEG image encoding | Unsupported image bytes are not mislabeled as JPEG; conversion reports that the image was not embedded. | Not run |
+| A07 | Multi-page PDF with mixed page sizes/orientations | Word sections preserve supported page sizes/orientations and later pages continue converting. | Not run |
+| A08 | Multi-column PDF | Text remains editable and detected column transitions are represented conservatively. | Not run |
+| A09 | PDF containing tables | Supported table models produce valid editable Word tables; unsupported geometry is not fabricated. | Not run |
+| A10 | Bilingual Table output | Sentence rows are editable and retain source wording. Image embedding is not part of this output method. | Not run |
+| A11 | Legacy .doc export with LibreOffice configured | Export produces a real OLE-based .doc file and the output opens in a compatible office application. | Not run |
+| A12 | 30-file submission / ZIP input / duplicate PDFs | Intake limits, ZIP-as-one-item handling and duplicate detection behave as specified. | Not run |
+| A13 | Long PDF on an 8 GB Windows machine | Page-at-a-time processing remains usable without unbounded memory growth. | Not run |
+| A14 | Cancel a queued job and restart the app | Cancellation/history state is accurate; current limitations around in-progress operations are documented. | Not run |
+
+## Visual review criteria
+
+For each Word Conversion sample, check:
+- Image position, size and aspect ratio against the source page.
+- Text/image overlap, clipping and page-boundary placement.
+- Page dimensions, orientation, columns and page breaks.
+- Whether the document opens without a repair prompt in Microsoft Word or LibreOffice.
+- Whether output content is missing, duplicated or altered.
+
+## Exit criteria
+
+Do not mark the application release-ready until:
+1. Windows CI passes compile, unit-test and release-package steps.
+2. The package launches on a clean supported Windows 10/11 x64 environment.
+3. Representative digital, scanned and mixed PDFs have been converted and visually reviewed.
+4. Both Word output methods have been opened and checked in a real office application.
+5. Any known gaps are recorded in `KNOWN_LIMITATIONS.md`.
+
+Automated CI success alone is not evidence of visual PDF-to-Word fidelity.
