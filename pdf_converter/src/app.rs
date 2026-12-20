@@ -24,6 +24,7 @@ pub struct PdfConverterApp {
     lan_role: gui::lan_setup::LanRole,
     lan_host_address: String,
     lan_pairing_code: Zeroizing<String>,
+    lan_reconnect_job_id: String,
     lan_hosts: Vec<crate::lan::LanHostAdvertisement>,
     lan_host_status: String,
     lan_host_running: bool,
@@ -190,6 +191,7 @@ impl PdfConverterApp {
             lan_role: gui::lan_setup::LanRole::Client,
             lan_host_address: String::new(),
             lan_pairing_code: Zeroizing::new(String::new()),
+            lan_reconnect_job_id: String::new(),
             lan_hosts: Vec::new(),
             lan_host_status: String::new(),
             lan_host_running: false,
@@ -285,6 +287,31 @@ impl PdfConverterApp {
         self.lan_host_events = Some(event_rx);
         self.lan_host_running = true;
         self.lan_host_status = "Starting LAN host…".into();
+    }
+
+    fn reconnect_lan_results(&mut self) {
+        if self.lan_client_result.is_some() {
+            self.status = "A LAN transfer is already running.".into();
+            return;
+        }
+        let address = self.lan_host_address.trim().to_string();
+        let pairing = self.lan_pairing_code.to_string();
+        let job_id = self.lan_reconnect_job_id.trim().to_string();
+        if address.is_empty() || pairing.trim().len() < 8 || job_id.is_empty() {
+            self.status = "Enter the host address, pairing code and job ID.".into();
+            return;
+        }
+        let destination = PathBuf::from(self.settings_output_directory.trim());
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new().name("pdf-converter-lan-reconnect".into()).spawn(move || {
+            let result = crate::lan::download_results(&address, &pairing, &job_id, &destination)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        }).expect("LAN reconnect task could not be started");
+        self.job_id = Some(job_id);
+        self.lan_client_result = Some(receiver);
+        self.status = "Reconnecting to the host and retrieving retained results…".into();
+        self.stage = Stage::Processing;
     }
 
     fn stop_lan_host(&mut self) {
@@ -1100,9 +1127,11 @@ impl eframe::App for PdfConverterApp {
                         &self.lan_host_status,
                         self.lan_host_running,
                         &self.status,
+                        &mut self.lan_reconnect_job_id,
                     ) {
                         gui::lan_setup::LanSetupAction::StartHost => self.start_lan_host(),
                         gui::lan_setup::LanSetupAction::StopHost => self.stop_lan_host(),
+                        gui::lan_setup::LanSetupAction::ReconnectResults => self.reconnect_lan_results(),
                         gui::lan_setup::LanSetupAction::ContinueAsClient => next_stage = Some(Stage::Files),
                         gui::lan_setup::LanSetupAction::None => {}
                     }
