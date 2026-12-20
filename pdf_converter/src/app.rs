@@ -298,7 +298,7 @@ impl PdfConverterApp {
             return;
         }
         let address = self.lan_host_address.trim().to_string();
-        let pairing = self.lan_pairing_code.to_string();
+        let pairing = self.lan_pairing_code.as_str().to_owned();
         let job_id = self.lan_reconnect_job_id.trim().to_string();
         if address.is_empty() || pairing.trim().len() < 8 || job_id.is_empty() {
             self.status = "Enter the host address, pairing code and job ID.".into();
