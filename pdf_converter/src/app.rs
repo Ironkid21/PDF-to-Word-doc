@@ -305,9 +305,10 @@ impl PdfConverterApp {
             return;
         }
         let destination = PathBuf::from(self.settings_output_directory.trim());
+        let worker_job_id = job_id.clone();
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new().name("pdf-converter-lan-reconnect".into()).spawn(move || {
-            let result = crate::lan::download_results(&address, &pairing, &job_id, &destination)
+            let result = crate::lan::download_results(&address, &pairing, &worker_job_id, &destination)
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send(result);
         }).expect("LAN reconnect task could not be started");

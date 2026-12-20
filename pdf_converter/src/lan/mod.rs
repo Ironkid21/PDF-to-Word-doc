@@ -1000,7 +1000,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             authenticate_server(&mut stream, "local-pairing-secret").unwrap();
-            let received = receive_job(&mut stream).unwrap();
+            let mut received = receive_job(&mut stream).unwrap();
             let result_manifest = LanResultManifest {
                 protocol_version: LAN_PROTOCOL_VERSION,
                 job_id: received.manifest.job_id.clone(),
