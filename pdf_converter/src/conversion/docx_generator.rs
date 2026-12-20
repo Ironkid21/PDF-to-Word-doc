@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -1099,7 +1099,6 @@ mod tests {
         assert!(!xml.contains("<w:spacing"));
     }
 
-    #[test]
     #[test]
     fn table_model_validation_rejects_invalid_dimensions_and_overlaps() {
         use crate::engine::document_model::TableCell;
