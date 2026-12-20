@@ -375,8 +375,15 @@ fn inspect_image_placements(
                         let next = [v[0], v[1], v[2], v[3], v[4], v[5]];
                         ctm = multiply_pdf_matrices(ctm, next);
                     }
-                    _ => warnings.push("A malformed PDF cm transform prevented exact image placement.".into()),
+                    _ => {
+                        ctm = [f64::NAN; 6];
+                        warnings.push("A malformed PDF cm transform prevented exact image placement.".into());
+                    }
                 }
+            }
+            "cm" => {
+                ctm = [f64::NAN; 6];
+                warnings.push("A PDF cm operator with an invalid operand count prevented exact image placement.".into());
             }
             "Do" if operation.operands.len() == 1 => {
                 let Ok(name) = operation.operands[0].as_name() else { continue };
