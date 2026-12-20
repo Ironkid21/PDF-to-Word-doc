@@ -1125,6 +1125,29 @@ mod tests {
     }
 
     #[test]
+    fn package_validation_rejects_a_corrupted_zip_member_before_output_is_published() {
+        let path = output_path("corrupt-package");
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("[Content_Types].xml", options).unwrap();
+        zip.write_all(b"<Types/>").unwrap();
+        zip.start_file("_rels/.rels", options).unwrap();
+        zip.write_all(b"<Relationships/>").unwrap();
+        zip.start_file("word/document.xml", options).unwrap();
+        zip.write_all(b"integrity-marker-document-content").unwrap();
+        zip.finish().unwrap();
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let marker = b"integrity-marker-document-content";
+        let offset = bytes.windows(marker.len()).position(|window| window == marker).unwrap();
+        bytes[offset] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(validate_docx_package(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn word_conversion_embeds_supported_pdf_jpeg_and_relationship() {
         use lopdf::{content::{Content, Operation}, dictionary, Document, Object, Stream};
         let pdf_path = std::env::temp_dir().join(format!("image-docx-{}.pdf", Uuid::new_v4()));
