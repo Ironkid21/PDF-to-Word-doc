@@ -412,6 +412,9 @@ impl PageLayoutModel {
             .iter()
             .map(|block| duplicate_key(&block.plain_text()))
             .collect::<HashSet<_>>();
+        let can_compare_spatially = self.geometry.rotation_degrees
+            .is_some_and(|rotation| rotation.rem_euclid(360) == 0)
+            && self.geometry.crop_box.or(self.geometry.media_box).is_some();
 
         let mut words_by_line = BTreeMap::<(u32, u32, u32, u32), Vec<_>>::new();
         for word in &result.words {
@@ -481,8 +484,8 @@ impl PageLayoutModel {
                 if duplicate_key(&block.plain_text()) != key {
                     return false;
                 }
-                match (raster_bounds, block.bounds) {
-                    (Some(ocr_bounds), Some(pdf_bounds)) => {
+                match (can_compare_spatially, raster_bounds, block.bounds) {
+                    (true, Some(ocr_bounds), Some(pdf_bounds)) => {
                         pdf_rect_to_raster_pixels(
                             pdf_bounds,
                             self.geometry.crop_box.or(self.geometry.media_box),
@@ -496,7 +499,7 @@ impl PageLayoutModel {
                     _ => true,
                 }
             });
-            let spatial_duplicate = raster_bounds.is_some_and(|bounds| {
+            let spatial_duplicate = can_compare_spatially && raster_bounds.is_some_and(|bounds| {
                 existing_pdf_blocks.iter().any(|block| {
                     block_text_covers_ocr_line(&block.plain_text(), &text)
                         && block.bounds.is_some_and(|pdf_bounds| {
