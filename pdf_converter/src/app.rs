@@ -1191,6 +1191,7 @@ impl eframe::App for PdfConverterApp {
             ui.separator();
             ui.horizontal(|ui| {
                 if !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results)
+                    && !(self.stage == Stage::LanSetup && self.lan_host_running)
                     && self.password_request.is_none()
                     && ui.button("← Back").clicked()
                 {
