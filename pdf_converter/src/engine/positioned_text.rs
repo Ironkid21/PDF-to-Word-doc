@@ -171,12 +171,27 @@ fn measure_string_advance(bytes: &[u8], metrics: &SimpleFontMetrics, state: Text
 fn append_decoded(
     output: &mut String,
     encoding: &Encoding<'_>,
+    metrics: &SimpleFontMetrics,
+    state: TextState,
     operands: &[Object],
+    width: &mut f64,
 ) -> Result<()> {
     for operand in operands {
         match operand {
-            Object::String(bytes, _) => encoding.write_to_string(bytes, output)?,
-            Object::Array(items) => append_decoded(output, encoding, items)?,
+            Object::String(bytes, _) => {
+                encoding.write_to_string(bytes, output)?;
+                *width += measure_string_advance(bytes, metrics, state)?;
+            },
+            Object::Array(items) => {
+                for item in items {
+                    match item {
+                        Object::String(_, _) => append_decoded(output, encoding, metrics, state, std::slice::from_ref(item), width)?,
+                        Object::Integer(value) => *width -= (*value as f64) * state.font_size / 1000.0 * state.horizontal_scaling,
+                        Object::Real(value) if value.is_finite() => *width -= *value * state.font_size / 1000.0 * state.horizontal_scaling,
+                        _ => return Err(anyhow!("Invalid PDF TJ array item")),
+                    }
+                }
+            }
             Object::Integer(_) | Object::Real(_) => {}
             _ => return Err(anyhow!("Unsupported operand in PDF text-showing operator")),
         }
@@ -211,6 +226,8 @@ pub fn extract_positioned_text(
     let mut state = TextState::default();
     let mut active_encoding: Option<&Encoding<'_>> = None;
     let mut active_font: Option<FontMetadata> = None;
+    let mut active_metrics: Option<SimpleFontMetrics> = None;
+    let mut current_width = 0.0_f64;
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
@@ -222,7 +239,8 @@ pub fn extract_positioned_text(
                        origin: &mut Option<(f64, f64)>,
                        lines: &mut Vec<PositionedTextLine>,
                        state: TextState,
-                       active_font: Option<&FontMetadata>| {
+                       active_font: Option<&FontMetadata>,
+                       width: &mut f64| {
         if !text.is_empty() {
             if let Some((x, y)) = *origin {
                 lines.push(PositionedTextLine {
@@ -234,19 +252,20 @@ pub fn extract_positioned_text(
                     font_family: active_font.and_then(|font| font.family.clone()),
                     bold: active_font.is_some_and(|font| font.bold),
                     italic: active_font.is_some_and(|font| font.italic),
-                    width_points: None,
+                    width_points: Some(*width * state.matrix[0].abs()),
                 });
             } else {
                 text.clear();
             }
         }
         *origin = None;
+        *width = 0.0;
     };
 
     for operation in &content.operations {
         match operation.operator.as_ref() {
             "BT" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let fill_color = state.fill_color;
                 state = TextState::default();
                 state.fill_color = fill_color;
@@ -274,6 +293,7 @@ pub fn extract_positioned_text(
                 let font = fonts.get(font_name)
                     .ok_or_else(|| anyhow!("PDF text uses an unresolved font dictionary"))?;
                 active_font = Some(font_metadata(font));
+                active_metrics = simple_font_metrics(font, document);
             }
             "TL" => {
                 state.leading = operation.operands.first()
@@ -309,7 +329,7 @@ pub fn extract_positioned_text(
                 if current_origin.is_none() {
                     current_origin = Some((state.matrix[4], state.matrix[5]));
                 }
-                append_decoded(&mut current_text, encoding, &operation.operands)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
             }
             "'" => {
                 state.translate(0.0, -state.leading);
@@ -327,7 +347,7 @@ pub fn extract_positioned_text(
                 let string = operation.operands.get(2)
                     .ok_or_else(|| anyhow!("PDF double-quote operator is missing its string"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, std::slice::from_ref(string))?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, std::slice::from_ref(string), &mut current_width)?;
             }
             // Graphics-state transforms, text rise, horizontal scaling and
             // character/word spacing alter glyph placement. Do not claim exact
@@ -363,7 +383,13 @@ pub fn extract_positioned_text(
             }
             // These operators change glyph advance, not the line-origin anchor
             // recorded here. Glyph-level widths are deliberately not emitted.
-            "Tz" | "Tc" | "Tw" => {}
+            "Tz" => {
+                let value = operation.operands.first().ok_or_else(|| anyhow!("PDF Tz is missing its value"))?.as_float_f64()?;
+                if !value.is_finite() { return Err(anyhow!("PDF Tz is not finite")); }
+                state.horizontal_scaling = value / 100.0;
+            }
+            "Tc" => state.character_spacing = operation.operands.first().ok_or_else(|| anyhow!("PDF Tc is missing its value"))?.as_float_f64()?,
+            "Tw" => state.word_spacing = operation.operands.first().ok_or_else(|| anyhow!("PDF Tw is missing its value"))?.as_float_f64()?,
             _ => {}
         }
     }
