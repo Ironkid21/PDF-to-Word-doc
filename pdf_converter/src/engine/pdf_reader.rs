@@ -1085,7 +1085,7 @@ mod tests {
         }, Content {
             operations: vec![
                 Operation::new("q", vec![]),
-                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 10.into(), 10.into()]),
+                Operation::new("cm", vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 10.into()]),
                 Operation::new("Do", vec![Object::Name(b"ImNested".to_vec())]),
                 Operation::new("Q", vec![]),
             ],
@@ -1097,7 +1097,7 @@ mod tests {
         let content_id = document.add_object(Stream::new(dictionary! {}, Content {
             operations: vec![
                 Operation::new("q", vec![]),
-                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 100.into(), 100.into()]),
+                Operation::new("cm", vec![1.into(), 0.into(), 0.into(), 1.into(), 100.into(), 100.into()]),
                 Operation::new("Do", vec![Object::Name(b"Fm1".to_vec())]),
                 Operation::new("Q", vec![]),
             ],
@@ -1119,7 +1119,7 @@ mod tests {
         let placements = inspect_image_invocations(&document, page_id, Some(0), &mut warnings);
         assert_eq!(
             placements.get(&image_id),
-            Some(&vec![(0, Some([210.0, 210.0, 230.0, 230.0]))])
+            Some(&vec![(0, Some([125.0, 125.0, 127.0, 127.0]))])
         );
         assert!(warnings.is_empty(), "{warnings:?}");
     }
