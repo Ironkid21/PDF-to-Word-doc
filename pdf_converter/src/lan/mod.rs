@@ -111,7 +111,7 @@ impl LanHost {
     pub fn accept_job(&self, timeout: Duration) -> Result<ReceivedLanJob> {
         let deadline = Instant::now() + timeout;
         let mut stream = loop {
-            match listener.accept() {
+            match self.listener.accept() {
                 Ok((stream, _peer)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
@@ -124,7 +124,7 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, pairing_code)?;
+        authenticate_server(&mut stream, &self.pairing_code)?;
         receive_job(&mut stream)
     }
 }
@@ -498,7 +498,7 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
 pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut stream = loop {
-        match self.listener.accept() {
+        match listener.accept() {
             Ok((stream, _peer)) => break stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
@@ -511,7 +511,7 @@ pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout
     };
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    authenticate_server(&mut stream, &self.pairing_code)?;
+    authenticate_server(&mut stream, pairing_code)?;
     let request: LanResultRequest = read_json_frame(&mut stream)?;
     if request.action != "download_results" {
         return Err(anyhow!("Unsupported LAN request"));
