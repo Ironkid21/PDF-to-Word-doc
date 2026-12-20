@@ -14,6 +14,7 @@ pub enum LanSetupAction {
     StartHost,
     ContinueAsClient,
     StopHost,
+    ReconnectResults,
 }
 
 pub fn show(
@@ -25,6 +26,7 @@ pub fn show(
     host_status: &str,
     host_running: bool,
     status: &str,
+    reconnect_job_id: &mut String,
 ) -> LanSetupAction {
     let mut action = LanSetupAction::None;
     ui.heading(egui::RichText::new("LAN workspace").size(30.0));
@@ -75,6 +77,16 @@ pub fn show(
                 egui::Button::new("Continue to files →"),
             ).clicked() {
                 action = LanSetupAction::ContinueAsClient;
+            }
+            ui.add_space(14.0);
+            ui.separator();
+            ui.label("Retrieve a completed job after a dropped connection");
+            ui.add(egui::TextEdit::singleline(reconnect_job_id).hint_text("Paste the saved job ID").desired_width(320.0));
+            if ui.add_enabled(
+                !host_address.trim().is_empty() && pairing_code.trim().len() >= 8 && !reconnect_job_id.trim().is_empty(),
+                egui::Button::new("Reconnect and download results"),
+            ).clicked() {
+                action = LanSetupAction::ReconnectResults;
             }
         }
     }
