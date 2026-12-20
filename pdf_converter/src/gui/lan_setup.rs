@@ -104,7 +104,7 @@ pub fn show(
     }
     if !status.is_empty() {
         ui.add_space(12.0);
-        ui.label(status);
+        ui.label(status.as_str());
     }
     action
 }
