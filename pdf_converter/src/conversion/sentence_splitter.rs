@@ -269,6 +269,30 @@ mod tests {
     }
 
     #[test]
+    fn callback_sentence_stream_matches_collected_sentence_output() {
+        let spans = plain("First sentence. Second sentence. Final fragment");
+        let collected = split_styled_spans_into_sentences(&spans);
+        let mut streamed = Vec::new();
+        for_each_styled_sentence(&spans, |sentence| {
+            streamed.push(sentence);
+            Ok::<(), std::convert::Infallible>(())
+        }).unwrap();
+        assert_eq!(streamed, collected);
+    }
+
+    #[test]
+    fn callback_sentence_stream_stops_when_the_writer_fails() {
+        let spans = plain("First sentence. Second sentence.");
+        let mut emitted = 0usize;
+        let result = for_each_styled_sentence(&spans, |_sentence| {
+            emitted += 1;
+            Err::<(), _>("simulated output failure")
+        });
+        assert_eq!(result, Err("simulated output failure"));
+        assert_eq!(emitted, 1);
+    }
+
+    #[test]
     fn splits_complete_sentences_and_keeps_full_stop() {
         let sentences = split_styled_spans_into_sentences(&plain(
             "First sentence. Second sentence. Third sentence.",
