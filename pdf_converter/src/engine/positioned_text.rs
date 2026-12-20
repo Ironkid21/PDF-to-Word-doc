@@ -21,6 +21,9 @@ pub struct PositionedTextLine {
     pub y: f64,
     /// Effective font height in PDF points.
     pub font_size_points: f32,
+    /// DeviceGray, DeviceRGB or DeviceCMYK non-stroking text colour, converted to RGB.
+    #[serde(default)]
+    pub color_rgb: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,11 +31,12 @@ struct TextState {
     matrix: [f64; 6],
     font_size: f64,
     leading: f64,
+    fill_color: Option<[u8; 3]>,
 }
 
 impl Default for TextState {
     fn default() -> Self {
-        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0 }
+        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None }
     }
 }
 
@@ -62,6 +66,30 @@ fn floats<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
         *value = operand.as_float_f64().ok()?;
     }
     Some(values)
+}
+
+/// Converts PDF DeviceGray, DeviceRGB and DeviceCMYK non-stroking colours to RGB.
+fn parse_non_stroking_color(operator: &str, operands: &[Object]) -> Result<[u8; 3]> {
+    let values = match operator {
+        "g" => floats::<1>(operands).map(|v| v.to_vec()),
+        "rg" => floats::<3>(operands).map(|v| v.to_vec()),
+        "k" => floats::<4>(operands).map(|v| v.to_vec()),
+        _ => None,
+    }.ok_or_else(|| anyhow!("PDF {operator} colour operator has invalid operands"))?;
+    if values.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+        return Err(anyhow!("PDF {operator} colour components must be finite values between 0 and 1"));
+    }
+    let rgb = match operator {
+        "g" => [values[0], values[0], values[0]],
+        "rg" => [values[0], values[1], values[2]],
+        "k" => [
+            (1.0 - values[0]) * (1.0 - values[3]),
+            (1.0 - values[1]) * (1.0 - values[3]),
+            (1.0 - values[2]) * (1.0 - values[3]),
+        ],
+        _ => unreachable!(),
+    };
+    Ok(rgb.map(|component| (component * 255.0).round() as u8))
 }
 
 fn append_decoded(
@@ -109,6 +137,8 @@ pub fn extract_positioned_text(
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
+    // PDF q/Q saves and restores the non-stroking colour as part of graphics state.
+    let mut fill_color_stack: Vec<Option<[u8; 3]>> = Vec::new();
     let mut current_origin: Option<(f64, f64)> = None;
 
     let finish_line = |text: &mut String,
@@ -122,6 +152,7 @@ pub fn extract_positioned_text(
                     x,
                     y,
                     font_size_points: state.line_height().max(state.font_size).max(0.0) as f32,
+                    color_rgb: state.fill_color,
                 });
             } else {
                 text.clear();
@@ -134,7 +165,9 @@ pub fn extract_positioned_text(
         match operation.operator.as_ref() {
             "BT" => {
                 finish_line(&mut current_text, &mut current_origin, &mut lines, state);
+                let fill_color = state.fill_color;
                 state = TextState::default();
+                state.fill_color = fill_color;
                 current_origin = None;
                 in_text_object = true;
             }
@@ -214,7 +247,32 @@ pub fn extract_positioned_text(
             "cm" | "q" | "Q" | "Ts" if in_text_object => {
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
-            "cm" | "q" | "Q" | "Ts" => {}
+            "cm" | "Ts" => {}
+            "q" if !in_text_object => fill_color_stack.push(state.fill_color),
+            "Q" if !in_text_object => {
+                state.fill_color = fill_color_stack.pop()
+                    .ok_or_else(|| anyhow!("PDF graphics-state restore has no matching save"))?;
+            }
+            // Custom colour spaces are not decoded yet. Clear the colour rather
+            // than carrying a stale Device colour into the output.
+            "cs" | "sc" | "scn" => {
+                if !current_text.is_empty() {
+                    return Err(anyhow!("A PDF text line uses an unsupported custom fill colour"));
+                }
+                state.fill_color = None;
+            }
+            // Non-stroking colour operators control the fill colour used by
+            // ordinary PDF text rendering. A mid-line colour change is kept on
+            // the conservative text-only path rather than mis-styling the line.
+            "g" | "rg" | "k" => {
+                if !current_text.is_empty() {
+                    return Err(anyhow!("A PDF text line changes fill colour mid-line; exact styled spans are not yet supported"));
+                }
+                state.fill_color = Some(parse_non_stroking_color(
+                    operation.operator.as_ref(),
+                    &operation.operands,
+                )?);
+            }
             // These operators change glyph advance, not the line-origin anchor
             // recorded here. Glyph-level widths are deliberately not emitted.
             "Tz" | "Tc" | "Tw" => {}
@@ -228,6 +286,33 @@ pub fn extract_positioned_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_device_gray_to_rgb() {
+        let color = parse_non_stroking_color("g", &[Object::Real(0.5)]).unwrap();
+        assert_eq!(color, [128, 128, 128]);
+    }
+
+    #[test]
+    fn preserves_device_rgb_components() {
+        let color = parse_non_stroking_color("rg", &[
+            Object::Real(1.0), Object::Real(0.25), Object::Real(0.0),
+        ]).unwrap();
+        assert_eq!(color, [255, 64, 0]);
+    }
+
+    #[test]
+    fn converts_device_cmyk_to_rgb() {
+        let color = parse_non_stroking_color("k", &[
+            Object::Real(0.0), Object::Real(1.0), Object::Real(1.0), Object::Real(0.0),
+        ]).unwrap();
+        assert_eq!(color, [255, 0, 0]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_color_components() {
+        assert!(parse_non_stroking_color("g", &[Object::Real(1.5)]).is_err());
+    }
 
     #[test]
     fn text_state_translation_respects_text_matrix() {
