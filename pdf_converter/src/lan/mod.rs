@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn upload_job_streams_and_hash_verifies_files() {
-        let input = tempfile::NamedTempFile::new().unwrap();
+        let input = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
         std::fs::write(input.path(), b"%PDF-1.7\nminimal test fixture").unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();

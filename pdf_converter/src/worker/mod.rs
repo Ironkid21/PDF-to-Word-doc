@@ -259,9 +259,10 @@ impl WorkerHandle {
 /// Sends the worker's cooperative cancellation command over its JSON-lines
 /// control channel. Kept separate so broken-pipe behaviour is testable.
 fn send_cancel_command(writer: &mut impl Write) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, &serde_json::json!({"type":"cancel"}))
+    let mut command = serde_json::to_vec(&serde_json::json!({"type":"cancel"}))
         .map_err(io::Error::other)?;
-    writer.write_all(b"\n")?;
+    command.push(b'\n');
+    writer.write_all(&command)?;
     writer.flush()
 }
 
