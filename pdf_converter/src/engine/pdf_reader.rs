@@ -892,6 +892,59 @@ mod tests {
     }
 
     #[test]
+    fn records_repeated_image_xobject_invocations_in_content_order() {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 3,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        }, vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]));
+        let resources = dictionary! {
+            "XObject" => dictionary! { "Im1" => image_id },
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![10.into(), 0.into(), 0.into(), 10.into(), 10.into(), 20.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![20.into(), 0.into(), 0.into(), 20.into(), 40.into(), 50.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+
+        let mut warnings = Vec::new();
+        let placements = inspect_image_invocations(&document, page_id, Some(0), &mut warnings);
+        assert_eq!(
+            placements.get(&image_id),
+            Some(&vec![
+                (0, Some([10.0, 20.0, 20.0, 30.0])),
+                (1, Some([40.0, 50.0, 60.0, 70.0])),
+            ])
+        );
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn image_transform_rejects_rotation_and_shear() {
         assert_eq!(
             transform_unit_square([0.0, 1.0, -1.0, 0.0, 50.0, 60.0]),
