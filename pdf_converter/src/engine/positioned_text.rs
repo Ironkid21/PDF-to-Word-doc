@@ -135,6 +135,18 @@ fn parse_non_stroking_color(operator: &str, operands: &[Object]) -> Result<[u8; 
 #[derive(Debug, Clone)]
 struct SimpleFontMetrics { widths: [Option<f64>; 256] }
 
+#[derive(Debug, Clone)]
+struct CidFontMetrics {
+    widths: BTreeMap<u32, f64>,
+    default_width: f64,
+}
+
+#[derive(Debug, Clone)]
+enum FontMetrics {
+    Simple(SimpleFontMetrics),
+    IdentityH(CidFontMetrics),
+}
+
 fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<SimpleFontMetrics> {
     let subtype = font.get(b"Subtype").ok()?.as_name().ok()?;
     if subtype != b"Type1" && subtype != b"TrueType" && subtype != b"MMType1" && subtype != b"Type3" { return None; }
@@ -158,12 +170,76 @@ fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<
     Some(SimpleFontMetrics { widths: result })
 }
 
-fn measure_string_advance(bytes: &[u8], metrics: &SimpleFontMetrics, state: TextState) -> Result<f64> {
+/// Supports the unambiguous Identity-H mapping where each two-byte character
+/// code is the CID used by the single descendant CIDFont.
+fn identity_h_cid_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<CidFontMetrics> {
+    if font.get(b"Subtype").ok()?.as_name().ok()? != b"Type0" { return None; }
+    if font.get(b"Encoding").ok()?.as_name().ok()? != b"Identity-H" { return None; }
+    let descendants = font.get_deref(b"DescendantFonts", document).ok()?.as_array().ok()?;
+    if descendants.len() != 1 { return None; }
+    let (_, descendant) = document.dereference(&descendants[0]).ok()?;
+    let cid_font = descendant.as_dict().ok()?;
+    let subtype = cid_font.get(b"Subtype").ok()?.as_name().ok()?;
+    if subtype != b"CIDFontType0" && subtype != b"CIDFontType2" { return None; }
+    let default_width = match cid_font.get(b"DW").and_then(Object::as_float_f64) {
+        Ok(value) if value.is_finite() && value >= 0.0 => value,
+        Ok(_) => return None,
+        Err(_) => 1000.0,
+    };
+    let mut widths = BTreeMap::new();
+    if let Ok(array) = cid_font.get_deref(b"W", document).and_then(Object::as_array) {
+        let mut index = 0;
+        while index < array.len() {
+            let first_cid = u32::try_from(array[index].as_i64().ok()?).ok()?;
+            index += 1;
+            let next = array.get(index)?;
+            if let Ok(values) = next.as_array() {
+                index += 1;
+                for (offset, item) in values.iter().enumerate() {
+                    let cid = first_cid.checked_add(offset as u32)?;
+                    let width = item.as_float_f64().ok()?;
+                    if !width.is_finite() || width < 0.0 { return None; }
+                    widths.insert(cid, width);
+                }
+            } else {
+                let last_cid = u32::try_from(next.as_i64().ok()?).ok()?;
+                let width = array.get(index + 1)?.as_float_f64().ok()?;
+                if last_cid < first_cid || !width.is_finite() || width < 0.0 { return None; }
+                if last_cid - first_cid > 65_535 { return None; }
+                for cid in first_cid..=last_cid { widths.insert(cid, width); }
+                index += 2;
+            }
+        }
+    }
+    Some(CidFontMetrics { widths, default_width })
+}
+
+fn font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<FontMetrics> {
+    simple_font_metrics(font, document).map(FontMetrics::Simple)
+        .or_else(|| identity_h_cid_metrics(font, document).map(FontMetrics::IdentityH))
+}
+
+fn measure_string_advance(bytes: &[u8], metrics: &FontMetrics, state: TextState) -> Result<f64> {
     let mut advance = 0.0;
-    for code in bytes {
-        let glyph = metrics.widths[*code as usize].ok_or_else(|| anyhow!("PDF simple font width is unavailable"))?;
-        advance += glyph * state.font_size / 1000.0 + state.character_spacing;
-        if *code == 32 { advance += state.word_spacing; }
+    match metrics {
+        FontMetrics::Simple(simple) => {
+            for code in bytes {
+                let glyph = simple.widths[*code as usize].ok_or_else(|| anyhow!("PDF simple font width is unavailable"))?;
+                advance += glyph * state.font_size / 1000.0 + state.character_spacing;
+                if *code == 32 { advance += state.word_spacing; }
+            }
+        }
+        FontMetrics::IdentityH(cid) => {
+            if bytes.len() % 2 != 0 {
+                return Err(anyhow!("Identity-H PDF text contains an incomplete two-byte character code"));
+            }
+            for pair in bytes.chunks_exact(2) {
+                let code = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+                let glyph = cid.widths.get(&code).copied().unwrap_or(cid.default_width);
+                advance += glyph * state.font_size / 1000.0 + state.character_spacing;
+                if code == 32 { advance += state.word_spacing; }
+            }
+        }
     }
     Ok(advance * state.horizontal_scaling)
 }
@@ -171,7 +247,7 @@ fn measure_string_advance(bytes: &[u8], metrics: &SimpleFontMetrics, state: Text
 fn append_decoded(
     output: &mut String,
     encoding: &Encoding<'_>,
-    metrics: &SimpleFontMetrics,
+    metrics: &FontMetrics,
     state: TextState,
     operands: &[Object],
     width: &mut f64,
@@ -226,7 +302,7 @@ pub fn extract_positioned_text(
     let mut state = TextState::default();
     let mut active_encoding: Option<&Encoding<'_>> = None;
     let mut active_font: Option<FontMetadata> = None;
-    let mut active_metrics: Option<SimpleFontMetrics> = None;
+    let mut active_metrics: Option<FontMetrics> = None;
     let mut current_width = 0.0_f64;
     let mut lines = Vec::new();
     let mut current_text = String::new();
@@ -293,7 +369,7 @@ pub fn extract_positioned_text(
                 let font = fonts.get(font_name)
                     .ok_or_else(|| anyhow!("PDF text uses an unresolved font dictionary"))?;
                 active_font = Some(font_metadata(font));
-                active_metrics = simple_font_metrics(font, document);
+                active_metrics = font_metrics(font, document);
             }
             "TL" => {
                 state.leading = operation.operands.first()
@@ -329,7 +405,7 @@ pub fn extract_positioned_text(
                 if current_origin.is_none() {
                     current_origin = Some((state.matrix[4], state.matrix[5]));
                 }
-                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported horizontal width metrics"))?, state, &operation.operands, &mut current_width)?;
             }
             "'" => {
                 state.translate(0.0, -state.leading);
@@ -487,5 +563,6 @@ mod tests {
         let mut font = lopdf::Dictionary::new();
         font.set("Subtype", Object::Name(b"Type0".to_vec()));
         assert!(simple_font_metrics(&font, &document).is_none());
+        assert!(font_metrics(&font, &document).is_none());
     }
 }
