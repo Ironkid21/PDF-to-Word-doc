@@ -522,7 +522,7 @@ fn write_glyph_positioned_lines<W: Write>(
         .filter(|span| span.text != " ")
         .map(|span| span.style.clone())
         .collect::<Vec<_>>();
-    if source_styles.len() < lines.len() {
+    if source_styles.len() != lines.len() {
         return Ok(false);
     }
 
