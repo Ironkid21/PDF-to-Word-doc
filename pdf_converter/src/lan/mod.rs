@@ -426,6 +426,206 @@ fn host_name() -> String {
         .unwrap_or_else(|_| "PDF Converter Host".to_string())
 }
 
+
+/// Durable host-side result metadata. Result bytes are copied into a stable
+/// per-job folder before a client is told that a job is ready.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanResultManifest {
+    pub protocol_version: u16,
+    pub job_id: String,
+    pub files: Vec<LanFileManifest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LanResultRequest {
+    action: String,
+    job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LanResultReply {
+    ready: bool,
+    message: String,
+    manifest: Option<LanResultManifest>,
+}
+
+/// Stores converted files under the user's local application-data directory.
+/// The caller should invoke this only after the worker has closed each output.
+pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultManifest> {
+    validate_job_id(job_id)?;
+    if outputs.is_empty() || outputs.len() > MAX_LAN_FILES * 2 {
+        return Err(anyhow!("A LAN result must contain between 1 and 60 output files"));
+    }
+    let root = lan_data_directory()?.join("results").join(job_id);
+    std::fs::create_dir_all(&root).context("Could not create durable LAN result folder")?;
+    let mut files = Vec::with_capacity(outputs.len());
+    for (index, source) in outputs.iter().enumerate() {
+        if !source.is_file() {
+            return Err(anyhow!("LAN output is missing: {}", source.display()));
+        }
+        let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("bin");
+        let safe_extension = extension.chars().take(8)
+            .filter(|character| character.is_ascii_alphanumeric()).collect::<String>();
+        let file_name = format!("result-{:02}.{}", index + 1, if safe_extension.is_empty() { "bin" } else { &safe_extension });
+        let destination = root.join(&file_name);
+        std::fs::copy(source, &destination)
+            .with_context(|| format!("Could not retain LAN result '{}'", source.display()))?;
+        let byte_length = destination.metadata()?.len();
+        if byte_length > MAX_LAN_FILE_BYTES {
+            let _ = std::fs::remove_file(&destination);
+            return Err(anyhow!("LAN result '{}' exceeds the 2 GB transfer limit", file_name));
+        }
+        files.push(LanFileManifest {
+            file_name,
+            byte_length,
+            sha256: sha256_file(&destination)?,
+        });
+    }
+    let manifest = LanResultManifest {
+        protocol_version: LAN_PROTOCOL_VERSION,
+        job_id: job_id.to_string(),
+        files,
+    };
+    let manifest_path = root.join("manifest.json");
+    let temporary = root.join("manifest.json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::rename(&temporary, &manifest_path)?;
+    Ok(manifest)
+}
+
+/// Handles one authenticated reconnect request for a previously completed job.
+/// The retained files stay on the host; each client retrieval is read-only.
+pub fn accept_result_download(&self, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = loop {
+        match self.listener.accept() {
+            Ok((stream, _peer)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(anyhow!("Timed out waiting for a LAN result request"));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error).context("Could not accept a LAN result request"),
+        }
+    };
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    authenticate_server(&mut stream, &self.pairing_code)?;
+    let request: LanResultRequest = read_json_frame(&mut stream)?;
+    if request.action != "download_results" {
+        return Err(anyhow!("Unsupported LAN request"));
+    }
+    validate_job_id(&request.job_id)?;
+    let root = lan_data_directory()?.join("results").join(&request.job_id);
+    let manifest: LanResultManifest = serde_json::from_slice(
+        &std::fs::read(root.join("manifest.json"))
+            .context("No completed results are retained for this job")?
+    ).context("Saved LAN result manifest is invalid")?;
+    write_json_frame(&mut stream, &LanResultReply {
+        ready: true,
+        message: "Results are ready".into(),
+        manifest: Some(manifest.clone()),
+    })?;
+    let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
+    for item in &manifest.files {
+        let path = root.join(&item.file_name);
+        if !path.is_file() || sha256_file(&path)? != item.sha256 {
+            return Err(anyhow!("A retained result failed host-side integrity verification"));
+        }
+        let mut file = File::open(path)?;
+        let mut remaining = item.byte_length;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..wanted])?;
+            if read == 0 { return Err(anyhow!("A retained result ended unexpectedly")); }
+            stream.write_all(&buffer[..read])?;
+            remaining -= read as u64;
+        }
+    }
+    Ok(())
+}
+
+/// Reconnects to a host and retrieves a completed job's retained outputs.
+/// Downloaded files are staged in a job-specific folder under destination.
+pub fn download_results(
+    address: impl ToSocketAddrs,
+    pairing_code: &str,
+    job_id: &str,
+    destination: &Path,
+) -> Result<Vec<PathBuf>> {
+    validate_job_id(job_id)?;
+    let socket_address = address.to_socket_addrs()?.next()
+        .ok_or_else(|| anyhow!("LAN host address did not resolve"))?;
+    let mut stream = TcpStream::connect_timeout(&socket_address, Duration::from_secs(10))
+        .context("Could not reconnect to the LAN host")?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    authenticate_client(&mut stream, pairing_code)?;
+    write_json_frame(&mut stream, &LanResultRequest {
+        action: "download_results".into(),
+        job_id: job_id.to_string(),
+    })?;
+    let reply: LanResultReply = read_json_frame(&mut stream)?;
+    if !reply.ready {
+        return Err(anyhow!("LAN host has not completed this job: {}", reply.message));
+    }
+    let manifest = reply.manifest.ok_or_else(|| anyhow!("LAN host returned no result manifest"))?;
+    if manifest.protocol_version != LAN_PROTOCOL_VERSION || manifest.job_id != job_id
+        || manifest.files.is_empty() || manifest.files.len() > MAX_LAN_FILES * 2 {
+        return Err(anyhow!("LAN host returned an invalid result manifest"));
+    }
+    std::fs::create_dir_all(destination)?;
+    let job_folder = destination.join(job_id);
+    std::fs::create_dir_all(&job_folder)?;
+    let mut outputs = Vec::with_capacity(manifest.files.len());
+    let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
+    for item in &manifest.files {
+        if item.file_name.is_empty() || item.file_name.len() > 255
+            || item.file_name.chars().any(|character| matches!(character, '/' | '\\' | ':'))
+            || item.byte_length > MAX_LAN_FILE_BYTES
+            || item.sha256.len() != 64
+            || !item.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(anyhow!("LAN host returned unsafe result metadata"));
+        }
+        let path = job_folder.join(&item.file_name);
+        let mut output = File::create(&path)?;
+        let mut hasher = Sha256::new();
+        let mut remaining = item.byte_length;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            stream.read_exact(&mut buffer[..wanted])
+                .context("LAN connection ended before all results were downloaded")?;
+            output.write_all(&buffer[..wanted])?;
+            hasher.update(&buffer[..wanted]);
+            remaining -= wanted as u64;
+        }
+        output.sync_all()?;
+        if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(&item.sha256) {
+            let _ = std::fs::remove_file(&path);
+            return Err(anyhow!("Downloaded result '{}' failed SHA-256 verification", item.file_name));
+        }
+        outputs.push(path);
+    }
+    Ok(outputs)
+}
+
+fn validate_job_id(job_id: &str) -> Result<()> {
+    if job_id.is_empty() || job_id.len() > 128
+        || !job_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        return Err(anyhow!("LAN job identifier is invalid"));
+    }
+    Ok(())
+}
+
+fn lan_data_directory() -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    Ok(base.join("PDF Converter").join("LAN"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
