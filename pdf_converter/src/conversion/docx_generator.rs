@@ -526,20 +526,22 @@ fn write_glyph_positioned_lines<W: Write>(
         return Ok(false);
     }
 
-    let mut previous_bottom: Option<f64> = None;
-    for (line_index, (source_line, mut line_glyphs)) in lines.into_iter().enumerate() {
+    for line_glyphs in lines.values_mut() {
         line_glyphs.sort_by_key(|glyph| glyph.glyph_index);
         if line_glyphs.is_empty() {
             return Ok(false);
         }
         let baseline = line_glyphs[0].y;
-        if line_glyphs.iter().any(|glyph| (glyph.y - baseline).abs() > 0.75) {
+        if line_glyphs.iter().any(|glyph| (glyph.y - baseline).abs() > 0.75)
+            || line_glyphs.windows(2).any(|pair| pair[1].x + 0.01 < pair[0].x)
+        {
             return Ok(false);
         }
-        if line_glyphs.windows(2).any(|pair| pair[1].x + 0.01 < pair[0].x) {
-            return Ok(false);
-        }
+    }
 
+    let mut previous_bottom: Option<f64> = None;
+    for (line_index, (_source_line, line_glyphs)) in lines.into_iter().enumerate() {
+        let baseline = line_glyphs[0].y;
         let first_x = line_glyphs[0].x;
         let top = page_top - baseline;
         let before = previous_bottom
@@ -550,12 +552,6 @@ fn write_glyph_positioned_lines<W: Write>(
         let indent = ((first_x - page_left).max(0.0) * 20.0).round().clamp(0.0, 31680.0) as u32;
         let before_twips = (before * 20.0).round().clamp(0.0, 31680.0) as u32;
         writer.write_all(b"<w:p><w:pPr>")?;
-        if indent > 0 {
-            write!(writer, "<w:ind w:left=\"{indent}\"/>")?;
-        }
-        if before_twips > 0 {
-            write!(writer, "<w:spacing w:before=\"{before_twips}\"/>")?;
-        }
         if line_glyphs.len() > 1 {
             writer.write_all(b"<w:tabs>")?;
             for glyph in line_glyphs.iter().skip(1) {
@@ -564,6 +560,12 @@ fn write_glyph_positioned_lines<W: Write>(
                 write!(writer, "<w:tab w:val=\"left\" w:pos=\"{position}\"/>")?;
             }
             writer.write_all(b"</w:tabs>")?;
+        }
+        if indent > 0 {
+            write!(writer, "<w:ind w:left=\"{indent}\"/>")?;
+        }
+        if before_twips > 0 {
+            write!(writer, "<w:spacing w:before=\"{before_twips}\"/>")?;
         }
         writer.write_all(b"</w:pPr>")?;
 
@@ -1229,6 +1231,48 @@ mod tests {
         assert!(xml.contains("<w:ind w:left=\"2000\"/>"));
         assert!(xml.contains("<w:spacing w:before=\"400\"/>"));
         assert!(xml.contains("Positioned text"));
+    }
+
+    #[test]
+    fn glyph_positions_emit_editable_runs_with_measured_tab_stops() {
+        use crate::engine::document_model::{
+            GlyphPosition, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 7,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![
+                TextSpan { text: "AB".into(), style: TextStyle::default() },
+                TextSpan { text: " ".into(), style: TextStyle::default() },
+                TextSpan { text: "CD".into(), style: TextStyle::default() },
+            ],
+            bounds: None,
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        };
+        let glyphs = vec![
+            GlyphPosition { source_line_index: 0, glyph_index: 0, text: "A".into(), x: 72.0, y: 720.0, advance_x: 5.0 },
+            GlyphPosition { source_line_index: 0, glyph_index: 1, text: "B".into(), x: 80.0, y: 720.0, advance_x: 5.0 },
+            GlyphPosition { source_line_index: 1, glyph_index: 0, text: "C".into(), x: 72.0, y: 706.0, advance_x: 5.0 },
+            GlyphPosition { source_line_index: 1, glyph_index: 1, text: "D".into(), x: 88.0, y: 706.0, advance_x: 5.0 },
+        ];
+        let refs = glyphs.iter().collect::<Vec<_>>();
+        let mut xml = Vec::new();
+        let mut previous = None;
+        let wrote = write_glyph_positioned_lines(
+            &mut xml, &block, &refs, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        assert!(wrote);
+        let xml = String::from_utf8(xml).unwrap();
+        assert_eq!(xml.matches("<w:p>").count(), 2);
+        assert_eq!(xml.matches("<w:tab/>").count(), 2);
+        assert!(xml.contains("<w:tab w:val=\"left\" w:pos=\"1600\"/>"));
+        assert!(xml.contains("<w:tab w:val=\"left\" w:pos=\"1760\"/>"));
+        assert!(xml.contains("<w:t xml:space=\"preserve\">A</w:t>"));
+        assert!(xml.contains("<w:t xml:space=\"preserve\">D</w:t>"));
     }
 
     #[test]
