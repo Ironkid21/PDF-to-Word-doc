@@ -54,6 +54,9 @@ pub struct LanJobManifest {
     pub protocol_version: u16,
     pub job_id: String,
     pub files: Vec<LanFileManifest>,
+    /// Conversion methods requested by the submitting client.
+    #[serde(default)]
+    pub methods: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -221,6 +224,17 @@ pub fn upload_job(
     job_id: impl Into<String>,
     files: &[PathBuf],
 ) -> Result<LanJobManifest> {
+    upload_job_with_methods(address, pairing_code, job_id, files, &["Color_Source".into()])
+}
+
+/// Uploads a job and includes the selected conversion methods in its manifest.
+pub fn upload_job_with_methods(
+    address: impl ToSocketAddrs,
+    pairing_code: &str,
+    job_id: impl Into<String>,
+    files: &[PathBuf],
+    methods: &[String],
+) -> Result<LanJobManifest> {
     if files.is_empty() || files.len() > MAX_LAN_FILES {
         return Err(anyhow!("A LAN job must contain between 1 and {MAX_LAN_FILES} PDF files"));
     }
@@ -238,10 +252,14 @@ pub fn upload_job(
         }
         metadata.push(LanFileManifest { file_name, byte_length: length, sha256: sha256_file(path)? });
     }
+    if methods.is_empty() || methods.iter().any(|method| !matches!(method.as_str(), "Color_Table" | "Color_Source")) {
+        return Err(anyhow!("LAN job contains unsupported conversion methods"));
+    }
     let manifest = LanJobManifest {
         protocol_version: LAN_PROTOCOL_VERSION,
         job_id: job_id.into(),
         files: metadata,
+        methods: methods.to_vec(),
     };
     let mut stream = TcpStream::connect_timeout(
         &address.to_socket_addrs()?.next().ok_or_else(|| anyhow!("LAN host address did not resolve"))?,
@@ -324,6 +342,9 @@ fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
     }
     if manifest.files.is_empty() || manifest.files.len() > MAX_LAN_FILES {
         return Err(anyhow!("LAN job file count must be between 1 and {MAX_LAN_FILES}"));
+    }
+    if manifest.methods.is_empty() || manifest.methods.iter().any(|method| !matches!(method.as_str(), "Color_Table" | "Color_Source")) {
+        return Err(anyhow!("LAN job contains unsupported conversion methods"));
     }
     let mut total = 0u64;
     for file in &manifest.files {
