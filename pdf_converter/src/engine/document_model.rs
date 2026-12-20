@@ -153,8 +153,6 @@ pub struct ImageElement {
     /// Whether this specific invocation has a safe axis-aligned page rectangle.
     #[serde(default)]
     pub placement_supported: bool,
-    #[serde(default)]
-    pub pdf_invocation_order: u32,
     pub bounds: Option<LayoutRect>,
     /// Source page content-stream invocation order.
     pub reading_order: u32,
@@ -254,7 +252,6 @@ impl PageLayoutModel {
                 encoded_jpeg: image.encoded_jpeg,
                 pdf_object_id: image.object_id,
                 placement_supported: image.placement_supported,
-                pdf_invocation_order: image.reading_order,
                 bounds: image.placement_pdf_points.map(|rect| LayoutRect {
                     x: rect[0],
                     y: rect[1],
@@ -726,6 +723,7 @@ mod tests {
                 object_id: None,
                 placement_pdf_points: None,
                 placement_supported: false,
+                reading_order: 0,
                 encoded_jpeg: None,
             }],
             warnings: Vec::new(),
