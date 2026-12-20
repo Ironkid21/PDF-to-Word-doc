@@ -9,13 +9,14 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -91,6 +92,61 @@ pub struct LanHost {
     pairing_code: String,
     advertisement: LanHostAdvertisement,
     discovery: LanDiscoveryResponder,
+    auth_failures: Mutex<HashMap<IpAddr, AuthFailureState>>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthFailureState {
+    failures: u8,
+    blocked_until: Instant,
+}
+
+const AUTH_FAILURE_THRESHOLD: u8 = 5;
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+const AUTH_MAX_LOCKOUT: Duration = Duration::from_secs(5 * 60);
+
+fn auth_lockout_duration(failures: u8) -> Duration {
+    let exponent = failures.saturating_sub(AUTH_FAILURE_THRESHOLD).min(3) as u32;
+    AUTH_LOCKOUT.saturating_mul(1u32 << exponent).min(AUTH_MAX_LOCKOUT)
+}
+
+fn is_auth_blocked(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+    now: Instant,
+) -> bool {
+    let Ok(mut entries) = failures.lock() else { return true; };
+    match entries.get(&peer) {
+        Some(state) if state.blocked_until > now => true,
+        Some(_) => { entries.remove(&peer); false }
+        None => false,
+    }
+}
+
+fn record_auth_failure(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+    now: Instant,
+) {
+    if let Ok(mut entries) = failures.lock() {
+        let state = entries.entry(peer).or_insert(AuthFailureState {
+            failures: 0,
+            blocked_until: now,
+        });
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= AUTH_FAILURE_THRESHOLD {
+            state.blocked_until = now + auth_lockout_duration(state.failures);
+        }
+    }
+}
+
+fn clear_auth_failures(
+    failures: &Mutex<HashMap<IpAddr, AuthFailureState>>,
+    peer: IpAddr,
+) {
+    if let Ok(mut entries) = failures.lock() {
+        entries.remove(&peer);
+    }
 }
 
 impl LanHost {
@@ -113,7 +169,13 @@ impl LanHost {
             port: local.port(),
         };
         let discovery = LanDiscoveryResponder::start(local.port())?;
-        Ok(Self { listener, pairing_code, advertisement, discovery })
+        Ok(Self {
+            listener,
+            pairing_code,
+            advertisement,
+            discovery,
+            auth_failures: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn advertisement(&self) -> &LanHostAdvertisement {
@@ -144,7 +206,15 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, &self.pairing_code)?;
+        let peer = stream.peer_addr()?.ip();
+        if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
+            return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
+        }
+        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
+            record_auth_failure(&self.auth_failures, peer, Instant::now());
+            return Err(error);
+        }
+        clear_auth_failures(&self.auth_failures, peer);
         let value: serde_json::Value = read_json_frame(&mut stream)?;
         if value.get("action").and_then(serde_json::Value::as_str) == Some("download_results") {
             let request: LanResultRequest = serde_json::from_value(value)?;
@@ -174,7 +244,15 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, &self.pairing_code)?;
+        let peer = stream.peer_addr()?.ip();
+        if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
+            return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
+        }
+        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
+            record_auth_failure(&self.auth_failures, peer, Instant::now());
+            return Err(error);
+        }
+        clear_auth_failures(&self.auth_failures, peer);
         receive_job(&mut stream)
     }
 }
