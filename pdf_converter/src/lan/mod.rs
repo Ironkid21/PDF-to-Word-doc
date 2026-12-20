@@ -41,6 +41,30 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const TRANSFER_BUFFER_BYTES: usize = 64 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Return a single safe filename for LAN manifests and host-side storage.
+fn safe_file_name(path: &Path) -> Result<String> {
+    let name = path.file_name().and_then(|value| value.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| anyhow!("LAN input has no valid UTF-8 filename"))?;
+    if name.chars().any(|character| character.is_control() || matches!(character, '/' | '\\')) {
+        return Err(anyhow!("LAN input filename contains an unsafe character"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Hash a file incrementally so large LAN uploads do not require buffering it.
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("Could not open '{}' for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 { break; }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LanHostAdvertisement {
     pub protocol_version: u16,
@@ -87,6 +111,10 @@ impl std::fmt::Debug for SecureLanStream {
 impl SecureLanStream {
     fn new(stream: TcpStream, transport: TransportState) -> Self {
         Self { stream, transport, pending_plaintext: Vec::new(), pending_offset: 0 }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
     }
 }
 
@@ -171,7 +199,7 @@ fn authenticate_server(mut stream: TcpStream, pairing_code: &str) -> Result<Secu
     stream.write_all(&salt).context("Could not send LAN session salt")?;
     let message = read_noise_handshake_frame(&mut stream)?;
     let psk = derive_lan_pairing_psk(pairing_code, &salt)?;
-    let mut handshake = NoiseBuilder::new(params).psk(0, &psk).prologue(NOISE_PROLOGUE)
+    let mut handshake = NoiseBuilder::new(params).psk(0, &psk[..]).prologue(NOISE_PROLOGUE)
         .build_responder().context("Could not initialize LAN host handshake")?;
     let mut payload = vec![0u8; 1024];
     let payload_length = handshake.read_message(&message, &mut payload)
@@ -191,7 +219,7 @@ fn authenticate_client(mut stream: TcpStream, pairing_code: &str) -> Result<Secu
     let mut salt = [0u8; 16];
     stream.read_exact(&mut salt).context("LAN host did not provide a session salt")?;
     let psk = derive_lan_pairing_psk(pairing_code, &salt)?;
-    let mut handshake = NoiseBuilder::new(params).psk(0, &psk).prologue(NOISE_PROLOGUE)
+    let mut handshake = NoiseBuilder::new(params).psk(0, &psk[..]).prologue(NOISE_PROLOGUE)
         .build_initiator().context("Could not initialize LAN client handshake")?;
     let mut message = vec![0u8; 1024];
     let message_length = handshake.write_message(&[], &mut message)
@@ -1342,8 +1370,8 @@ mod tests {
         let initiator_params: NoiseParams = NOISE_PATTERN.parse().unwrap();
         let responder_params: NoiseParams = NOISE_PATTERN.parse().unwrap();
         let psk = derive_lan_pairing_psk("local-pairing-secret", b"test-salt-123456").unwrap();
-        let mut initiator = NoiseBuilder::new(initiator_params).psk(0, &psk).prologue(NOISE_PROLOGUE).build_initiator().unwrap();
-        let mut responder = NoiseBuilder::new(responder_params).psk(0, &psk).prologue(NOISE_PROLOGUE).build_responder().unwrap();
+        let mut initiator = NoiseBuilder::new(initiator_params).psk(0, &psk[..]).prologue(NOISE_PROLOGUE).build_initiator().unwrap();
+        let mut responder = NoiseBuilder::new(responder_params).psk(0, &psk[..]).prologue(NOISE_PROLOGUE).build_responder().unwrap();
         let mut message_one = vec![0u8; 1024];
         let length_one = initiator.write_message(&[], &mut message_one).unwrap();
         let mut payload = vec![0u8; 1024];
