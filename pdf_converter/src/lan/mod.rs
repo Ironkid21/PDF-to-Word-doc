@@ -549,7 +549,7 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
         let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("bin");
         let safe_extension = extension.chars().take(8)
             .filter(|character| character.is_ascii_alphanumeric()).collect::<String>();
-        let file_name = format!("result-{:02}.{}", index + 1, if safe_extension.is_empty() { "bin" } else { &safe_extension });
+        let file_name = format!("result-{:02}.{}", index + 1, if safe_extension.is_empty() { "bin" } else { safe_extension.as_str() });
         let destination = root.join(&file_name);
         std::fs::copy(source, &destination)
             .with_context(|| format!("Could not retain LAN result '{}'", source.display()))?;
