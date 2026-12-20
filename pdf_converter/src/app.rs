@@ -467,7 +467,7 @@ impl PdfConverterApp {
                 let _ = sender.send(result);
             }).expect("LAN client task could not be started");
             self.lan_client_result = Some(receiver);
-            self.status = "Uploading PDFs to the LAN host. Conversion will run on the host computer…".into();
+            self.status = format!("Uploading PDFs to the LAN host. Job ID: {}. Keep this ID to reconnect if the connection drops.", self.job_id.as_deref().unwrap_or("unknown"));
             self.stage = Stage::Processing;
             return;
         }
