@@ -15,7 +15,7 @@ Implemented foundation and engine components:
 - Recursive folder and nested ZIP discovery, preserving deterministic processing order and ZIP archive order.
 - Safe ZIP extraction with path/link checks, disk-space checks, damaged nested-archive handling, traditional ZIP and AES password prompts, retry, skip and cancel flows.
 - SHA-256 duplicate detection across discovered PDFs.
-- First-pass PDF inspection with lopdf: selectable-text extraction page by page, inherited MediaBox/CropBox/rotation, embedded image XObject inventory and digital/image-based/mixed/uncertain page classification.
+- First-pass PDF inspection with lopdf: selectable-text extraction page by page, inherited MediaBox/CropBox/rotation, embedded image XObject inventory and digital/image-based/mixed/uncertain page classification. Supported DCT/JPEG streams are retained as original bytes within a per-image size limit.
 - Conservative position-aware PDF text extraction for supported horizontal text operators, using lopdf's font encodings/ToUnicode maps and retaining line-origin anchors plus font height in PDF user space. The positioned text is accepted only when its decoded content matches the standard extractor; otherwise the established text-only fallback is retained.\n- First-pass layout reconstruction for positioned selectable text: groups nearby lines into editable paragraph blocks and detects recurring, clearly separated left-edge groups as columns. The pass uses only known line anchors/font heights and does not fabricate glyph widths or table geometry. Single-flow pages retain no synthetic column metadata; column regions are emitted only when multiple columns are detected.
 - Optional PDFium renderer that binds to a user-selected native DLL, rasterizes selected pages one at a time and does not download or install native libraries.
 - Tesseract adapter that detects an existing installation, inventories installed language packs and returns OCR text and word boxes from TSV output. No automatic downloads or installations.
@@ -26,7 +26,7 @@ Implemented foundation and engine components:
 - Settings window for selecting existing PDFium, Tesseract and LibreOffice executables, viewing detected OCR language packs, setting fallback OCR language codes and changing the output directory. Settings store local paths/preferences, not passwords.
 - Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree.
   - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
-  - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting and modelled tables; page models are loaded one at a time.
+  - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting, modelled tables and supported embedded JPEG images. Simple axis-aligned image `Do`/`cm` placements are mapped to page-relative Word anchors; unsupported transforms retain an inline fallback. Page models are loaded one at a time.
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
 - Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
 - Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
@@ -44,13 +44,13 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 ## Not implemented yet
 
 - The standalone Processing/Results flow uses an in-process FIFO worker thread. It does not survive application exit, and the local worker rejects LAN mode rather than falling back to standalone.
-- Character/glyph-level coordinates and font/colour extraction, measured text widths, rotated-page coordinate mapping and precise element positioning. Current positioned text records line-origin anchors only; unsupported transforms and rotated pages deliberately use the standard text-only fallback.
+- Character/glyph-level coordinates and font/colour extraction, measured text widths, rotated-page coordinate mapping and precise text positioning. Current positioned text records line-origin anchors only; unsupported transforms and rotated pages deliberately use the standard text-only fallback.
 - Natural reading-order interleaving of selectable PDF text and OCR text, including robust duplicate suppression.
 - Raster-to-PDF coordinate mapping for OCR boxes, including rotated pages.
-- Reliable multi-column detection, table detection from raw PDF pages, embedded-image byte extraction and placement, vector-object reconstruction, headers/footers and full layout fidelity.
+- Repeated image-XObject invocation instances, nested Form XObject image placement, rotated/sheared image transforms, non-JPEG image decoding, vector-object reconstruction, headers/footers and full layout fidelity. Image placement is currently limited to one simple axis-aligned invocation per image XObject on an unrotated page; unsupported cases are reported and use an inline fallback when the JPEG bytes are available.
 - Automatic page-level language detection and user-approved OCR language-pack installation flow.
 - Persistent queue resume/recovery, independent worker process, pause/timeout/retry lifecycle and LAN discovery/election/authentication/transfer.
-- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. Cancellation is cooperative and cannot interrupt an active OCR pass or LibreOffice export; closing the app still interrupts in-progress work.
+- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. The image-position regression tests verify generated OOXML coordinates, but visual alignment still requires opening representative output in Microsoft Word or LibreOffice. Cancellation is cooperative and cannot interrupt an active OCR pass or LibreOffice export; closing the app still interrupts in-progress work.
 
 ## Prerequisites
 
@@ -75,7 +75,7 @@ cargo build --release
 
 ## Notes
 
-Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table still materializes the current page's spans and sentence list while segmenting that page, so unusually dense single pages can temporarily use more memory than ordinary pages. Exact visual reproduction is not guaranteed yet: the current PDF extraction stage does not provide all element coordinates, font runs, image bytes or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
+Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table still materializes the current page's spans and sentence list while segmenting that page, so unusually dense single pages can temporarily use more memory than ordinary pages. Exact visual reproduction is not guaranteed: the current PDF extraction stage does not provide all glyph coordinates, font runs, image encodings or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
 
 ## Project decisions
 
