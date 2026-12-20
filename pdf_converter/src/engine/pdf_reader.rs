@@ -163,9 +163,11 @@ where
             }
         };
 
+        let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
         let image_placements = inspect_image_placements(
             &document,
             page_id,
+            geometry.rotation_degrees,
             &mut page_warnings,
         );
         let images = match document.get_page_images(page_id) {
@@ -215,7 +217,6 @@ where
             }
         };
 
-        let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
         let positioned_text = if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
             && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
         {
@@ -305,8 +306,13 @@ where
 fn inspect_image_placements(
     document: &Document,
     page_id: ObjectId,
+    rotation_degrees: Option<i64>,
     warnings: &mut Vec<String>,
 ) -> HashMap<ObjectId, Option<[f64; 4]>> {
+    if rotation_degrees.unwrap_or(0).rem_euclid(360) != 0 {
+        warnings.push("Exact image placement is deferred for rotated PDF pages; the image will use the inline fallback.".into());
+        return HashMap::new();
+    }
     use lopdf::content::Content;
 
     let mut xobjects: HashMap<Vec<u8>, ObjectId> = HashMap::new();
@@ -773,6 +779,7 @@ mod tests {
             assert_eq!(page.images[0].width, 2);
             assert_eq!(page.images[0].height, 2);
             assert_eq!(page.images[0].encoded_jpeg.as_deref(), Some(&[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9][..]));
+            assert!(!page.images[0].placement_supported, "rotated pages must use the safe fallback");
             Ok(())
         }).unwrap();
 
