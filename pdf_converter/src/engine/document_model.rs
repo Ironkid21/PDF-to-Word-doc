@@ -926,6 +926,19 @@ fn infer_ocr_table(
         return None;
     }
 
+    // Candidate rows must form a coherent top-to-bottom sequence. This
+    // prevents unrelated aligned text blocks far apart on a page from being
+    // promoted into one table.
+    let row_tops = rows.iter().map(|(_, cells)| {
+        cells.iter().flatten().map(|word| word.top).min().unwrap_or_default()
+    }).collect::<Vec<_>>();
+    if row_tops.windows(2).any(|pair| {
+        let distance = pair[1].saturating_sub(pair[0]);
+        distance <= 0 || distance > median_height.saturating_mul(8)
+    }) {
+        return None;
+    }
+
     let tolerance = f64::from(gap_threshold * 2);
     for column in 0..column_count {
         let starts = rows.iter().map(|(_, cells)| f64::from(cells[column][0].left)).collect::<Vec<_>>();
