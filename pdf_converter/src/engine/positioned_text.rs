@@ -247,7 +247,7 @@ pub fn extract_positioned_text(
             "cm" | "q" | "Q" | "Ts" if in_text_object => {
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
-            "cm" | "q" | "Q" | "Ts" => {}
+            "cm" | "Ts" => {}
             "q" if !in_text_object => fill_color_stack.push(state.fill_color),
             "Q" if !in_text_object => {
                 state.fill_color = fill_color_stack.pop()
