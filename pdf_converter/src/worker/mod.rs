@@ -125,17 +125,25 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     pub fn spawn(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
-        Self::spawn_with_resume(job_id, mode, items, methods, settings, false)
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, false, false)
     }
 
     pub fn spawn_resuming(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
-        Self::spawn_with_resume(job_id, mode, items, methods, settings, true)
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, true, false)
+    }
+
+    /// Starts a worker for a job received by an authenticated LAN host.
+    /// This entry point is intentionally separate from client-side spawn so a
+    /// desktop client cannot silently run a LAN job on its own machine.
+    pub fn spawn_lan_host_job(job_id: String, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
+        Self::spawn_with_resume(job_id, AppMode::Lan, items, methods, settings, false, true)
     }
 
     fn spawn_with_resume(job_id: String, mode: AppMode, items: Vec<JobItem>,
-        methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool) -> Result<Self> {
-        if mode != AppMode::Standalone {
+        methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool, authorized_lan_host: bool) -> Result<Self> {
+        if mode != AppMode::Standalone && !(mode == AppMode::Lan && authorized_lan_host) {
             return Err(anyhow!("LAN processing is not available in this build. Select Standalone mode to run a local conversion."));
         }
         if items.is_empty() { return Err(anyhow!("The conversion queue is empty.")); }
