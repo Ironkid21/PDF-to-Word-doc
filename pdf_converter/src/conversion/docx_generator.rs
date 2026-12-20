@@ -412,6 +412,9 @@ where
 
     let temporary = zip.finish()
         .context("Could not finish the streaming DOCX package")?;
+    // Validate the complete temporary package before publishing it. If ZIP
+    // integrity or required OOXML parts fail, the destination remains absent.
+    validate_docx_package(temporary.path())?;
     temporary
         .persist_noclobber(output_path)
         .map_err(|error| {
@@ -1019,6 +1022,16 @@ pub fn validate_docx_package(path: &Path) -> Result<()> {
         archive
             .by_name(required)
             .with_context(|| format!("The generated Word package is missing '{required}'"))?;
+    }
+
+    // Read every ZIP member through the decoder to verify its CRC and stream
+    // integrity without materializing media parts or document XML in memory.
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .with_context(|| format!("Could not read Word package entry {index}"))?;
+        io::copy(&mut entry, &mut io::sink())
+            .with_context(|| format!("Word package entry '{}' failed integrity validation", entry.name()))?;
     }
 
     Ok(())
