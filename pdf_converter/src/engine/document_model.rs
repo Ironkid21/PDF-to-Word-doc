@@ -845,12 +845,14 @@ mod tests {
                 x: 72.0,
                 y: 760.0,
                 font_size_points: 12.0,
+                color_rgb: None,
             },
             crate::engine::positioned_text::PositionedTextLine {
                 text: "Native footer".into(),
                 x: 72.0,
                 y: 100.0,
                 font_size_points: 12.0,
+                color_rgb: None,
             },
         ]);
         let mut page = PageLayoutModel::from_extracted_page(source);
@@ -995,6 +997,7 @@ mod tests {
                 x: 72.0,
                 y: 720.0,
                 font_size_points: 12.0,
+                color_rgb: None,
             },
         ]);
 
