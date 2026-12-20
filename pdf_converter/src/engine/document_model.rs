@@ -562,6 +562,32 @@ impl PageLayoutModel {
             }
         }
 
+        // Convert OCR bounds before either the short-page early return or
+        // the multi-block ordering path. The sort rectangles remain in raster
+        // space, while the stored model bounds become PDF points.
+        if can_merge_pdf_and_ocr {
+            if let (Some(page), Some(dimensions)) = (page_bounds, raster_dimensions) {
+                for block in &mut unpositioned {
+                    if block.origin == TextOrigin::Ocr {
+                        if let Some(bounds) = block.bounds {
+                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
+                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
+                            }
+                        }
+                    }
+                }
+                for (block, _) in &mut positioned {
+                    if block.origin == TextOrigin::Ocr {
+                        if let Some(bounds) = block.bounds {
+                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
+                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if positioned.len() < 2 {
             self.text_blocks = unpositioned.into_iter().chain(positioned.into_iter().map(|(block, _)| block)).collect();
             for (index, block) in self.text_blocks.iter_mut().enumerate() {
@@ -637,6 +663,7 @@ impl PageLayoutModel {
         }
 
         unpositioned.extend(ordered_positioned);
+
         for (index, block) in unpositioned.iter_mut().enumerate() {
             block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
         }
@@ -688,6 +715,41 @@ pub struct OcrMergeSummary {
     pub duplicate_lines_suppressed: usize,
     pub invalid_raster_dimensions: usize,
     seen_ocr_lines: HashSet<String>,
+}
+
+/// Maps a top-left-origin OCR raster rectangle into PDF user-space points.
+fn raster_rect_to_pdf_points(
+    bounds: LayoutRect,
+    page_bounds: [f64; 4],
+    raster_dimensions: (u32, u32),
+) -> Option<LayoutRect> {
+    let (raster_width, raster_height) = raster_dimensions;
+    if bounds.coordinate_space != CoordinateSpace::RasterPixels
+        || raster_width == 0
+        || raster_height == 0
+        || ![bounds.x, bounds.y, bounds.width, bounds.height].iter().all(|value| value.is_finite())
+        || bounds.width < 0.0
+        || bounds.height < 0.0
+        || !page_bounds.iter().all(|value| value.is_finite())
+        || page_bounds[2] <= page_bounds[0]
+        || page_bounds[3] <= page_bounds[1]
+    {
+        return None;
+    }
+
+    let scale_x = (page_bounds[2] - page_bounds[0]) / f64::from(raster_width);
+    let scale_y = (page_bounds[3] - page_bounds[1]) / f64::from(raster_height);
+    let mapped = LayoutRect {
+        x: page_bounds[0] + bounds.x * scale_x,
+        y: page_bounds[3] - (bounds.y + bounds.height) * scale_y,
+        width: bounds.width * scale_x,
+        height: bounds.height * scale_y,
+        coordinate_space: CoordinateSpace::PdfPoints,
+    };
+    [mapped.x, mapped.y, mapped.width, mapped.height]
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(mapped)
 }
 
 fn duplicate_key(text: &str) -> String {
@@ -825,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn appends_ocr_text_with_raster_bounds_and_language() {
+    fn appends_ocr_text_with_pdf_point_bounds_and_language() {
         let mut page = PageLayoutModel::from_extracted_page(pdf_page(
             Some("Existing selectable text"),
             PageContentKind::MixedContent,
@@ -843,10 +905,25 @@ mod tests {
             .find(|block| block.origin == TextOrigin::Ocr)
             .unwrap();
         assert_eq!(ocr_block.plain_text(), "Scanned sentence.");
-        assert_eq!(ocr_block.bounds.unwrap().coordinate_space, CoordinateSpace::RasterPixels);
-        assert_eq!(ocr_block.bounds.unwrap().x, 10.0);
-        assert_eq!(ocr_block.bounds.unwrap().width, 45.0);
+        let bounds = ocr_block.bounds.unwrap();
+        assert_eq!(bounds.coordinate_space, CoordinateSpace::PdfPoints);
+        assert!((bounds.x - 10.0 * 595.0 / 1200.0).abs() < 1e-9);
+        assert!((bounds.width - 45.0 * 595.0 / 1200.0).abs() < 1e-9);
+        assert!((bounds.y - (842.0 - 30.0 * 842.0 / 1600.0)).abs() < 1e-9);
         assert_eq!(ocr_block.spans[0].style.language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn rotated_page_keeps_ocr_bounds_in_raster_space() {
+        let mut source = pdf_page(None, PageContentKind::ImageBasedCandidate);
+        source.geometry.rotation_degrees = Some(90);
+        let mut page = PageLayoutModel::from_extracted_page(source);
+        page.append_ocr_result(&ocr_result(vec![word("Rotated", 1, 1, 10, 20)]), 1200, 1600);
+
+        let bounds = page.text_blocks[0].bounds.unwrap();
+        assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
+        assert_eq!(bounds.x, 10.0);
+        assert_eq!(bounds.y, 20.0);
     }
 
     #[test]
@@ -1001,6 +1078,38 @@ mod tests {
         let merged = page.append_ocr_result(&result, 1200, 1600);
         assert_eq!(merged.ocr_lines_added, 1);
         assert_eq!(page.text_blocks[0].plain_text(), "Hello world");
+    }
+
+    #[test]
+    fn maps_ocr_raster_rectangles_back_to_pdf_points() {
+        let raster = LayoutRect {
+            x: 100.0,
+            y: 200.0,
+            width: 200.0,
+            height: 100.0,
+            coordinate_space: CoordinateSpace::RasterPixels,
+        };
+        let mapped = raster_rect_to_pdf_points(raster, [10.0, 20.0, 610.0, 820.0], (1200, 1600))
+            .unwrap();
+
+        assert_eq!(mapped.coordinate_space, CoordinateSpace::PdfPoints);
+        assert!((mapped.x - 60.0).abs() < 1e-9);
+        assert!((mapped.y - 670.0).abs() < 1e-9);
+        assert!((mapped.width - 100.0).abs() < 1e-9);
+        assert!((mapped.height - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_invalid_ocr_raster_or_page_geometry() {
+        let raster = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            coordinate_space: CoordinateSpace::RasterPixels,
+        };
+        assert!(raster_rect_to_pdf_points(raster, [0.0, 0.0, 0.0, 842.0], (1200, 1600)).is_none());
+        assert!(raster_rect_to_pdf_points(raster, [0.0, 0.0, 595.0, 842.0], (0, 1600)).is_none());
     }
 
     #[test]
