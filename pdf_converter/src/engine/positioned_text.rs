@@ -695,7 +695,7 @@ mod tests {
             "BaseFont" => "Courier",
             "Encoding" => "WinAnsiEncoding",
             "FirstChar" => 65,
-            "Widths" => vec![500, 600, 700],
+            "Widths" => Object::Array(vec![500.into(), 600.into(), 700.into()]),
         });
         let resources_id = document.add_object(dictionary! {
             "Font" => dictionary! { "F1" => font_id },
