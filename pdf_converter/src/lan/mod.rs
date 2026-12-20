@@ -111,9 +111,11 @@ fn is_auth_blocked(
     now: Instant,
 ) -> bool {
     let Ok(mut entries) = failures.lock() else { return true; };
-    match entries.get(&peer) {
-        Some(state) if state.failures >= AUTH_FAILURE_THRESHOLD && state.blocked_until > now => true,
-        Some(state) if state.failures >= AUTH_FAILURE_THRESHOLD => {
+    let state = entries.get(&peer).map(|state| (state.failures, state.blocked_until));
+    match state {
+        Some((failures, blocked_until))
+            if failures >= AUTH_FAILURE_THRESHOLD && blocked_until > now => true,
+        Some((failures, _)) if failures >= AUTH_FAILURE_THRESHOLD => {
             entries.remove(&peer);
             false
         }
