@@ -63,6 +63,6 @@
 - [x] Accept and process LAN submissions sequentially through the host worker.
 - [x] Retain converted outputs on the host before attempting client delivery.
 - [x] Deliver results over the active client connection and support authenticated reconnect/download by job ID.
-- [x] Rate-limit repeated failed pairing attempts from the same peer with a temporary escalating lockout.\n- [ ] Add authenticated transport encryption; current TCP payload remains plaintext.
+- [x] Rate-limit repeated failed pairing attempts from the same peer with a 60-second temporary lockout after five failed attempts.\n- [ ] Add authenticated transport encryption; current TCP payload remains plaintext.
 - [ ] Recover queued/in-progress LAN jobs after host application restart.
 - [ ] Validate Windows firewall rules and two-machine LAN operation.
