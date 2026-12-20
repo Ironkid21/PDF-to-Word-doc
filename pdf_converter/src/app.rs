@@ -1131,7 +1131,7 @@ impl eframe::App for PdfConverterApp {
                         &mut self.lan_hosts,
                         &self.lan_host_status,
                         self.lan_host_running,
-                        &self.status,
+                        &mut self.status,
                         &mut self.lan_reconnect_job_id,
                     ) {
                         gui::lan_setup::LanSetupAction::StartHost => self.start_lan_host(),
