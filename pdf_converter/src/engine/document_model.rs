@@ -852,6 +852,7 @@ mod tests {
                 font_family: None,
                 bold: false,
                 italic: false,
+                width_points: None,
             },
             crate::engine::positioned_text::PositionedTextLine {
                 text: "Native footer".into(),
@@ -862,6 +863,7 @@ mod tests {
                 font_family: None,
                 bold: false,
                 italic: false,
+                width_points: None,
             },
         ]);
         let mut page = PageLayoutModel::from_extracted_page(source);
@@ -1010,6 +1012,7 @@ mod tests {
                 font_family: Some("Arial".to_string()),
                 bold: true,
                 italic: true,
+                width_points: None,
             },
         ]);
 
