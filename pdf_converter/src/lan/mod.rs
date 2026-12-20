@@ -111,7 +111,7 @@ impl LanHost {
     pub fn accept_job(&self, timeout: Duration) -> Result<ReceivedLanJob> {
         let deadline = Instant::now() + timeout;
         let mut stream = loop {
-            match self.listener.accept() {
+            match listener.accept() {
                 Ok((stream, _peer)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
@@ -124,7 +124,7 @@ impl LanHost {
         };
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-        authenticate_server(&mut stream, &self.pairing_code)?;
+        authenticate_server(&mut stream, pairing_code)?;
         receive_job(&mut stream)
     }
 }
@@ -495,7 +495,7 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
 
 /// Handles one authenticated reconnect request for a previously completed job.
 /// The retained files stay on the host; each client retrieval is read-only.
-pub fn accept_result_download(&self, timeout: Duration) -> Result<()> {
+pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut stream = loop {
         match self.listener.accept() {
