@@ -112,6 +112,11 @@ impl LanHost {
 
     /// Waits for one authenticated client upload. The returned temporary
     /// workspace owns the uploaded PDFs and must be retained while processing.
+    /// Waits for one authenticated result-download request from a reconnecting client.
+    pub fn serve_result_download(&self, timeout: Duration) -> Result<()> {
+        serve_result_download(&self.listener, &self.pairing_code, timeout)
+    }
+
     pub fn accept_job(&self, timeout: Duration) -> Result<ReceivedLanJob> {
         let deadline = Instant::now() + timeout;
         let mut stream = loop {
@@ -647,7 +652,7 @@ pub fn download_results(
 /// retains every completed output before reporting success to the caller.
 /// The received workspace remains alive until the worker has finished.
 pub fn process_received_job(
-    received: ReceivedLanJob,
+    mut received: ReceivedLanJob,
     settings: crate::storage::settings::AppSettings,
 ) -> Result<LanResultManifest> {
     use crate::{
