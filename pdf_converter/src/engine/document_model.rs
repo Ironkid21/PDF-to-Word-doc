@@ -522,14 +522,17 @@ impl PageLayoutModel {
         }
 
         if raster_width_px > 0 && raster_height_px > 0 {
-            if let Some((table, table_row_keys)) = infer_ocr_table(
+            let inferred_table = infer_ocr_table(
                 &result.words,
                 result.languages.as_slice(),
                 self.geometry.rotation_degrees.unwrap_or(0),
                 self.geometry.crop_box.or(self.geometry.media_box),
                 (raster_width_px, raster_height_px),
                 self.next_block_id,
-            ) {
+            ).filter(|(_, row_keys)| {
+                !row_keys.iter().any(|key| existing_keys.contains(key))
+            });
+            if let Some((table, table_row_keys)) = inferred_table {
                 self.text_blocks.retain(|block| {
                     block.origin != TextOrigin::Ocr
                         || !table_row_keys.contains(&duplicate_key(&block.plain_text()))
