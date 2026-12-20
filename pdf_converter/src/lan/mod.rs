@@ -1004,6 +1004,21 @@ mod tests {
     }
 
     #[test]
+    fn repeated_failed_pairing_attempts_are_temporarily_rate_limited() {
+        let failures = Mutex::new(HashMap::new());
+        let peer: IpAddr = "192.0.2.10".parse().unwrap();
+        let now = Instant::now();
+        assert!(!is_auth_blocked(&failures, peer, now));
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            record_auth_failure(&failures, peer, now);
+        }
+        assert!(is_auth_blocked(&failures, peer, now));
+        assert!(!is_auth_blocked(&failures, peer, now + AUTH_LOCKOUT + Duration::from_secs(1)));
+        clear_auth_failures(&failures, peer);
+        assert!(!is_auth_blocked(&failures, peer, now));
+    }
+
+    #[test]
     fn host_rejects_short_pairing_codes_before_opening_listener() {
         let result = LanHost::bind(("127.0.0.1", 0), "test-host", "short");
         assert!(result.is_err());
