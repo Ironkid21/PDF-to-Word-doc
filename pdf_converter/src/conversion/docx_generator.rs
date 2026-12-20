@@ -201,8 +201,9 @@ pub fn generate_word_conversion_docx(
                             && bounds.width > 0.0 && bounds.height > 0.0
                     });
                     if let (Some(bounds), Some(left), Some(top)) = (bounds, page_left, page_top) {
+                        let drawing_id = embedded_images.len() as u64 + 1;
                         write_anchored_jpeg(
-                            writer, &relationship_id, image.image_id,
+                            writer, &relationship_id, drawing_id,
                             bounds.x - left,
                             top - (bounds.y + bounds.height),
                             bounds.width, bounds.height,
