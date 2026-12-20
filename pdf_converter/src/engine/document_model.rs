@@ -704,6 +704,7 @@ mod tests {
                 color_space: Some("DeviceRGB".into()),
                 bits_per_component: Some(8),
                 filters: vec!["DCTDecode".into()],
+                encoded_jpeg: None,
             }],
             warnings: Vec::new(),
         }
