@@ -556,7 +556,7 @@ mod tests {
         font.set("Widths", Object::Array(vec![Object::Integer(500), Object::Integer(600)]));
         let metrics = simple_font_metrics(&font, &document).unwrap();
         let state = TextState { font_size: 10.0, character_spacing: 1.0, word_spacing: 2.0, horizontal_scaling: 0.5, ..TextState::default() };
-        let advance = measure_string_advance(b"AB", &metrics, state).unwrap();
+        let advance = measure_string_advance(b"AB", &FontMetrics::Simple(metrics), state).unwrap();
         assert!((advance - 6.5).abs() < 1e-9);
     }
 
