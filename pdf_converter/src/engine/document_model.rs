@@ -1044,7 +1044,14 @@ mod tests {
                 bold: true,
                 italic: true,
                 width_points: Some(96.0),
-                glyphs: Vec::new(),
+                glyphs: vec![
+                    crate::engine::positioned_text::PositionedTextGlyph {
+                        text: "P".into(), x: 72.0, y: 720.0, advance_x: 6.0,
+                    },
+                    crate::engine::positioned_text::PositionedTextGlyph {
+                        text: "o".into(), x: 78.0, y: 720.0, advance_x: 6.5,
+                    },
+                ],
             },
         ]);
 
@@ -1060,6 +1067,12 @@ mod tests {
         assert_eq!(block.spans[0].style.font_family.as_deref(), Some("Arial"));
         assert!(block.spans[0].style.bold);
         assert!(block.spans[0].style.italic);
+        assert_eq!(page.glyph_positions.len(), 2);
+        assert_eq!(page.glyph_positions[0].source_line_index, 0);
+        assert_eq!(page.glyph_positions[0].text, "P");
+        assert_eq!(page.glyph_positions[0].x, 72.0);
+        assert_eq!(page.glyph_positions[1].x, 78.0);
+        assert_eq!(page.glyph_positions[1].advance_x, 6.5);
     }
 
 }
