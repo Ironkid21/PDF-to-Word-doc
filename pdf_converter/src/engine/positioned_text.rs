@@ -33,6 +33,8 @@ pub struct PositionedTextLine {
     /// Inferred only from explicit PDF font naming conventions.
     #[serde(default)]
     pub italic: bool,
+    #[serde(default)]
+    pub width_points: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,11 +69,14 @@ struct TextState {
     font_size: f64,
     leading: f64,
     fill_color: Option<[u8; 3]>,
+    character_spacing: f64,
+    word_spacing: f64,
+    horizontal_scaling: f64,
 }
 
 impl Default for TextState {
     fn default() -> Self {
-        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None }
+        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None, character_spacing: 0.0, word_spacing: 0.0, horizontal_scaling: 1.0 }
     }
 }
 
@@ -127,15 +132,66 @@ fn parse_non_stroking_color(operator: &str, operands: &[Object]) -> Result<[u8; 
     Ok(rgb.map(|component| (component * 255.0).round() as u8))
 }
 
+#[derive(Debug, Clone)]
+struct SimpleFontMetrics { widths: [Option<f64>; 256] }
+
+fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<SimpleFontMetrics> {
+    let subtype = font.get(b"Subtype").ok()?.as_name().ok()?;
+    if subtype != b"Type1" && subtype != b"TrueType" && subtype != b"MMType1" && subtype != b"Type3" { return None; }
+    let first = usize::try_from(font.get(b"FirstChar").ok()?.as_i64().ok()?).ok()?;
+    let widths = font.get_deref(b"Widths", document).ok()?.as_array().ok()?;
+    let mut result = [None; 256];
+    for (offset, object) in widths.iter().enumerate() {
+        let code = first.checked_add(offset)?;
+        if code > 255 { break; }
+        let value = object.as_float_f64().ok()?;
+        if !value.is_finite() || value < 0.0 { return None; }
+        result[code] = Some(value);
+    }
+    if let Ok(descriptor) = font.get_deref(b"FontDescriptor", document).and_then(Object::as_dict) {
+        if let Ok(missing) = descriptor.get(b"MissingWidth").and_then(Object::as_float_f64) {
+            if missing.is_finite() && missing >= 0.0 {
+                for width in &mut result { if width.is_none() { *width = Some(missing); } }
+            }
+        }
+    }
+    Some(SimpleFontMetrics { widths: result })
+}
+
+fn measure_string_advance(bytes: &[u8], metrics: &SimpleFontMetrics, state: TextState) -> Result<f64> {
+    let mut advance = 0.0;
+    for code in bytes {
+        let glyph = metrics.widths[*code as usize].ok_or_else(|| anyhow!("PDF simple font width is unavailable"))?;
+        advance += glyph * state.font_size / 1000.0 + state.character_spacing;
+        if *code == 32 { advance += state.word_spacing; }
+    }
+    Ok(advance * state.horizontal_scaling)
+}
+
 fn append_decoded(
     output: &mut String,
     encoding: &Encoding<'_>,
+    metrics: &SimpleFontMetrics,
+    state: TextState,
     operands: &[Object],
+    width: &mut f64,
 ) -> Result<()> {
     for operand in operands {
         match operand {
-            Object::String(bytes, _) => encoding.write_to_string(bytes, output)?,
-            Object::Array(items) => append_decoded(output, encoding, items)?,
+            Object::String(bytes, _) => {
+                encoding.write_to_string(bytes, output)?;
+                *width += measure_string_advance(bytes, metrics, state)?;
+            },
+            Object::Array(items) => {
+                for item in items {
+                    match item {
+                        Object::String(_, _) => append_decoded(output, encoding, metrics, state, std::slice::from_ref(item), width)?,
+                        Object::Integer(value) => *width -= (*value as f64) * state.font_size / 1000.0 * state.horizontal_scaling,
+                        Object::Real(value) if value.is_finite() => *width -= *value * state.font_size / 1000.0 * state.horizontal_scaling,
+                        _ => return Err(anyhow!("Invalid PDF TJ array item")),
+                    }
+                }
+            }
             Object::Integer(_) | Object::Real(_) => {}
             _ => return Err(anyhow!("Unsupported operand in PDF text-showing operator")),
         }
@@ -170,6 +226,8 @@ pub fn extract_positioned_text(
     let mut state = TextState::default();
     let mut active_encoding: Option<&Encoding<'_>> = None;
     let mut active_font: Option<FontMetadata> = None;
+    let mut active_metrics: Option<SimpleFontMetrics> = None;
+    let mut current_width = 0.0_f64;
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
@@ -181,7 +239,8 @@ pub fn extract_positioned_text(
                        origin: &mut Option<(f64, f64)>,
                        lines: &mut Vec<PositionedTextLine>,
                        state: TextState,
-                       active_font: Option<&FontMetadata>| {
+                       active_font: Option<&FontMetadata>,
+                       width: &mut f64| {
         if !text.is_empty() {
             if let Some((x, y)) = *origin {
                 lines.push(PositionedTextLine {
@@ -193,18 +252,20 @@ pub fn extract_positioned_text(
                     font_family: active_font.and_then(|font| font.family.clone()),
                     bold: active_font.is_some_and(|font| font.bold),
                     italic: active_font.is_some_and(|font| font.italic),
+                    width_points: Some(*width * state.matrix[0].abs()),
                 });
             } else {
                 text.clear();
             }
         }
         *origin = None;
+        *width = 0.0;
     };
 
     for operation in &content.operations {
         match operation.operator.as_ref() {
             "BT" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let fill_color = state.fill_color;
                 state = TextState::default();
                 state.fill_color = fill_color;
@@ -212,7 +273,7 @@ pub fn extract_positioned_text(
                 in_text_object = true;
             }
             "ET" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 in_text_object = false;
             }
             "Tf" => {
@@ -232,6 +293,7 @@ pub fn extract_positioned_text(
                 let font = fonts.get(font_name)
                     .ok_or_else(|| anyhow!("PDF text uses an unresolved font dictionary"))?;
                 active_font = Some(font_metadata(font));
+                active_metrics = simple_font_metrics(font, document);
             }
             "TL" => {
                 state.leading = operation.operands.first()
@@ -244,7 +306,7 @@ pub fn extract_positioned_text(
                 if !state.horizontal_baseline() && !current_text.is_empty() {
                     return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
                 }
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 state.matrix = matrix;
             }
             "Td" | "TD" => {
@@ -252,11 +314,11 @@ pub fn extract_positioned_text(
                     .ok_or_else(|| anyhow!("PDF Td/TD operator has invalid operands"))?;
                 if operation.operator == "TD" { state.leading = -ty; }
                 state.translate(tx, ty);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
             }
             "T*" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
             }
             "Tj" | "TJ" => {
                 let encoding = active_encoding
@@ -267,29 +329,29 @@ pub fn extract_positioned_text(
                 if current_origin.is_none() {
                     current_origin = Some((state.matrix[4], state.matrix[5]));
                 }
-                append_decoded(&mut current_text, encoding, &operation.operands)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
             }
             "'" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF quote operator has no active font encoding"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, &operation.operands)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
             }
             "\"" => {
                 state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF double-quote operator has no active font encoding"))?;
                 let string = operation.operands.get(2)
                     .ok_or_else(|| anyhow!("PDF double-quote operator is missing its string"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, std::slice::from_ref(string))?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, std::slice::from_ref(string), &mut current_width)?;
             }
-            // Graphics-state transforms, text rise, horizontal scaling and
-            // character/word spacing alter glyph placement. Do not claim exact
-            // positions when they are present until they are modelled.
+            // Graphics-state transforms and text rise still affect placement and remain
+            // unsupported. Horizontal scaling and character/word spacing are
+            // modelled in the simple-font advance calculation.
             "cm" | "q" | "Q" | "Ts" if in_text_object => {
                 return Err(anyhow!("PDF graphics transform or text rise affects positioned text"));
             }
@@ -319,13 +381,18 @@ pub fn extract_positioned_text(
                     &operation.operands,
                 )?);
             }
-            // These operators change glyph advance, not the line-origin anchor
-            // recorded here. Glyph-level widths are deliberately not emitted.
-            "Tz" | "Tc" | "Tw" => {}
+            // PDF text-state operators that affect horizontal glyph advance.
+            "Tz" => {
+                let value = operation.operands.first().ok_or_else(|| anyhow!("PDF Tz is missing its value"))?.as_float_f64()?;
+                if !value.is_finite() { return Err(anyhow!("PDF Tz is not finite")); }
+                state.horizontal_scaling = value / 100.0;
+            }
+            "Tc" => state.character_spacing = operation.operands.first().ok_or_else(|| anyhow!("PDF Tc is missing its value"))?.as_float_f64()?,
+            "Tw" => state.word_spacing = operation.operands.first().ok_or_else(|| anyhow!("PDF Tw is missing its value"))?.as_float_f64()?,
             _ => {}
         }
     }
-    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref());
+    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
     Ok(lines)
 }
 
@@ -400,5 +467,25 @@ mod tests {
     fn text_state_accepts_horizontal_baselines() {
         let state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 10.0, 20.0], ..TextState::default() };
         assert!(state.horizontal_baseline());
+    }
+    #[test]
+    fn measures_simple_font_glyph_advances_with_pdf_spacing_and_scaling() {
+        let document = Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("FirstChar", Object::Integer(65));
+        font.set("Widths", Object::Array(vec![Object::Integer(500), Object::Integer(600)]));
+        let metrics = simple_font_metrics(&font, &document).unwrap();
+        let state = TextState { font_size: 10.0, character_spacing: 1.0, word_spacing: 2.0, horizontal_scaling: 0.5, ..TextState::default() };
+        let advance = measure_string_advance(b"AB", &metrics, state).unwrap();
+        assert!((advance - 6.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simple_font_metrics_reject_type0_fonts() {
+        let document = Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        assert!(simple_font_metrics(&font, &document).is_none());
     }
 }

@@ -784,6 +784,8 @@ mod tests {
                 "Type" => "Font",
                 "Subtype" => "Type1",
                 "BaseFont" => "Courier",
+                "FirstChar" => 0,
+                "Widths" => vec![600.into(); 256],
             });
             let mut fonts = Dictionary::new();
             fonts.set("F1", font_id);

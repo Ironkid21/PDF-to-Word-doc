@@ -296,9 +296,8 @@ impl PageLayoutModel {
     /// Adds selectable PDF text with line-origin anchors in PDF user space.
     ///
     /// The current extraction phase knows each line's baseline origin, font
-    /// height and supported DeviceGray/RGB/CMYK fill colour, but not trustworthy glyph widths. A zero-width anchor is used
-    /// intentionally: downstream code can use its x/y location without treating
-    /// an estimated text width as measured geometry.
+    /// height and supported DeviceGray/RGB/CMYK fill colour, and measured advances for supported simple fonts. Unsupported font metrics
+    /// leave width unset and retain a zero-width anchor.
     fn add_positioned_pdf_text(
         &mut self,
         lines: &[crate::engine::positioned_text::PositionedTextLine],
@@ -327,7 +326,7 @@ impl PageLayoutModel {
                 bounds: Some(LayoutRect {
                     x: line.x,
                     y: line.y - height,
-                    width: 0.0,
+                    width: line.width_points.unwrap_or(0.0),
                     height,
                     coordinate_space: CoordinateSpace::PdfPoints,
                 }),
@@ -852,6 +851,7 @@ mod tests {
                 font_family: None,
                 bold: false,
                 italic: false,
+                width_points: None,
             },
             crate::engine::positioned_text::PositionedTextLine {
                 text: "Native footer".into(),
@@ -862,6 +862,7 @@ mod tests {
                 font_family: None,
                 bold: false,
                 italic: false,
+                width_points: None,
             },
         ]);
         let mut page = PageLayoutModel::from_extracted_page(source);
@@ -1010,6 +1011,7 @@ mod tests {
                 font_family: Some("Arial".to_string()),
                 bold: true,
                 italic: true,
+                width_points: Some(96.0),
             },
         ]);
 
@@ -1020,7 +1022,7 @@ mod tests {
         assert_eq!(block.bounds.unwrap().coordinate_space, CoordinateSpace::PdfPoints);
         assert_eq!(block.bounds.unwrap().x, 72.0);
         assert_eq!(block.bounds.unwrap().y, 708.0);
-        assert_eq!(block.bounds.unwrap().width, 0.0);
+        assert_eq!(block.bounds.unwrap().width, 96.0);
         assert_eq!(block.spans[0].style.font_size_points, Some(12.0));
         assert_eq!(block.spans[0].style.font_family.as_deref(), Some("Arial"));
         assert!(block.spans[0].style.bold);
