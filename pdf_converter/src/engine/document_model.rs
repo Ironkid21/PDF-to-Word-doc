@@ -499,7 +499,7 @@ impl PageLayoutModel {
                 spans: vec![TextSpan {
                     text,
                     style: TextStyle {
-                        language: result.languages.first().cloned(),
+                        language: (result.languages.len() == 1).then(|| result.languages[0].clone()),
                         ..TextStyle::default()
                     },
                 }],
@@ -1009,6 +1009,19 @@ mod tests {
         assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    #[test]
+    fn does_not_assign_one_language_to_multilingual_ocr_output() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let mut result = ocr_result(vec![word("Bonjour", 1, 1, 10, 20)]);
+        result.languages = vec!["eng".into(), "fra".into()];
+        page.append_ocr_result(&result, 1200, 1600);
+        let block = page.text_blocks.iter().find(|block| block.origin == TextOrigin::Ocr).unwrap();
+        assert_eq!(block.spans[0].style.language, None);
     }
 
     #[test]
