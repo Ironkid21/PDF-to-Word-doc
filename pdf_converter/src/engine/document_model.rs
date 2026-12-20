@@ -561,7 +561,7 @@ impl PageLayoutModel {
             let inferred_table = infer_ocr_table(
                 &result.words,
                 result.languages.as_slice(),
-                self.geometry.rotation_degrees.unwrap_or(0),
+                self.geometry.rotation_degrees,
                 self.geometry.crop_box.or(self.geometry.media_box),
                 (raster_width_px, raster_height_px),
                 self.next_block_id,
@@ -606,7 +606,7 @@ impl PageLayoutModel {
     /// heuristic, not a full PDF glyph-layout engine, and only applies to
     /// blocks whose bounds share raster-pixel coordinates.
     fn rebuild_ocr_spatial_reading_order(&mut self) {
-        let can_merge_pdf_and_ocr = self.geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
+        let can_merge_pdf_and_ocr = self.geometry.rotation_degrees.is_some_and(|rotation| rotation.rem_euclid(360) == 0)
             && self.raster_dimensions.is_some()
             && self.geometry.crop_box.or(self.geometry.media_box).is_some_and(|page| {
                 page.iter().all(|value| value.is_finite())
@@ -730,8 +730,8 @@ impl PageLayoutModel {
                 ordered_positioned.push(block);
             }
             if let Some(region) = region {
-                let pdf_region = match (page_bounds, raster_dimensions) {
-                    (Some(page), Some((width, height))) if width > 0 && height > 0 => {
+                let pdf_region = match (can_merge_pdf_and_ocr, page_bounds, raster_dimensions) {
+                    (true, Some(page), Some((width, height))) if width > 0 && height > 0 => {
                         let scale_x = f64::from(width) / (page[2] - page[0]);
                         let scale_y = f64::from(height) / (page[3] - page[1]);
                         LayoutRect {
@@ -930,12 +930,14 @@ fn detect_ocr_language(text: &str, requested_languages: &[String]) -> Option<Str
 fn infer_ocr_table(
     words: &[OcrWordBox],
     languages: &[String],
-    rotation_degrees: i64,
+    rotation_degrees: Option<i64>,
     page_bounds: Option<[f64; 4]>,
     raster_dimensions: (u32, u32),
     table_id: u64,
 ) -> Option<(TableElement, HashSet<String>)> {
-    if rotation_degrees.rem_euclid(360) != 0 || raster_dimensions.0 == 0 || raster_dimensions.1 == 0 {
+    if !rotation_degrees.is_some_and(|rotation| rotation.rem_euclid(360) == 0)
+        || raster_dimensions.0 == 0 || raster_dimensions.1 == 0
+    {
         return None;
     }
 
@@ -1332,7 +1334,7 @@ mod tests {
             word("Bob", 3, 1, 10, 60), word("Engineer", 3, 2, 180, 60),
         ];
         let (table, row_keys) = infer_ocr_table(
-            &words, &["eng".into()], 0, Some([0.0, 0.0, 595.0, 842.0]),
+            &words, &["eng".into()], Some(0), Some([0.0, 0.0, 595.0, 842.0]),
             (1200, 1600), 7,
         ).unwrap();
         assert_eq!(table.row_count, 3);
@@ -1369,7 +1371,7 @@ mod tests {
             word("Bob", 3, 1, 10, 60), word("Engineer", 3, 2, 350, 60),
         ];
         assert!(infer_ocr_table(
-            &words, &["eng".into()], 0, Some([0.0, 0.0, 595.0, 842.0]),
+            &words, &["eng".into()], Some(0), Some([0.0, 0.0, 595.0, 842.0]),
             (1200, 1600), 7,
         ).is_none());
     }
@@ -1548,6 +1550,29 @@ mod tests {
         assert_eq!(page.columns.len(), 2);
         assert_eq!(page.text_blocks[0].column_index, Some(0));
         assert_eq!(page.text_blocks[2].column_index, Some(1));
+    }
+
+    #[test]
+    fn rotated_ocr_page_keeps_column_regions_in_raster_space() {
+        let mut source = pdf_page(None, PageContentKind::ImageBasedCandidate);
+        source.geometry.rotation_degrees = Some(90);
+        let mut page = PageLayoutModel::from_extracted_page(source);
+        page.append_ocr_result(
+            &ocr_result(vec![
+                word("LeftTop", 1, 1, 40, 20),
+                word("RightTop", 2, 1, 420, 20),
+                word("LeftBottom", 3, 1, 40, 60),
+                word("RightBottom", 4, 1, 420, 60),
+            ]),
+            1200, 1600,
+        );
+        assert_eq!(page.columns.len(), 2);
+        assert!(page.columns.iter().all(|column| {
+            column.bounds.coordinate_space == CoordinateSpace::RasterPixels
+        }));
+        assert!(page.text_blocks.iter().all(|block| {
+            block.bounds.is_none_or(|bounds| bounds.coordinate_space == CoordinateSpace::RasterPixels)
+        }));
     }
 
     #[test]
