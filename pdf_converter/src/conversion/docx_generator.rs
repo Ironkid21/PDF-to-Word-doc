@@ -97,15 +97,13 @@ pub fn generate_bilingual_table_docx(
             report.warning_count += page.warnings.len();
 
             let page_spans = page_spans_for_sentence_table(&page);
-            let sentences =
-                super::sentence_splitter::split_styled_spans_into_sentences(&page_spans);
-
-            for sentence in &sentences {
-                write_table_row(writer, sentence, &mut report)?;
+            super::sentence_splitter::for_each_styled_sentence(&page_spans, |sentence| {
+                write_table_row(writer, &sentence, &mut report)?;
                 report.sentence_row_count += 1;
                 report.paragraph_count += 1;
                 any_sentence = true;
-            }
+                Ok::<(), anyhow::Error>(())
+            })?;
             Ok(())
         })?;
 
