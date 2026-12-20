@@ -196,11 +196,15 @@ impl WorkerHandle {
                     let runtime_expired = started_at.elapsed() >= MAX_WORKER_RUNTIME;
                     if !cancel_sent && (user_cancelled || runtime_expired) {
                         timeout_triggered = runtime_expired && !user_cancelled;
-                        if serde_json::to_writer(&mut child_stdin, &serde_json::json!({"type":"cancel"})).is_ok()
-                            && child_stdin.write_all(b"\n").is_ok() {
-                            let _ = child_stdin.flush();
+                        if send_cancel_command(&mut child_stdin).is_ok() {
                             cancel_sent = true;
                             cancel_deadline = Some(Instant::now() + CANCEL_GRACE_PERIOD);
+                        } else {
+                            // A broken control pipe means cooperative cancellation
+                            // cannot be delivered. Do not leave the child running
+                            // without a bounded shutdown path.
+                            let _ = child.kill();
+                            break child.wait().ok();
                         }
                     }
                     if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -249,6 +253,16 @@ impl WorkerHandle {
 
     /// Requests cooperative cancellation at the worker's next safe checkpoint.
     pub fn cancel(&self) { let _ = self.cancel_sender.send(()); }
+}
+
+
+/// Sends the worker's cooperative cancellation command over its JSON-lines
+/// control channel. Kept separate so broken-pipe behaviour is testable.
+fn send_cancel_command(writer: &mut impl Write) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, &serde_json::json!({"type":"cancel"}))
+        .map_err(io::Error::other)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 fn run_worker(
@@ -1084,6 +1098,20 @@ fn send_history_warning(sender: &mpsc::Sender<WorkerEvent>, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed control pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn cancellation_command_reports_a_broken_control_pipe() {
+        let result = send_cancel_command(&mut FailingWriter);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn worker_process_request_round_trips_through_json() {
