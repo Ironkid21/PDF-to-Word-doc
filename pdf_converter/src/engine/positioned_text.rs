@@ -137,7 +137,7 @@ struct SimpleFontMetrics { widths: [Option<f64>; 256] }
 
 fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<SimpleFontMetrics> {
     let subtype = font.get(b"Subtype").ok()?.as_name().ok()?;
-    if !matches!(subtype, b"Type1" | b"TrueType" | b"MMType1" | b"Type3") { return None; }
+    if subtype != b"Type1" && subtype != b"TrueType" && subtype != b"MMType1" && subtype != b"Type3" { return None; }
     let first = usize::try_from(font.get(b"FirstChar").ok()?.as_i64().ok()?).ok()?;
     let widths = font.get_deref(b"Widths", document).ok()?.as_array().ok()?;
     let mut result = [None; 256];
