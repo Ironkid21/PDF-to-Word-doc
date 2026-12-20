@@ -539,6 +539,7 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
     let root = lan_data_directory()?.join("results").join(job_id);
     std::fs::create_dir_all(&root).context("Could not create durable LAN result folder")?;
     let mut files = Vec::with_capacity(outputs.len());
+    let mut total_bytes = 0u64;
     for (index, source) in outputs.iter().enumerate() {
         if !source.is_file() {
             return Err(anyhow!("LAN output is missing: {}", source.display()));
@@ -554,6 +555,10 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
         if byte_length > MAX_LAN_FILE_BYTES {
             let _ = std::fs::remove_file(&destination);
             return Err(anyhow!("LAN result '{}' exceeds the 2 GB transfer limit", file_name));
+        }
+        total_bytes = total_bytes.checked_add(byte_length).ok_or_else(|| anyhow!("LAN result size overflow"))?;
+        if total_bytes > MAX_LAN_TOTAL_BYTES {
+            return Err(anyhow!("LAN results exceed the 4 GB total transfer limit"));
         }
         files.push(LanFileManifest {
             file_name,
@@ -606,6 +611,7 @@ fn serve_result_download_stream(stream: &mut TcpStream, job_id: &str) -> Result<
         &std::fs::read(root.join("manifest.json"))
             .context("No completed results are retained for this job")?
     ).context("Saved LAN result manifest is invalid")?;
+    validate_result_manifest(&manifest)?;
     write_json_frame(stream, &LanResultReply {
         ready: true,
         message: "Results are ready".into(),
@@ -655,10 +661,10 @@ pub fn download_results(
         return Err(anyhow!("LAN host has not completed this job: {}", reply.message));
     }
     let manifest = reply.manifest.ok_or_else(|| anyhow!("LAN host returned no result manifest"))?;
-    if manifest.protocol_version != LAN_PROTOCOL_VERSION || manifest.job_id != job_id
-        || manifest.files.is_empty() || manifest.files.len() > MAX_LAN_FILES * 2 {
-        return Err(anyhow!("LAN host returned an invalid result manifest"));
+    if manifest.job_id != job_id {
+        return Err(anyhow!("LAN host returned results for a different job"));
     }
+    validate_result_manifest(&manifest)?;
     std::fs::create_dir_all(destination)?;
     let job_folder = destination.join(job_id);
     std::fs::create_dir_all(&job_folder)?;
@@ -797,12 +803,10 @@ pub fn submit_job_and_receive_results(
         return Err(anyhow!("Host has not completed the conversion: {}", reply.message));
     }
     let result_manifest = reply.manifest.ok_or_else(|| anyhow!("Host returned no result manifest"))?;
-    if result_manifest.job_id != manifest.job_id
-        || result_manifest.protocol_version != LAN_PROTOCOL_VERSION
-        || result_manifest.files.is_empty()
-        || result_manifest.files.len() > MAX_LAN_FILES * 2 {
-        return Err(anyhow!("Host returned an invalid result manifest"));
+    if result_manifest.job_id != manifest.job_id {
+        return Err(anyhow!("Host returned a result for a different job"));
     }
+    validate_result_manifest(&result_manifest)?;
     std::fs::create_dir_all(destination)?;
     let job_folder = destination.join(&manifest.job_id);
     std::fs::create_dir_all(&job_folder)?;
@@ -836,6 +840,29 @@ pub fn submit_job_and_receive_results(
         outputs.push(path);
     }
     Ok(outputs)
+}
+
+fn validate_result_manifest(manifest: &LanResultManifest) -> Result<()> {
+    if manifest.protocol_version != LAN_PROTOCOL_VERSION || manifest.files.is_empty()
+        || manifest.files.len() > MAX_LAN_FILES * 2 {
+        return Err(anyhow!("LAN result manifest is invalid"));
+    }
+    let mut total = 0u64;
+    for file in &manifest.files {
+        if file.file_name.is_empty() || file.file_name.len() > 255
+            || file.file_name.chars().any(|character| matches!(character, '/' | '\\' | ':'))
+            || file.file_name == "." || file.file_name == ".."
+            || file.byte_length > MAX_LAN_FILE_BYTES
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(anyhow!("LAN result manifest contains unsafe file metadata"));
+        }
+        total = total.checked_add(file.byte_length).ok_or_else(|| anyhow!("LAN result size overflow"))?;
+    }
+    if total > MAX_LAN_TOTAL_BYTES {
+        return Err(anyhow!("LAN results exceed the 4 GB total transfer limit"));
+    }
+    Ok(())
 }
 
 fn validate_job_id(job_id: &str) -> Result<()> {
