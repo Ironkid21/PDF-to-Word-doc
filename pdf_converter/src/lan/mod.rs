@@ -672,6 +672,7 @@ mod tests {
         let mut manifest = LanJobManifest {
             protocol_version: LAN_PROTOCOL_VERSION,
             job_id: "job-path".into(),
+            methods: vec!["Color_Source".into()],
             files: vec![LanFileManifest {
                 file_name: "safe.pdf".into(),
                 byte_length: 10,
@@ -695,6 +696,7 @@ mod tests {
         let mut manifest = LanJobManifest {
             protocol_version: LAN_PROTOCOL_VERSION,
             job_id: "job-1".into(),
+            methods: vec!["Color_Source".into()],
             files: vec![LanFileManifest {
                 file_name: "sample.pdf".into(),
                 byte_length: MAX_LAN_FILE_BYTES + 1,
@@ -736,3 +738,4 @@ mod tests {
         assert_eq!(std::fs::read(&received.files[0]).unwrap(), b"%PDF-1.7\nminimal test fixture");
     }
 }
+            methods: vec!["Color_Source".into()],
