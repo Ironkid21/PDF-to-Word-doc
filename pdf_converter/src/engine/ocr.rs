@@ -393,6 +393,20 @@ fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
             continue;
         };
 
+        // Invalid or out-of-image geometry can otherwise poison layout
+        // clustering and create negative/NaN-sized Word objects. Tesseract
+        // word rows must have a positive rectangle and a finite confidence.
+        if left < 0 || top < 0 || width <= 0 || height <= 0
+            || !confidence.is_finite()
+            || !(0.0..=100.0).contains(&confidence)
+        {
+            warnings.push(format!(
+                "Tesseract TSV word row {} has invalid bounds or confidence and was skipped.",
+                line_index + 1
+            ));
+            continue;
+        }
+
         words.push(OcrWordBox {
             page_number,
             block_number,
@@ -496,6 +510,21 @@ mod tests {
         assert_eq!(text, "Okay");
         assert_eq!(words.len(), 1);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn skips_word_rows_with_invalid_geometry_or_confidence() {
+        let tsv = concat!(
+            "level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n",
+            "5\\t1\\t1\\t1\\t1\\t1\\t-1\\t20\\t10\\t12\\t90\\tNegativeLeft\\n",
+            "5\\t1\\t1\\t1\\t1\\t2\\t10\\t20\\t0\\t12\\t90\\tZeroWidth\\n",
+            "5\\t1\\t1\\t1\\t1\\t3\\t10\\t20\\t10\\t12\\tNaN\\tBadConfidence\\n",
+            "5\\t1\\t1\\t1\\t1\\t4\\t10\\t20\\t10\\t12\\t90\\tValid\\n"
+        );
+        let (text, words, warnings) = parse_tesseract_tsv(tsv);
+        assert_eq!(text, "Valid");
+        assert_eq!(words.len(), 1);
+        assert_eq!(warnings.len(), 3);
     }
 
     #[test]
