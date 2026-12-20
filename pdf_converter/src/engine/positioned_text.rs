@@ -335,10 +335,9 @@ mod tests {
 
     #[test]
     fn extracts_font_family_and_style_hints_from_subset_font_name() {
-        let font = lopdf::dictionary! {
-            "Type" => "Font",
-            "BaseFont" => "ABCDEF+Arial-BoldItalic",
-        };
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("BaseFont", Object::Name(b"ABCDEF+Arial-BoldItalic".to_vec()));
         let metadata = font_metadata(&font);
         assert_eq!(metadata.family.as_deref(), Some("Arial BoldItalic"));
         assert!(metadata.bold);
@@ -347,10 +346,9 @@ mod tests {
 
     #[test]
     fn does_not_infer_font_style_without_explicit_name_markers() {
-        let font = lopdf::dictionary! {
-            "Type" => "Font",
-            "BaseFont" => "LiberationSans",
-        };
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("BaseFont", Object::Name(b"LiberationSans".to_vec()));
         let metadata = font_metadata(&font);
         assert_eq!(metadata.family.as_deref(), Some("LiberationSans"));
         assert!(!metadata.bold);
