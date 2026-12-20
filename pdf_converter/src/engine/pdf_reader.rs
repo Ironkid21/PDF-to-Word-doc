@@ -69,6 +69,9 @@ pub struct PdfImageInfo {
     /// False when a referenced image was found but its transform could not be represented safely.
     #[serde(default)]
     pub placement_supported: bool,
+    /// Content-stream order for this XObject invocation.
+    #[serde(default)]
+    pub reading_order: u32,
     /// Original JPEG stream bytes when the image uses DCTDecode. Other PDF
     /// image encodings are left metadata-only until their colour/predictor
     /// decoding can be performed without changing source pixels.
@@ -164,16 +167,16 @@ where
         };
 
         let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
-        let image_placements = inspect_image_placements(
+        let image_invocations = inspect_image_invocations(
             &document,
             page_id,
             geometry.rotation_degrees,
             &mut page_warnings,
         );
         let images = match document.get_page_images(page_id) {
-            Ok(images) => images
-                .into_iter()
-                .map(|image| {
+            Ok(images) => {
+                let mut output = Vec::new();
+                for (invocation_order, image) in images.into_iter().enumerate() {
                     let filters = image.filters.unwrap_or_default();
                     let encoded_jpeg = if filters.iter().any(|filter| filter == "DCTDecode")
                         && image.content.len() <= MAX_EMBEDDED_JPEG_BYTES
@@ -190,25 +193,38 @@ where
                             MAX_EMBEDDED_JPEG_BYTES / (1024 * 1024)
                         ));
                     }
-                    let object_id = Some(image.id);
-                    let placement_pdf_points = image_placements
-                        .get(&image.id)
-                        .and_then(|placement| *placement);
-                    let placement_supported = image_placements.contains_key(&image.id)
-                        && placement_pdf_points.is_some();
-                    PdfImageInfo {
-                        width: image.width,
-                        height: image.height,
-                        color_space: image.color_space,
-                        bits_per_component: image.bits_per_component,
-                        filters,
-                        object_id,
-                        placement_pdf_points,
-                        placement_supported,
-                        encoded_jpeg,
+                    let object_id = image.id;
+                    let mut placements = image_invocations.get(&object_id).cloned().unwrap_or_default();
+                    if placements.is_empty() {
+                        // Retain one conservative inline instance when this image
+                        // could not be resolved in the page content stream.
+                        placements.push(None);
                     }
-                })
-                .collect::<Vec<_>>(),
+                    for (instance_index, placement) in placements.into_iter().enumerate() {
+                        let placement_pdf_points = placement;
+                        let placement_supported = placement_pdf_points.is_some();
+                        if instance_index > 0 {
+                            page_warnings.push(format!(
+                                "PDF image XObject {:?} is reused on page {page_number}; invocation {instance_index} is retained as a separate image instance.",
+                                object_id
+                            ));
+                        }
+                        output.push(PdfImageInfo {
+                            width: image.width,
+                            height: image.height,
+                            color_space: image.color_space.clone(),
+                            bits_per_component: image.bits_per_component,
+                            filters: filters.clone(),
+                            object_id: Some(object_id),
+                            placement_pdf_points,
+                            placement_supported,
+                            encoded_jpeg: encoded_jpeg.clone(),
+                            reading_order: u32::try_from(invocation_order).unwrap_or(u32::MAX),
+                        });
+                    }
+                }
+                output
+            }
             Err(error) => {
                 page_warnings.push(format!(
                     "Image inspection failed on page {page_number}: {error}"
@@ -303,14 +319,17 @@ where
 /// resulting rectangles are conservative axis-aligned bounds in PDF points.
 /// Rotated, sheared, malformed or unresolved invocations are omitted so the
 /// DOCX writer can retain its documented fallback instead of guessing.
-fn inspect_image_placements(
+/// Returns each image XObject's ordered invocation rectangles. A missing
+/// rectangle is preserved as an explicit inline-fallback instance rather than
+/// dropping a repeated placement or pretending its coordinates are known.
+fn inspect_image_invocations(
     document: &Document,
     page_id: ObjectId,
     rotation_degrees: Option<i64>,
     warnings: &mut Vec<String>,
-) -> HashMap<ObjectId, Option<[f64; 4]>> {
+) -> HashMap<ObjectId, Vec<Option<[f64; 4]>>> {
     if rotation_degrees.unwrap_or(0).rem_euclid(360) != 0 {
-        warnings.push("Exact image placement is deferred for rotated PDF pages; the image will use the inline fallback.".into());
+        warnings.push("Exact image placement is deferred for rotated PDF pages; image invocations use the inline fallback.".into());
         return HashMap::new();
     }
     use lopdf::content::Content;
@@ -353,7 +372,7 @@ fn inspect_image_placements(
         }
     };
 
-    let mut result = HashMap::new();
+    let mut result: HashMap<ObjectId, Vec<Option<[f64; 4]>>> = HashMap::new();
     let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut stack = Vec::new();
     for operation in content.operations {
@@ -388,16 +407,7 @@ fn inspect_image_placements(
             "Do" if operation.operands.len() == 1 => {
                 let Ok(name) = operation.operands[0].as_name() else { continue };
                 let Some(object_id) = xobjects.get(name).copied() else { continue };
-                let bounds = transform_unit_square(ctm);
-                if result.contains_key(&object_id) {
-                    // The current page model stores one image element per XObject.
-                    // Repeated Do invocations need a multi-instance model; do not
-                    // silently position the image at only the last invocation.
-                    result.insert(object_id, None);
-                    warnings.push("A PDF image XObject is invoked more than once on the page; exact multi-instance placement is deferred.".into());
-                } else {
-                    result.insert(object_id, bounds);
-                }
+                result.entry(object_id).or_default().push(transform_unit_square(ctm));
             }
             _ => {}
         }
