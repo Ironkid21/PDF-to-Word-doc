@@ -76,7 +76,7 @@ cargo build --release
 
 ## Notes
 
-Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table still materializes the current page's spans and sentence list while segmenting that page, so unusually dense single pages can temporarily use more memory than ordinary pages. Color_Source now disk-spools unique JPEG payloads and streams them into the package, rather than keeping every image byte array resident until ZIP completion. Exact visual reproduction is not guaranteed: the current PDF extraction stage does not provide all glyph coordinates, font runs, image encodings or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
+Both Word generators produce editable DOCX intermediates and stream the OOXML package to disk page by page. Color_Table writes sentence rows incrementally instead of retaining the full sentence collection, but its current-page styled text and character scan remain in memory; unusually dense single pages can still use more memory than ordinary pages. Color_Source disk-spools unique JPEG payloads and streams them into the package, rather than keeping every image byte array resident until ZIP completion. Exact visual reproduction is not guaranteed: the current PDF extraction stage does not provide all glyph coordinates, font runs, image encodings or table geometry required for high-fidelity reconstruction. Those fields remain explicitly unknown rather than fabricated.
 
 ## Project decisions
 
