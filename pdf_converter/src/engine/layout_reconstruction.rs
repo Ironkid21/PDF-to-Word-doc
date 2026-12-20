@@ -269,7 +269,7 @@ mod tests {
                 height: 10.0,
                 coordinate_space: CoordinateSpace::PdfPoints,
             }),
-            reading_order: id as u32,
+            reading_order: id.saturating_sub(1) as u32,
             column_index: None,
             confidence: None,
         }
@@ -302,6 +302,7 @@ mod tests {
             line(2, "and continues on the next line.", 72.0, 707.0),
             line(3, "A separate paragraph.", 72.0, 670.0),
         ]);
+        page.glyph_line_block_ids = vec![1, 2, 3];
 
         let summary = reconstruct_positioned_pdf_layout(&mut page);
         assert_eq!(summary.positioned_lines, 3);
@@ -313,6 +314,7 @@ mod tests {
         );
         assert_eq!(page.text_blocks[0].kind, TextBlockKind::Paragraph);
         assert_eq!(page.text_blocks[1].plain_text(), "A separate paragraph.");
+        assert_eq!(page.glyph_line_block_ids, vec![1, 1, 3]);
     }
 
     #[test]
