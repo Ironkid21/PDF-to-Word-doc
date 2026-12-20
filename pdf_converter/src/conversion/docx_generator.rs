@@ -9,7 +9,7 @@
 //! The .doc exporter is a separate conversion stage.
 
 use crate::engine::{
-    document_model::{PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},
+    document_model::{GlyphPosition, PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},
     layout_pipeline::PageLayoutStore,
 };
 use anyhow::{anyhow, Context, Result};
@@ -165,6 +165,17 @@ pub fn generate_word_conversion_docx(
             let page_top = page.geometry.crop_box.or(page.geometry.media_box)
                 .map(|bounds| bounds[3]);
             let mut previous_position: Option<(Option<u16>, f64)> = None;
+            let mut glyphs_by_block: BTreeMap<u64, Vec<&GlyphPosition>> = BTreeMap::new();
+            for glyph in &page.glyph_positions {
+                if let Some(block_id) = page.glyph_line_block_ids.get(glyph.source_line_index as usize) {
+                    if *block_id != 0 {
+                        glyphs_by_block.entry(*block_id).or_default().push(glyph);
+                    }
+                }
+            }
+            for glyphs in glyphs_by_block.values_mut() {
+                glyphs.sort_by_key(|glyph| (glyph.source_line_index, glyph.glyph_index));
+            }
 
             for block in blocks {
                 let block_left = block.column_index
@@ -180,11 +191,26 @@ pub fn generate_word_conversion_docx(
                 if starts_next_column {
                     write_column_break(writer)?;
                 }
-                write_layout_paragraph(
-                    writer, block, block_left, page_top,
-                    &mut previous_position, &mut report,
-                )?;
-                report.paragraph_count += 1;
+                let positioned_glyphs = glyphs_by_block.get(&block.block_id);
+                let wrote_glyph_lines = if let Some(glyphs) = positioned_glyphs {
+                    write_glyph_positioned_lines(
+                        writer, block, glyphs, page_left, page_top,
+                        &mut previous_position, &mut report,
+                    )?
+                } else {
+                    false
+                };
+                if !wrote_glyph_lines {
+                    write_layout_paragraph(
+                        writer, block, block_left, page_top,
+                        &mut previous_position, &mut report,
+                    )?;
+                }
+                report.paragraph_count += if wrote_glyph_lines {
+                    positioned_glyphs.map(|glyphs| glyphs.iter().map(|glyph| glyph.source_line_index).collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(1)
+                } else {
+                    1
+                };
             }
 
             for table in &page.tables {
@@ -459,6 +485,100 @@ fn write_layout_paragraph<W: Write>(
     }
     writer.write_all(b"</w:p>")?;
     Ok(())
+}
+
+/// Writes one editable Word paragraph per original PDF source line, using
+/// measured glyph start positions as explicit tab stops. Unsupported or
+/// inconsistent glyph geometry returns false so the caller can use its
+/// conservative paragraph fallback.
+fn write_glyph_positioned_lines<W: Write>(
+    writer: &mut W,
+    block: &TextBlock,
+    glyphs: &[&GlyphPosition],
+    page_left: Option<f64>,
+    page_top: Option<f64>,
+    previous_position: &mut Option<(Option<u16>, f64)>,
+    report: &mut DocxGenerationReport,
+) -> Result<bool> {
+    let (Some(page_left), Some(page_top)) = (page_left, page_top) else {
+        return Ok(false);
+    };
+    if !page_left.is_finite() || !page_top.is_finite() || glyphs.is_empty() {
+        return Ok(false);
+    }
+
+    let mut lines: BTreeMap<u32, Vec<&GlyphPosition>> = BTreeMap::new();
+    for glyph in glyphs {
+        if !glyph.x.is_finite() || !glyph.y.is_finite()
+            || !glyph.advance_x.is_finite() || glyph.advance_x < 0.0
+            || glyph.text.is_empty()
+        {
+            return Ok(false);
+        }
+        lines.entry(glyph.source_line_index).or_default().push(glyph);
+    }
+
+    let source_styles = block.spans.iter()
+        .filter(|span| span.text != " ")
+        .map(|span| span.style.clone())
+        .collect::<Vec<_>>();
+    if source_styles.len() < lines.len() {
+        return Ok(false);
+    }
+
+    let mut previous_bottom: Option<f64> = None;
+    for (line_index, (source_line, mut line_glyphs)) in lines.into_iter().enumerate() {
+        line_glyphs.sort_by_key(|glyph| glyph.glyph_index);
+        if line_glyphs.is_empty() {
+            return Ok(false);
+        }
+        let baseline = line_glyphs[0].y;
+        if line_glyphs.iter().any(|glyph| (glyph.y - baseline).abs() > 0.75) {
+            return Ok(false);
+        }
+        if line_glyphs.windows(2).any(|pair| pair[1].x + 0.01 < pair[0].x) {
+            return Ok(false);
+        }
+
+        let first_x = line_glyphs[0].x;
+        let top = page_top - baseline;
+        let before = previous_bottom
+            .map(|bottom| (top - bottom).max(0.0))
+            .unwrap_or_else(|| top.max(0.0));
+        previous_bottom = Some(top + source_styles[line_index].font_size_points.unwrap_or(10.0) as f64);
+
+        let indent = ((first_x - page_left).max(0.0) * 20.0).round().clamp(0.0, 31680.0) as u32;
+        let before_twips = (before * 20.0).round().clamp(0.0, 31680.0) as u32;
+        writer.write_all(b"<w:p><w:pPr>")?;
+        if indent > 0 {
+            write!(writer, "<w:ind w:left=\"{indent}\"/>")?;
+        }
+        if before_twips > 0 {
+            write!(writer, "<w:spacing w:before=\"{before_twips}\"/>")?;
+        }
+        if line_glyphs.len() > 1 {
+            writer.write_all(b"<w:tabs>")?;
+            for glyph in line_glyphs.iter().skip(1) {
+                let position = ((glyph.x - page_left).max(0.0) * 20.0)
+                    .round().clamp(1.0, 31680.0) as u32;
+                write!(writer, "<w:tab w:val=\"left\" w:pos=\"{position}\"/>")?;
+            }
+            writer.write_all(b"</w:tabs>")?;
+        }
+        writer.write_all(b"</w:pPr>")?;
+
+        let style = &source_styles[line_index];
+        for (glyph_index, glyph) in line_glyphs.iter().enumerate() {
+            if glyph_index > 0 {
+                writer.write_all(b"<w:r><w:tab/></w:r>")?;
+            }
+            write_run(writer, &TextSpan { text: glyph.text.clone(), style: style.clone() }, report)?;
+        }
+        writer.write_all(b"</w:p>")?;
+        let _ = source_line;
+    }
+    *previous_position = Some((block.column_index, page_top - glyphs.iter().map(|glyph| glyph.y).fold(f64::NEG_INFINITY, f64::max)));
+    Ok(true)
 }
 
 /// Starts the next detected PDF column without allowing Word to flow
