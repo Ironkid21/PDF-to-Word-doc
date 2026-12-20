@@ -160,6 +160,9 @@ pub fn generate_word_conversion_docx(
             let page = store.load_page(*page_number)?;
             let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
             blocks.sort_by_key(|block| block.reading_order);
+            let mut tables = page.tables.iter().collect::<Vec<_>>();
+            tables.sort_by_key(|table| table.reading_order);
+            let mut next_table_index = 0usize;
             let page_left = page.geometry.crop_box.or(page.geometry.media_box)
                 .map(|bounds| bounds[0]);
             let page_top = page.geometry.crop_box.or(page.geometry.media_box)
@@ -178,6 +181,14 @@ pub fn generate_word_conversion_docx(
             }
 
             for block in blocks {
+                while next_table_index < tables.len()
+                    && tables[next_table_index].reading_order <= block.reading_order
+                {
+                    write_model_table(writer, tables[next_table_index], &mut report)?;
+                    report.table_count += 1;
+                    next_table_index += 1;
+                }
+
                 let block_left = block.column_index
                     .and_then(|index| page.columns.get(usize::from(index)))
                     .map(|column| column.bounds.x)
@@ -213,9 +224,10 @@ pub fn generate_word_conversion_docx(
                 };
             }
 
-            for table in &page.tables {
-                write_model_table(writer, table, &mut report)?;
+            while next_table_index < tables.len() {
+                write_model_table(writer, tables[next_table_index], &mut report)?;
                 report.table_count += 1;
+                next_table_index += 1;
             }
 
             for image in &page.images {
