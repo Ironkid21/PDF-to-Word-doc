@@ -164,6 +164,15 @@ pub fn generate_word_conversion_docx(
                     .and_then(|index| page.columns.get(usize::from(index)))
                     .map(|column| column.bounds.x)
                     .or(page_left);
+                let starts_next_column = page.columns.len() >= 2
+                    && previous_position.is_some_and(|(previous_column, _)| {
+                        previous_column.is_some()
+                            && block.column_index.is_some()
+                            && previous_column != block.column_index
+                    });
+                if starts_next_column {
+                    write_column_break(writer)?;
+                }
                 write_layout_paragraph(
                     writer, block, block_left, page_top,
                     &mut previous_position, &mut report,
@@ -321,10 +330,13 @@ fn write_layout_paragraph<W: Write>(
     let top = page_top - (bounds.y + bounds.height);
     let bottom = page_top - bounds.y;
     let indent = (bounds.x - page_left).max(0.0);
+    // With no preceding paragraph in this column, preserve the first
+    // paragraph's distance from the top of the PDF page. This also handles
+    // the first paragraph after a column transition.
     let before = previous_position
         .filter(|(column, _)| *column == block.column_index)
         .map(|(_, previous_bottom)| (top - previous_bottom).max(0.0))
-        .unwrap_or(0.0);
+        .unwrap_or_else(|| top.max(0.0));
     *previous_position = Some((block.column_index, bottom));
 
     let indent = (indent * 20.0).round().clamp(0.0, 31680.0) as u32;
@@ -346,6 +358,13 @@ fn write_layout_paragraph<W: Write>(
         }
     }
     writer.write_all(b"</w:p>")?;
+    Ok(())
+}
+
+/// Starts the next detected PDF column without allowing Word to flow
+/// trailing content from the previous column into it.
+fn write_column_break<W: Write>(writer: &mut W) -> Result<()> {
+    writer.write_all(br#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#)?;
     Ok(())
 }
 
@@ -674,9 +693,26 @@ fn write_page_section_properties<W: Write>(
         let column_count = page.columns.len().min(45);
         write!(writer, "<w:cols w:num=\"{column_count}\"/>")?;
     }
-    writer.write_all(
-        br#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
-    )?;
+    let has_positioned_pdf_text = page.text_blocks.iter().any(|block| {
+        block.bounds.is_some_and(|bounds| {
+            bounds.coordinate_space == crate::engine::document_model::CoordinateSpace::PdfPoints
+                && bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.width.is_finite()
+                && bounds.height.is_finite()
+        })
+    });
+    if has_positioned_pdf_text {
+        // Paragraph indents and spacing are measured from the PDF page edge.
+        // Zero Word margins prevent adding an extra inch to those coordinates.
+        writer.write_all(
+            br#"<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>"#,
+        )?;
+    } else {
+        writer.write_all(
+            br#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>"#,
+        )?;
+    }
     writer.write_all(b"</w:sectPr>")?;
     Ok(())
 }
@@ -870,6 +906,45 @@ mod tests {
         assert!(xml.contains("<w:ind w:left=\"2000\"/>"));
         assert!(xml.contains("<w:spacing w:before=\"400\"/>"));
         assert!(xml.contains("Positioned text"));
+    }
+
+    #[test]
+    fn column_break_emits_word_column_break_control() {
+        let mut xml = Vec::new();
+        write_column_break(&mut xml).unwrap();
+        assert_eq!(
+            String::from_utf8(xml).unwrap(),
+            r#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#
+        );
+    }
+
+    #[test]
+    fn first_positioned_paragraph_preserves_distance_from_page_top() {
+        use crate::engine::document_model::{
+            CoordinateSpace, LayoutRect, TextBlock, TextBlockKind, TextOrigin, TextSpan, TextStyle,
+        };
+        let block = TextBlock {
+            block_id: 3,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Top-positioned text".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 72.0, y: 680.0, width: 0.0, height: 12.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        };
+        let mut xml = Vec::new();
+        let mut previous = None;
+        write_layout_paragraph(
+            &mut xml, &block, Some(0.0), Some(792.0), &mut previous,
+            &mut DocxGenerationReport::default(),
+        ).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        // The first baseline is 100 PDF points below the page top.
+        assert!(xml.contains(r#"<w:spacing w:before="2000"/>"#));
     }
 
     #[test]
