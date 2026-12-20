@@ -44,17 +44,17 @@ The Word generators create editable intermediate **.docx** files. A separate leg
 
 The .doc validation currently verifies the OLE Compound File header and minimum header size. This is a format-signature check, not a full parser of every Word binary stream, and a real-world Word/LibreOffice round-trip test is still required.
 
-## Not implemented yet
+## Remaining limitations and acceptance work
 
-- A LAN host retains completed outputs across client connection loss, but queued/in-progress host jobs are not recovered automatically after the host application itself exits or crashes.
-- LAN pairing authenticates the client with an HMAC challenge-response and temporarily rate-limits repeated failed attempts from the same peer. The TCP file stream is not encrypted: HMAC authentication and SHA-256 integrity checks do not provide confidentiality. Use only on a trusted private network and do not send confidential documents until authenticated transport encryption is implemented.
+- LAN transport uses an Argon2id-derived pairing-code PSK and the Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s handshake. All TCP application records are encrypted and authenticated, with replay/tamper protection and no plaintext fallback (protocol v2).
+- Verified LAN uploads are atomically retained on the host. Host startup reconciles uploads that predate worker-history creation; interrupted host jobs can be resumed from Job History using durable inputs and SQLite checkpoints. Completed results remain available for reconnect/download by job ID.
 - LAN host/client behaviour still requires Windows firewall validation and real two-computer acceptance testing. Allow inbound TCP 39211 and UDP 39210 on the trusted Private network profile only; do not expose them on Public networks.
-- Worker process crash restart is not yet automatic. Timeout, cooperative cancellation and forced termination after the cancellation grace period are implemented.
+- Worker process crash recovery permits up to two automatic restarts using verified SQLite checkpoints. Windows crash-injection and edge-case idempotency validation remain pending.
 - Rotated/skewed PDF text matrices, unsupported CMaps, vertical writing, mixed-font line positioning and fonts without usable width metrics still use conservative editable-paragraph fallbacks. Exact glyph placement and visual reproduction in Word/LibreOffice remain subject to manual review.
 - Complex reading-order layouts such as spanning headings, sidebars and mixed column flows remain heuristic. Irregular tables, merged cells, precise borders/row sizing, vector graphics, headers/footers, backgrounds and watermarks are not fully reconstructed.
 - Rotated, sheared, mirrored or otherwise unsupported image transforms and non-JPEG image decoding are not implemented; unsupported placements use conservative fallback paths where possible.
 - The UI flow for installing missing OCR language packs is not implemented. No resources are downloaded or installed automatically.
-- ZIP reselect-and-rebuild resume support remains outstanding. Host-side recovery of queued/in-progress LAN jobs after application restart is also outstanding.
+- ZIP resume rebuilds extracted members from the original archive and verifies member order, names and SHA-256 before restoring checkpoints. Worker process recovery allows up to two automatic restarts; interrupted LAN-host jobs can be resumed from Job History.
 - The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. Visual alignment still requires opening representative output in Microsoft Word or LibreOffice.
 
 ## Prerequisites

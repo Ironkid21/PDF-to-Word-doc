@@ -141,6 +141,13 @@ impl WorkerHandle {
         Self::spawn_with_resume(job_id, AppMode::Lan, items, methods, settings, false, true)
     }
 
+    /// Resumes a previously accepted LAN-host job from durable local inputs and
+    /// SQLite checkpoints. This is separate from the client-facing resume path.
+    pub fn spawn_lan_host_job_resuming(job_id: String, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
+        Self::spawn_with_resume(job_id, AppMode::Lan, items, methods, settings, true, true)
+    }
+
     fn spawn_with_resume(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool, authorized_lan_host: bool) -> Result<Self> {
         if mode != AppMode::Standalone && !(mode == AppMode::Lan && authorized_lan_host) {
@@ -151,97 +158,192 @@ impl WorkerHandle {
         if job_id.trim().is_empty() { return Err(anyhow!("A job identifier is required.")); }
 
         let executable = std::env::current_exe().context("Could not locate the desktop executable")?;
-        let request = WorkerProcessRequest { job_id, mode, items, methods, settings, resume };
-        let mut child = Command::new(executable).arg("--worker")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-            .spawn().context("Could not launch the conversion worker process")?;
-        let mut child_stdin = child.stdin.take().ok_or_else(|| anyhow!("Worker stdin was unavailable"))?;
-        let child_stdout = child.stdout.take().ok_or_else(|| anyhow!("Worker stdout was unavailable"))?;
-        serde_json::to_writer(&mut child_stdin, &request).context("Could not send conversion request")?;
-        child_stdin.write_all(b"\n")?;
-        child_stdin.flush()?;
-
+        let mut request = WorkerProcessRequest { job_id, mode, items, methods, settings, resume };
         let (event_sender, receiver) = mpsc::channel();
         let (cancel_sender, cancel_receiver) = mpsc::channel();
         let supervisor = thread::Builder::new().name("pdf-converter-process-supervisor".into())
             .spawn(move || {
-                let finished = Arc::new(AtomicBool::new(false));
-                let reader_finished = Arc::clone(&finished);
-                let reader_sender = event_sender.clone();
-                let reader = thread::Builder::new().name("pdf-converter-event-reader".into())
-                    .spawn(move || {
-                        for line in BufReader::new(child_stdout).lines().flatten() {
-                            match serde_json::from_str::<WorkerEvent>(&line) {
-                                Ok(event) => {
-                                    if matches!(event, WorkerEvent::Finished { .. }) {
-                                        reader_finished.store(true, Ordering::Release);
-                                    }
-                                    if reader_sender.send(event).is_err() { break; }
-                                }
-                                Err(error) => { let _ = reader_sender.send(WorkerEvent::Warning {
-                                    input_name: "Worker process".into(),
-                                    message: format!("Ignored malformed worker event: {error}"),
-                                }); }
-                            }
-                        }
-                    });
                 const MAX_WORKER_RUNTIME: Duration = Duration::from_secs(12 * 60 * 60);
                 const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(10);
                 let started_at = Instant::now();
+                let mut restart_count = 0usize;
                 let mut cancel_sent = false;
-                let mut cancel_deadline = None;
                 let mut timeout_triggered = false;
-                let status = loop {
-                    let user_cancelled = cancel_receiver.try_recv().is_ok();
-                    let runtime_expired = started_at.elapsed() >= MAX_WORKER_RUNTIME;
-                    if !cancel_sent && (user_cancelled || runtime_expired) {
-                        timeout_triggered = runtime_expired && !user_cancelled;
-                        if send_cancel_command(&mut child_stdin).is_ok() {
-                            cancel_sent = true;
-                            cancel_deadline = Some(Instant::now() + CANCEL_GRACE_PERIOD);
-                        } else {
-                            // A broken control pipe means cooperative cancellation
-                            // cannot be delivered. Do not leave the child running
-                            // without a bounded shutdown path.
-                            let _ = child.kill();
-                            break child.wait().ok();
-                        }
-                    }
-                    if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        // A child may be blocked in a native OCR/PDF/Office call
-                        // and unable to observe cooperative cancellation. Bound
-                        // shutdown so the GUI cannot retain a stuck worker forever.
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                    match child.try_wait() {
-                        Ok(Some(status)) => break Some(status),
-                        Ok(None) => thread::sleep(Duration::from_millis(40)),
+
+                loop {
+                    let mut child = match Command::new(&executable).arg("--worker")
+                        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
+                        Ok(child) => child,
                         Err(error) => {
-                            let _ = event_sender.send(WorkerEvent::Error { input_name: None,
-                                method: None, message: format!("Could not monitor worker process: {error}") });
-                            let _ = child.kill();
-                            break child.wait().ok();
-                        }
-                    }
-                };
-                drop(child_stdin);
-                if let Ok(reader) = reader { let _ = reader.join(); }
-                if !finished.load(Ordering::Acquire) {
-                    let message = if timeout_triggered {
-                        "Worker exceeded the 12-hour safety limit and did not stop within the 10-second cancellation grace period.".to_string()
-                    } else if cancel_sent {
-                        "Worker did not stop within the 10-second cancellation grace period after cancellation; the process was terminated.".to_string()
-                    } else {
-                        match status {
-                            Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
-                            None => "Worker process monitoring stopped before completion.".to_string(),
+                            let _ = event_sender.send(WorkerEvent::Error {
+                                input_name: None, method: None,
+                                message: format!("Could not launch the conversion worker process: {error}"),
+                            });
+                            let _ = event_sender.send(WorkerEvent::Finished {
+                                outputs_created: 0, failed_operations: 1, cancelled: false,
+                            });
+                            return;
                         }
                     };
+                    let mut child_stdin = match child.stdin.take() {
+                        Some(stdin) => stdin,
+                        None => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = event_sender.send(WorkerEvent::Error {
+                                input_name: None, method: None,
+                                message: "Worker stdin was unavailable.".into(),
+                            });
+                            let _ = event_sender.send(WorkerEvent::Finished {
+                                outputs_created: 0, failed_operations: 1, cancelled: false,
+                            });
+                            return;
+                        }
+                    };
+                    let child_stdout = match child.stdout.take() {
+                        Some(stdout) => stdout,
+                        None => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = event_sender.send(WorkerEvent::Error {
+                                input_name: None, method: None,
+                                message: "Worker stdout was unavailable.".into(),
+                            });
+                            let _ = event_sender.send(WorkerEvent::Finished {
+                                outputs_created: 0, failed_operations: 1, cancelled: false,
+                            });
+                            return;
+                        }
+                    };
+                    if let Err(error) = (|| -> Result<()> {
+                        serde_json::to_writer(&mut child_stdin, &request)?;
+                        child_stdin.write_all(b"\n")?;
+                        child_stdin.flush()?;
+                        Ok(())
+                    })() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = event_sender.send(WorkerEvent::Error {
+                            input_name: None, method: None,
+                            message: format!("Could not send conversion request to worker: {error:#}"),
+                        });
+                        let _ = event_sender.send(WorkerEvent::Finished {
+                            outputs_created: 0, failed_operations: 1, cancelled: false,
+                        });
+                        return;
+                    }
+
+                    let finished = Arc::new(AtomicBool::new(false));
+                    let reader_finished = Arc::clone(&finished);
+                    let reader_sender = event_sender.clone();
+                    let reader = thread::Builder::new().name("pdf-converter-event-reader".into())
+                        .spawn(move || {
+                            for line in BufReader::new(child_stdout).lines().flatten() {
+                                match serde_json::from_str::<WorkerEvent>(&line) {
+                                    Ok(event) => {
+                                        if matches!(&event, WorkerEvent::Finished { .. }) {
+                                            reader_finished.store(true, Ordering::Release);
+                                        }
+                                        if reader_sender.send(event).is_err() { break; }
+                                    }
+                                    Err(error) => { let _ = reader_sender.send(WorkerEvent::Warning {
+                                        input_name: "Worker process".into(),
+                                        message: format!("Ignored malformed worker event: {error}"),
+                                    }); }
+                                }
+                            }
+                        });
+                    let Ok(reader) = reader else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = event_sender.send(WorkerEvent::Error {
+                            input_name: None, method: None,
+                            message: "Could not start the worker event reader.".into(),
+                        });
+                        let _ = event_sender.send(WorkerEvent::Finished {
+                            outputs_created: 0, failed_operations: 1, cancelled: false,
+                        });
+                        return;
+                    };
+
+                    let mut cancel_deadline = None;
+                    let mut process_status = None;
+                    loop {
+                        if !cancel_sent {
+                            let user_cancelled = matches!(cancel_receiver.try_recv(), Ok(()));
+                            let runtime_expired = started_at.elapsed() >= MAX_WORKER_RUNTIME;
+                            if user_cancelled || runtime_expired {
+                                timeout_triggered = runtime_expired && !user_cancelled;
+                                if send_cancel_command(&mut child_stdin).is_ok() {
+                                    cancel_sent = true;
+                                    cancel_deadline = Some(Instant::now() + CANCEL_GRACE_PERIOD);
+                                } else {
+                                    let _ = child.kill();
+                                    process_status = child.wait().ok();
+                                    break;
+                                }
+                            }
+                        }
+                        if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            let _ = child.kill();
+                            process_status = child.wait().ok();
+                            break;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(status)) => { process_status = Some(status); break; }
+                            Ok(None) => thread::sleep(Duration::from_millis(40)),
+                            Err(error) => {
+                                let _ = event_sender.send(WorkerEvent::Error {
+                                    input_name: None, method: None,
+                                    message: format!("Could not monitor worker process: {error}"),
+                                });
+                                let _ = child.kill();
+                                process_status = child.wait().ok();
+                                cancel_sent = true;
+                                break;
+                            }
+                        }
+                    }
+                    drop(child_stdin);
+                    let _ = reader.join();
+                    if finished.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    if should_restart_worker(
+                        finished.load(Ordering::Acquire), cancel_sent, timeout_triggered, restart_count,
+                    ) && started_at.elapsed() < MAX_WORKER_RUNTIME {
+                        restart_count += 1;
+                        request.resume = true;
+                        let _ = event_sender.send(WorkerEvent::Warning {
+                            input_name: "Worker process".into(),
+                            message: format!(
+                                "Worker process exited unexpectedly ({}). Restarting from verified SQLite checkpoints ({restart_count}/{MAX_WORKER_PROCESS_RESTARTS}).",
+                                process_status.map(|status| status.to_string()).unwrap_or_else(|| "unknown status".into())
+                            ),
+                        });
+                        continue;
+                    }
+
+                    let message = if timeout_triggered {
+                        "Worker exceeded the 12-hour safety limit and was stopped after its cancellation grace period.".to_string()
+                    } else if cancel_sent {
+                        "Worker did not complete after cancellation or could not be monitored; the process was stopped.".to_string()
+                    } else {
+                        format!(
+                            "Worker process failed after {} automatic restart(s) ({}); incomplete work remains available for manual resume.",
+                            restart_count,
+                            process_status.map(|status| status.to_string()).unwrap_or_else(|| "unknown status".into())
+                        )
+                    };
+                    if let Ok(mut history) = JobHistoryStore::open_default() {
+                        let _ = history.mark_job_interrupted(&request.job_id, &message);
+                    }
                     let _ = event_sender.send(WorkerEvent::Error { input_name: None, method: None, message });
                     let _ = event_sender.send(WorkerEvent::Finished {
                         outputs_created: 0, failed_operations: 1, cancelled: false,
                     });
+                    return;
                 }
             }).context("Could not start worker-process supervisor")?;
         Ok(Self { receiver, cancel_sender, _supervisor: supervisor })
@@ -255,6 +357,20 @@ impl WorkerHandle {
     pub fn cancel(&self) { let _ = self.cancel_sender.send(()); }
 }
 
+
+const MAX_WORKER_PROCESS_RESTARTS: usize = 2;
+
+fn should_restart_worker(
+    finished_event_received: bool,
+    cancellation_sent: bool,
+    timeout_triggered: bool,
+    restart_count: usize,
+) -> bool {
+    !finished_event_received
+        && !cancellation_sent
+        && !timeout_triggered
+        && restart_count < MAX_WORKER_PROCESS_RESTARTS
+}
 
 /// Sends the worker's cooperative cancellation command over its JSON-lines
 /// control channel. Kept separate so broken-pipe behaviour is testable.
@@ -279,7 +395,16 @@ fn run_worker(
     let mut history = match JobHistoryStore::open_default() {
         Ok(mut store) => {
             let initialized = if resume {
-                store.mark_job_resuming(&job_id)
+                match store.contains_job(&job_id) {
+                    Ok(true) => store.mark_job_resuming(&job_id),
+                    Ok(false) => {
+                        // A process may crash before its initial history transaction
+                        // commits. The bounded restart must still be able to create
+                        // the first durable record rather than failing a second time.
+                        store.create_job(&job_id, mode, &items, &methods, &settings)
+                    }
+                    Err(error) => Err(error),
+                }
             } else {
                 store.create_job(&job_id, mode, &items, &methods, &settings)
             };
@@ -394,6 +519,13 @@ fn run_worker(
                 let checkpoint_valid = checkpoint_path.as_ref().is_some_and(|path| path.is_file());
                 if checkpoint_valid {
                     valid_completed_methods.push(method);
+                    if let Some(output_path) = checkpoint_path {
+                        let _ = sender.send(WorkerEvent::OutputCreated {
+                            input_name: item.display_name.clone(),
+                            method,
+                            output_path,
+                        });
+                    }
                 } else {
                     pending_methods.push(method);
                     if let Some(store) = history.as_mut() {
@@ -686,24 +818,22 @@ fn run_worker(
                 Ok(report) => {
                     outputs_created += 1;
                     let final_path = report.legacy_doc_report.output_path;
+                    if let Some(store) = history.as_mut() {
+                        if let Err(error) = store.record_completed_method_output(
+                            &job_id, one_based_file_index, &item.display_name, *method, &final_path,
+                        ) {
+                            send_history_warning(&sender, format!(
+                                "Could not atomically save the completed output checkpoint: {error:#}"
+                            ));
+                        }
+                    }
+                    // Publish the output event only after its durable checkpoint
+                    // commits. A restarted worker can re-emit that checkpoint.
                     let _ = sender.send(WorkerEvent::OutputCreated {
                         input_name: item.display_name.clone(),
                         method: *method,
-                        output_path: final_path.clone(),
+                        output_path: final_path,
                     });
-                    record_output(
-                        &sender,
-                        &mut history,
-                        &job_id,
-                        one_based_file_index,
-                        &item.display_name,
-                        *method,
-                        &final_path,
-                    );
-                    record_method_finished(
-                        &sender, &mut history, &job_id, one_based_file_index,
-                        *method, "Completed", Some(&final_path),
-                    );
                 }
                 Err(error) => {
                     failed_operations += 1;
@@ -952,28 +1082,6 @@ fn record_file_finished(
     }
 }
 
-fn record_output(
-    sender: &mpsc::Sender<WorkerEvent>,
-    history: &mut Option<JobHistoryStore>,
-    job_id: &str,
-    file_index: usize,
-    input_name: &str,
-    method: ConversionMethod,
-    output_path: &Path,
-) {
-    if let Some(store) = history.as_mut() {
-        if let Err(error) = store.record_output(
-            job_id,
-            file_index,
-            input_name,
-            method,
-            output_path,
-        ) {
-            send_history_warning(sender, format!("Could not save output history: {error:#}"));
-        }
-    }
-}
-
 fn record_method_started(
     sender: &mpsc::Sender<WorkerEvent>,
     history: &mut Option<JobHistoryStore>,
@@ -1112,6 +1220,16 @@ mod tests {
     fn cancellation_command_reports_a_broken_control_pipe() {
         let result = send_cancel_command(&mut FailingWriter);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn unexpected_worker_exit_restarts_only_within_the_bounded_policy() {
+        assert!(should_restart_worker(false, false, false, 0));
+        assert!(should_restart_worker(false, false, false, 1));
+        assert!(!should_restart_worker(false, false, false, MAX_WORKER_PROCESS_RESTARTS));
+        assert!(!should_restart_worker(true, false, false, 0));
+        assert!(!should_restart_worker(false, true, false, 0));
+        assert!(!should_restart_worker(false, false, true, 0));
     }
 
     #[test]

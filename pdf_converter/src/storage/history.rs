@@ -102,6 +102,14 @@ impl JobHistoryStore {
         &self.path
     }
 
+    pub fn contains_job(&self, job_id: &str) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1)",
+            params![job_id],
+            |row| row.get(0),
+        ).context("Could not check whether LAN job history already exists")
+    }
+
     /// Call once during application startup, not every time the History window
     /// is opened. A job still running in the current app session must not be
     /// marked as interrupted when a second database connection is created.
@@ -133,6 +141,40 @@ impl JobHistoryStore {
         )?;
         transaction.commit()?;
         Ok(affected)
+    }
+
+    /// Registers a fully uploaded LAN job whose host process stopped before
+    /// it could create its normal worker history row. The caller must provide
+    /// already hash-verified durable input paths.
+    pub fn register_interrupted_lan_job(
+        &mut self,
+        job_id: &str,
+        items: &[JobItem],
+        methods: &[ConversionMethod],
+        settings: &crate::storage::settings::AppSettings,
+    ) -> Result<bool> {
+        if self.contains_job(job_id)? {
+            return Ok(false);
+        }
+        self.create_job(job_id, AppMode::Lan, items, methods, settings)?;
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE jobs SET status = 'Interrupted', completed_at = ?1,
+                    summary = 'LAN upload was retained, but host processing did not finish starting.'
+             WHERE job_id = ?2 AND status = 'Running'",
+            params![now, job_id],
+        )?;
+        transaction.execute(
+            "UPDATE job_items SET status = 'Interrupted', completed_at = ?1 WHERE job_id = ?2",
+            params![now, job_id],
+        )?;
+        insert_event(
+            &transaction, job_id, None, "lan_job_recovered", None,
+            "Recovered a fully uploaded LAN job from durable host storage.", &now,
+        )?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     pub fn create_job(
@@ -285,6 +327,38 @@ impl JobHistoryStore {
         Ok(())
     }
 
+    /// Atomically records a finished output and its resumable method checkpoint.
+    /// A process crash cannot leave one persisted without the other.
+    pub fn record_completed_method_output(
+        &mut self,
+        job_id: &str,
+        file_index: usize,
+        input_name: &str,
+        method: ConversionMethod,
+        output_path: &Path,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let name = method_name(method);
+        let path = output_path.to_string_lossy().to_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO job_outputs (job_id, file_index, input_name, method, output_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![job_id, file_index as i64, input_name, name, path, now],
+        )?;
+        transaction.execute(
+            "INSERT INTO job_method_runs (job_id, file_index, method, status, started_at, completed_at, output_path)
+             VALUES (?1, ?2, ?3, 'Completed', ?4, ?4, ?5)
+             ON CONFLICT(job_id, file_index, method) DO UPDATE SET
+                status = 'Completed', completed_at = excluded.completed_at,
+                output_path = excluded.output_path",
+            params![job_id, file_index as i64, name, now, path],
+        )?;
+        insert_event(&transaction, job_id, Some(file_index), "output_created", Some(name), &path, &now)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Records the durable state of one file/method conversion unit.
     /// Completed records are retained when a job is later marked Interrupted.
     pub fn record_method_started(
@@ -336,7 +410,7 @@ impl JobHistoryStore {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).context("Job history record was not found")?;
         if status != "Interrupted" && status != "Cancelled" && status != "Failed" && status != "CompletedWithErrors" {
-            anyhow::bail!("Only interrupted, cancelled or unsuccessful jobs can be resumed (status: {status}).");
+            anyhow::bail!("Only active, interrupted, cancelled or unsuccessful jobs can be recovered (status: {status}).");
         }
         let mode = match mode.as_str() {
             "Standalone" => AppMode::Standalone,
@@ -460,7 +534,7 @@ impl JobHistoryStore {
         let changed = transaction.execute(
             "UPDATE jobs SET status = 'Running', started_at = ?1, completed_at = NULL,
                     summary = 'Job resumed from saved checkpoints.'
-             WHERE job_id = ?2 AND status IN ('Interrupted', 'Cancelled', 'Failed', 'CompletedWithErrors')",
+             WHERE job_id = ?2 AND status IN ('Running', 'Interrupted', 'Cancelled', 'Failed', 'CompletedWithErrors')",
             params![now, job_id],
         )?;
         if changed != 1 {
@@ -561,6 +635,35 @@ impl JobHistoryStore {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Marks one worker job interrupted when its supervisor has exhausted
+    /// process recovery or had to terminate an unresponsive child.
+    pub fn mark_job_interrupted(&mut self, job_id: &str, reason: &str) -> Result<bool> {
+        let now = now_rfc3339();
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE jobs SET status = 'Interrupted', completed_at = ?1, summary = ?2
+             WHERE job_id = ?3 AND status = 'Running'",
+            params![now, reason, job_id],
+        )?;
+        if changed == 0 {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        transaction.execute(
+            "UPDATE job_items SET status = 'Interrupted', completed_at = ?1
+             WHERE job_id = ?2 AND status IN ('Running', 'Queued')",
+            params![now, job_id],
+        )?;
+        transaction.execute(
+            "UPDATE job_method_runs SET status = 'Interrupted', completed_at = ?1
+             WHERE job_id = ?2 AND status = 'Running'",
+            params![now, job_id],
+        )?;
+        insert_event(&transaction, job_id, None, "job_interrupted", None, reason, &now)?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     pub fn finish_job(
@@ -1046,6 +1149,83 @@ mod tests {
     }
 
     #[test]
+    fn recovered_lan_job_uses_durable_inputs_and_can_resume_from_history() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("durable-lan-{}.pdf", uuid::Uuid::new_v4()));
+        fs::write(&input, b"durable LAN recovery fixture").unwrap();
+        let item = JobItem {
+            path: input.clone(),
+            display_name: "uploaded.pdf".into(),
+            sha256: Some(sha256_file(&input).unwrap()),
+            source_kind: "LAN".into(),
+            archive_path: None,
+        };
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        assert!(history.register_interrupted_lan_job(
+            "durable-lan-job", &[item], &[ConversionMethod::WordConversion],
+            &crate::storage::settings::AppSettings::default(),
+        ).unwrap());
+        assert!(!history.register_interrupted_lan_job(
+            "durable-lan-job", &[], &[ConversionMethod::WordConversion],
+            &crate::storage::settings::AppSettings::default(),
+        ).unwrap());
+        let resume = history.load_resume_data("durable-lan-job").unwrap();
+        assert_eq!(resume.mode, AppMode::Lan);
+        assert_eq!(resume.items[0].path, input);
+        history.mark_job_resuming("durable-lan-job").unwrap();
+        let status: String = history.connection.query_row(
+            "SELECT status FROM jobs WHERE job_id = 'durable-lan-job'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "Running");
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn completed_output_and_method_checkpoint_are_committed_atomically() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("atomic-output-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("atomic-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"atomic checkpoint fixture").unwrap();
+        fs::write(&output, b"valid output bytes").unwrap();
+        let item = sample_item(&input, "atomic-output.pdf");
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history.create_job(
+            "atomic-output-job", AppMode::Standalone, &[item],
+            &[ConversionMethod::WordConversion],
+            &crate::storage::settings::AppSettings::default(),
+        ).unwrap();
+        history.record_method_started("atomic-output-job", 1, ConversionMethod::WordConversion).unwrap();
+        history.record_completed_method_output(
+            "atomic-output-job", 1, "atomic-output.pdf", ConversionMethod::WordConversion, &output,
+        ).unwrap();
+        let status: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'atomic-output-job' AND file_index = 1 AND method = 'Color_Source'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let output_count: i64 = history.connection.query_row(
+            "SELECT COUNT(*) FROM job_outputs WHERE job_id = 'atomic-output-job'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let saved_path: String = history.connection.query_row(
+            "SELECT output_path FROM job_method_runs WHERE job_id = 'atomic-output-job' AND method = 'Color_Source'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "Completed");
+        assert_eq!(output_count, 1);
+        assert_eq!(PathBuf::from(saved_path), output);
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
     fn marks_previous_running_jobs_and_queued_files_as_interrupted() {
         let db_path = temporary_database_path();
         let items = vec![sample_item(
@@ -1308,6 +1488,84 @@ mod tests {
         ).unwrap();
         assert_eq!(table_status, "Completed");
         assert_eq!(source_status, "Queued");
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&output).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn supervisor_failure_marks_a_running_job_resumable() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("supervisor-interrupted-{}.pdf", uuid::Uuid::new_v4()));
+        fs::write(&input, b"supervisor interrupted fixture").unwrap();
+        let mut item = sample_item(&input, "supervisor-interrupted.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history.create_job(
+            "supervisor-interrupted-job", AppMode::Standalone, &[item],
+            &[ConversionMethod::WordConversion],
+            &crate::storage::settings::AppSettings::default(),
+        ).unwrap();
+        assert!(history.mark_job_interrupted(
+            "supervisor-interrupted-job", "Worker process failed after its retry budget was exhausted.",
+        ).unwrap());
+        assert!(!history.mark_job_interrupted(
+            "supervisor-interrupted-job", "Repeated interruption should be a no-op.",
+        ).unwrap());
+        let resume = history.load_resume_data("supervisor-interrupted-job").unwrap();
+        assert_eq!(resume.mode, AppMode::Standalone);
+        assert_eq!(resume.items[0].path, input);
+        drop(history);
+        fs::remove_file(&input).ok();
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path.display())).ok();
+        fs::remove_file(format!("{}-shm", db_path.display())).ok();
+    }
+
+    #[test]
+    fn worker_crash_recovery_can_requeue_an_active_job_without_losing_completed_outputs() {
+        let db_path = temporary_database_path();
+        let input = env::temp_dir().join(format!("crash-recovery-{}.pdf", uuid::Uuid::new_v4()));
+        let output = env::temp_dir().join(format!("crash-recovery-output-{}.doc", uuid::Uuid::new_v4()));
+        fs::write(&input, b"worker crash recovery fixture").unwrap();
+        fs::write(&output, b"durable completed output").unwrap();
+        let mut item = sample_item(&input, "crash-recovery.pdf");
+        item.sha256 = Some(sha256_file(&input).unwrap());
+        let mut history = JobHistoryStore::open(&db_path).unwrap();
+        history.create_job(
+            "worker-crash-recovery",
+            AppMode::Standalone,
+            &[item],
+            &[ConversionMethod::BilingualTable, ConversionMethod::WordConversion],
+            &crate::storage::settings::AppSettings::default(),
+        ).unwrap();
+        history.record_method_finished(
+            "worker-crash-recovery", 1, ConversionMethod::BilingualTable, "Completed", Some(&output),
+        ).unwrap();
+        history.record_method_started(
+            "worker-crash-recovery", 1, ConversionMethod::WordConversion,
+        ).unwrap();
+
+        // A child-process crash leaves the parent job Running. The supervisor
+        // must be able to resume that exact job using the existing checkpoints.
+        history.mark_job_resuming("worker-crash-recovery").unwrap();
+        let status: String = history.connection.query_row(
+            "SELECT status FROM jobs WHERE job_id = 'worker-crash-recovery'", [], |row| row.get(0),
+        ).unwrap();
+        let completed: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'worker-crash-recovery' AND method = 'Color_Table'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let pending: String = history.connection.query_row(
+            "SELECT status FROM job_method_runs WHERE job_id = 'worker-crash-recovery' AND method = 'Color_Source'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "Running");
+        assert_eq!(completed, "Completed");
+        assert_eq!(pending, "Queued");
         drop(history);
         fs::remove_file(&input).ok();
         fs::remove_file(&output).ok();

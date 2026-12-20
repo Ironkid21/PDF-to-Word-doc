@@ -15,7 +15,7 @@ One shared conversion engine serves Standalone and LAN modes. The GUI, orchestra
 9. **Storage:** SQLite job metadata/history and filesystem input, temporary, checkpoint and output storage.
 
 ## Worker lifecycle and recovery
-Conversion is isolated from the GUI in a child process. The worker processes the submitted FIFO queue and emits structured events. The supervisor detects abnormal exit and reports failure; automatic restart after an unexpected crash is not implemented. Local interrupted-job resume is available when saved source paths and verified method checkpoints are eligible. ZIP reselect-and-rebuild resume is not implemented.
+Conversion is isolated from the GUI in a child process. The worker processes the submitted FIFO queue and emits structured events. The supervisor detects abnormal exits and permits up to two automatic restarts, resuming from validated SQLite checkpoints. Local interrupted-job resume verifies original inputs and completed outputs. ZIP resume rebuilds extracted members from the original archive and verifies member order, names and hashes before reusing checkpoints.
 The supervisor must not blindly replay an entire job after a crash: a child may have completed some outputs before failing. Any future restart policy must resume only from validated durable checkpoints, avoid overwriting existing outputs, and have a bounded retry count.
 
 ## LAN host/client
@@ -24,8 +24,8 @@ The supervisor must not blindly replay an entire job after a crash: a child may 
 - Upload and result files are streamed in 64 KiB chunks with bounded manifests, file-count/size limits, safe filenames and SHA-256 integrity checks.
 - Completed outputs are persisted under the host's local application-data directory before the host attempts delivery to the client.
 - If the client remains connected, the host returns the outputs on the original connection. If the connection drops, the client can reconnect with the job ID and retrieve retained outputs.
-- Pairing uses an HMAC-SHA256 challenge-response. Repeated failed pairing attempts from one peer are temporarily rate-limited.
-- **The TCP payload is not encrypted.** HMAC authentication and SHA-256 integrity checks do not provide confidentiality. Use only a trusted private network and do not send confidential documents until authenticated transport encryption is implemented.
+- Pairing uses an Argon2id-derived pre-shared key with the Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s handshake. All TCP metadata and file/result payloads use authenticated encrypted records; Noise counters reject replayed, reordered and modified records. Protocol version 2 has no plaintext fallback.
+- Repeated failed pairing attempts from one peer are temporarily rate-limited. Fully verified uploads are atomically retained in durable host storage, reconciled with SQLite at host startup, and can be resumed through Job History using durable inputs and per-method checkpoints.
 - A host job that is queued or active is not recovered after the host application exits or crashes. The LAN host currently runs within the desktop application's lifetime.
 
 ## Storage and privacy

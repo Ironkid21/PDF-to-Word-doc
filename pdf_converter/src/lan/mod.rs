@@ -1,12 +1,14 @@
 //! LAN discovery and authenticated, disk-streamed job intake.
 //!
-//! The transport is deliberately bounded: metadata is length-prefixed JSON,
-//! file bytes are streamed to a temporary directory, and each file is checked
-//! against its declared SHA-256 before it can be handed to the worker.
+//! The transport uses a pairing-code-authenticated Noise PSK handshake and
+//! encrypted, replay-protected TCP records. Metadata is bounded JSON, file
+//! bytes are streamed to durable staging, and each file is SHA-256 verified.
 
 use anyhow::{anyhow, Context, Result};
-use hmac::{Hmac, Mac};
+use argon2::Argon2;
 use serde::{Deserialize, Serialize};
+use snow::{params::NoiseParams, Builder as NoiseBuilder, TransportState};
+use zeroize::Zeroizing;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -21,18 +23,20 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 
-type HmacSha256 = Hmac<Sha256>;
+const NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+const NOISE_PROLOGUE: &[u8] = b"PDFConverter-LAN-v2";
+const MAX_NOISE_PLAINTEXT: usize = 60 * 1024;
+const MAX_NOISE_CIPHERTEXT: usize = MAX_NOISE_PLAINTEXT + 16;
 
-pub const LAN_PROTOCOL_VERSION: u16 = 1;
+pub const LAN_PROTOCOL_VERSION: u16 = 2;
 pub const LAN_DISCOVERY_PORT: u16 = 39_210;
 pub const LAN_TCP_PORT: u16 = 39_211;
 /// A folder or ZIP counts as one UI submission; it may expand into many PDFs.
 pub const MAX_LAN_FILES: usize = 1_000;
 pub const MAX_LAN_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_LAN_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const DISCOVERY_REQUEST: &[u8] = b"PDFCONVERTER_DISCOVER_V1";
+const DISCOVERY_REQUEST: &[u8] = b"PDFCONVERTER_DISCOVER_V2";
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const TRANSFER_BUFFER_BYTES: usize = 64 * 1024;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,17 +66,157 @@ pub struct LanJobManifest {
     pub methods: Vec<String>,
 }
 
+/// Authenticated Noise transport over TCP. Each write becomes one bounded
+/// AEAD record; Noise maintains independent send/receive nonces and rejects
+/// replayed, reordered or modified records.
+struct SecureLanStream {
+    stream: TcpStream,
+    transport: TransportState,
+    pending_plaintext: Vec<u8>,
+    pending_offset: usize,
+}
+
+impl std::fmt::Debug for SecureLanStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SecureLanStream")
+            .field("peer", &self.stream.peer_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecureLanStream {
+    fn new(stream: TcpStream, transport: TransportState) -> Self {
+        Self { stream, transport, pending_plaintext: Vec::new(), pending_offset: 0 }
+    }
+}
+
+impl Read for SecureLanStream {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() { return Ok(0); }
+        while self.pending_offset >= self.pending_plaintext.len() {
+            let mut length_bytes = [0u8; 4];
+            self.stream.read_exact(&mut length_bytes)?;
+            let length = u32::from_be_bytes(length_bytes) as usize;
+            if !(16..=MAX_NOISE_CIPHERTEXT).contains(&length) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted LAN record length"));
+            }
+            let mut ciphertext = vec![0u8; length];
+            self.stream.read_exact(&mut ciphertext)?;
+            let mut plaintext = vec![0u8; length];
+            let written = self.transport.read_message(&ciphertext, &mut plaintext)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("LAN transport authentication failed: {error}")))?;
+            plaintext.truncate(written);
+            if plaintext.is_empty() { continue; }
+            self.pending_plaintext = plaintext;
+            self.pending_offset = 0;
+        }
+        let available = &self.pending_plaintext[self.pending_offset..];
+        let count = available.len().min(output.len());
+        output[..count].copy_from_slice(&available[..count]);
+        self.pending_offset += count;
+        Ok(count)
+    }
+}
+
+impl Write for SecureLanStream {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if input.is_empty() { return Ok(0); }
+        let count = input.len().min(MAX_NOISE_PLAINTEXT);
+        let mut ciphertext = vec![0u8; count + 16];
+        let written = self.transport.write_message(&input[..count], &mut ciphertext)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Could not encrypt LAN record: {error}")))?;
+        ciphertext.truncate(written);
+        self.stream.write_all(&(ciphertext.len() as u32).to_be_bytes())?;
+        self.stream.write_all(&ciphertext)?;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.stream.flush() }
+}
+
+fn derive_lan_pairing_psk(pairing_code: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
+    if pairing_code.trim().len() < 8 {
+        return Err(anyhow!("LAN pairing code must contain at least 8 characters"));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    Argon2::default().hash_password_into(pairing_code.as_bytes(), salt, &mut key[..])
+        .map_err(|error| anyhow!("Could not derive the LAN session key: {error}"))?;
+    Ok(key)
+}
+
+fn write_noise_handshake_frame(stream: &mut TcpStream, message: &[u8]) -> Result<()> {
+    if message.is_empty() || message.len() > u16::MAX as usize {
+        return Err(anyhow!("Invalid LAN handshake frame length"));
+    }
+    stream.write_all(&(message.len() as u16).to_be_bytes())?;
+    stream.write_all(message)?;
+    Ok(())
+}
+
+fn read_noise_handshake_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).context("LAN peer closed during encrypted handshake")?;
+    let length = u16::from_be_bytes(length) as usize;
+    if length == 0 || length > 1024 {
+        return Err(anyhow!("Invalid LAN handshake message length"));
+    }
+    let mut message = vec![0u8; length];
+    stream.read_exact(&mut message)?;
+    Ok(message)
+}
+
+fn authenticate_server(mut stream: TcpStream, pairing_code: &str) -> Result<SecureLanStream> {
+    let params: NoiseParams = NOISE_PATTERN.parse().context("Invalid LAN Noise protocol configuration")?;
+    let salt = *uuid::Uuid::new_v4().as_bytes();
+    stream.write_all(&salt).context("Could not send LAN session salt")?;
+    let message = read_noise_handshake_frame(&mut stream)?;
+    let psk = derive_lan_pairing_psk(pairing_code, &salt)?;
+    let mut handshake = NoiseBuilder::new(params).psk(0, &psk).prologue(NOISE_PROLOGUE)
+        .build_responder().context("Could not initialize LAN host handshake")?;
+    let mut payload = vec![0u8; 1024];
+    let payload_length = handshake.read_message(&message, &mut payload)
+        .map_err(|error| anyhow!("LAN pairing authentication failed: {error}"))?;
+    if payload_length != 0 { return Err(anyhow!("Unexpected data in LAN handshake")); }
+    let mut response = vec![0u8; 1024];
+    let response_length = handshake.write_message(&[], &mut response)
+        .context("Could not complete LAN host handshake")?;
+    write_noise_handshake_frame(&mut stream, &response[..response_length])?;
+    let transport = handshake.into_transport_mode()
+        .context("Could not establish encrypted LAN transport")?;
+    Ok(SecureLanStream::new(stream, transport))
+}
+
+fn authenticate_client(mut stream: TcpStream, pairing_code: &str) -> Result<SecureLanStream> {
+    let params: NoiseParams = NOISE_PATTERN.parse().context("Invalid LAN Noise protocol configuration")?;
+    let mut salt = [0u8; 16];
+    stream.read_exact(&mut salt).context("LAN host did not provide a session salt")?;
+    let psk = derive_lan_pairing_psk(pairing_code, &salt)?;
+    let mut handshake = NoiseBuilder::new(params).psk(0, &psk).prologue(NOISE_PROLOGUE)
+        .build_initiator().context("Could not initialize LAN client handshake")?;
+    let mut message = vec![0u8; 1024];
+    let message_length = handshake.write_message(&[], &mut message)
+        .context("Could not start LAN client handshake")?;
+    write_noise_handshake_frame(&mut stream, &message[..message_length])?;
+    let response = read_noise_handshake_frame(&mut stream)?;
+    let mut payload = vec![0u8; 1024];
+    let payload_length = handshake.read_message(&response, &mut payload)
+        .map_err(|error| anyhow!("LAN pairing authentication failed: {error}"))?;
+    if payload_length != 0 { return Err(anyhow!("Unexpected data in LAN handshake")); }
+    let transport = handshake.into_transport_mode()
+        .context("Could not establish encrypted LAN transport")?;
+    Ok(SecureLanStream::new(stream, transport))
+}
+
 #[derive(Debug)]
 pub struct ReceivedLanJob {
     pub manifest: LanJobManifest,
-    pub workspace: TempDir,
     pub files: Vec<PathBuf>,
-    stream: TcpStream,
+    stream: SecureLanStream,
 }
 
 impl ReceivedLanJob {
     /// Converts the validated transfer into the existing PDF worker's input
-    /// shape. The workspace must remain alive for the duration of processing.
+    /// shape. The files are already stored in durable host-side job storage.
     pub fn paths(&self) -> &[PathBuf] {
         &self.files
     }
@@ -89,7 +233,7 @@ pub enum LanRequest {
 /// Starts a TCP listener and a UDP broadcast discovery responder for this host.
 pub struct LanHost {
     listener: TcpListener,
-    pairing_code: String,
+    pairing_code: Zeroizing<String>,
     advertisement: LanHostAdvertisement,
     discovery: LanDiscoveryResponder,
     auth_failures: Mutex<HashMap<IpAddr, AuthFailureState>>,
@@ -164,10 +308,11 @@ impl LanHost {
         host_name: impl Into<String>,
         pairing_code: impl Into<String>,
     ) -> Result<Self> {
-        let pairing_code = pairing_code.into();
+        let pairing_code: String = pairing_code.into();
         if pairing_code.trim().len() < 8 {
             return Err(anyhow!("LAN pairing code must contain at least 8 characters"));
         }
+        let pairing_code = Zeroizing::new(pairing_code);
         let listener = TcpListener::bind(bind_address).context("Could not bind the LAN host listener")?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
@@ -191,11 +336,10 @@ impl LanHost {
         &self.advertisement
     }
 
-    /// Waits for one authenticated client upload. The returned temporary
-    /// workspace owns the uploaded PDFs and must be retained while processing.
-    /// Waits for one authenticated result-download request from a reconnecting client.
+    /// Waits for one encrypted, authenticated upload or result-download request.
+    /// Uploaded PDFs are retained in durable host storage before this returns.
     pub fn serve_result_download(&self, timeout: Duration) -> Result<()> {
-        serve_result_download(&self.listener, &self.pairing_code, timeout)
+        serve_result_download(&self.listener, self.pairing_code.as_str(), timeout)
     }
 
     /// Accepts either a new PDF submission or a reconnecting result request.
@@ -219,10 +363,13 @@ impl LanHost {
         if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
             return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
         }
-        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
-            record_auth_failure(&self.auth_failures, peer, Instant::now());
-            return Err(error);
-        }
+        let mut stream = match authenticate_server(stream, self.pairing_code.as_str()) {
+            Ok(stream) => stream,
+            Err(error) => {
+                record_auth_failure(&self.auth_failures, peer, Instant::now());
+                return Err(error);
+            }
+        };
         clear_auth_failures(&self.auth_failures, peer);
         let value: serde_json::Value = read_json_frame(&mut stream)?;
         if value.get("action").and_then(serde_json::Value::as_str) == Some("download_results") {
@@ -233,7 +380,7 @@ impl LanHost {
         }
         let manifest: LanJobManifest = serde_json::from_value(value)
             .context("LAN request was neither a valid job nor a result-download request")?;
-        let received = receive_job_with_manifest(&mut stream, manifest)?;
+        let received = receive_job_with_manifest(stream, manifest)?;
         Ok(LanRequest::Job(received))
     }
 
@@ -257,12 +404,15 @@ impl LanHost {
         if is_auth_blocked(&self.auth_failures, peer, Instant::now()) {
             return Err(anyhow!("LAN authentication temporarily rate-limited for this client"));
         }
-        if let Err(error) = authenticate_server(&mut stream, &self.pairing_code) {
-            record_auth_failure(&self.auth_failures, peer, Instant::now());
-            return Err(error);
-        }
+        let stream = match authenticate_server(stream, self.pairing_code.as_str()) {
+            Ok(stream) => stream,
+            Err(error) => {
+                record_auth_failure(&self.auth_failures, peer, Instant::now());
+                return Err(error);
+            }
+        };
         clear_auth_failures(&self.auth_failures, peer);
-        receive_job(&mut stream)
+        receive_job(stream)
     }
 }
 
@@ -378,7 +528,7 @@ fn upload_job_stream(
     job_id: impl Into<String>,
     files: &[PathBuf],
     methods: &[String],
-) -> Result<(LanJobManifest, TcpStream)> {
+) -> Result<(LanJobManifest, SecureLanStream)> {
     if files.is_empty() || files.len() > MAX_LAN_FILES {
         return Err(anyhow!("A LAN job must contain between 1 and {MAX_LAN_FILES} PDF files"));
     }
@@ -413,7 +563,7 @@ fn upload_job_stream(
     ).context("Could not connect to the LAN host")?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    authenticate_client(&mut stream, pairing_code)?;
+    let mut stream = authenticate_client(stream, pairing_code)?;
     write_json_frame(&mut stream, &manifest)?;
     let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
     for (path, metadata) in files.iter().zip(&manifest.files) {
@@ -445,19 +595,31 @@ struct TransferAcknowledgement {
     message: String,
 }
 
-fn receive_job(stream: &mut TcpStream) -> Result<ReceivedLanJob> {
-    let manifest: LanJobManifest = read_json_frame(stream)?;
+fn receive_job(mut stream: SecureLanStream) -> Result<ReceivedLanJob> {
+    let manifest: LanJobManifest = read_json_frame(&mut stream)?;
     receive_job_with_manifest(stream, manifest)
 }
 
-fn receive_job_with_manifest(stream: &mut TcpStream, manifest: LanJobManifest) -> Result<ReceivedLanJob> {
+fn receive_job_with_manifest(mut stream: SecureLanStream, manifest: LanJobManifest) -> Result<ReceivedLanJob> {
     validate_manifest(&manifest)?;
-    let workspace = tempfile::Builder::new().prefix("pdf-lan-job-").tempdir()
-        .context("Could not create a temporary LAN job workspace")?;
+    // Uploaded inputs must survive a host restart so the SQLite job record can
+    // safely resume from its verified per-method checkpoints. Stage them in a
+    // job-specific durable folder rather than a process-scoped TempDir.
+    let jobs_root = lan_data_directory()?.join("jobs");
+    std::fs::create_dir_all(&jobs_root).context("Could not create durable LAN job storage")?;
+    let job_root = jobs_root.join(&manifest.job_id);
+    if job_root.exists() {
+        return Err(anyhow!("This LAN job ID has already been received or retained on this host"));
+    }
+    let workspace = tempfile::Builder::new().prefix(".lan-staging-").tempdir_in(&jobs_root)
+        .context("Could not create a staging folder for the LAN upload")?;
+    let staging_root = workspace.path().to_path_buf();
+    let input_root = staging_root.join("inputs");
+    std::fs::create_dir(&input_root)?;
     let mut paths = Vec::with_capacity(manifest.files.len());
     let mut buffer = vec![0u8; TRANSFER_BUFFER_BYTES];
     for (index, metadata) in manifest.files.iter().enumerate() {
-        let path = workspace.path().join(format!("input-{:02}.pdf", index + 1));
+        let path = input_root.join(format!("input-{:04}.pdf", index + 1));
         let mut output = File::create(&path)?;
         let mut hasher = Sha256::new();
         let mut remaining = metadata.byte_length;
@@ -476,11 +638,24 @@ fn receive_job_with_manifest(stream: &mut TcpStream, manifest: LanJobManifest) -
         }
         paths.push(path);
     }
-    write_json_frame(stream, &TransferAcknowledgement {
+    let request_path = staging_root.join("request.json");
+    let temporary_request_path = staging_root.join("request.json.tmp");
+    std::fs::write(&temporary_request_path, serde_json::to_vec_pretty(&manifest)?)?;
+    std::fs::rename(&temporary_request_path, &request_path)?;
+    // Publish the complete, hash-verified upload atomically. A crash during
+    // transfer leaves only a disposable staging folder, never a resumable job.
+    std::fs::rename(&staging_root, &job_root)
+        .context("Could not commit the verified LAN input set to durable storage")?;
+    for path in &mut paths {
+        let file_name = path.file_name().ok_or_else(|| anyhow!("Staged LAN input has no file name"))?;
+        *path = job_root.join("inputs").join(file_name);
+    }
+    write_json_frame(&mut stream, &TransferAcknowledgement {
         accepted: true,
-        message: format!("Validated {} PDF file(s)", paths.len()),
+        message: format!("Validated {} PDF file(s); inputs retained for recovery", paths.len()),
     })?;
-    Ok(ReceivedLanJob { manifest, workspace, files: paths, stream: stream.try_clone()? })
+    drop(workspace);
+    Ok(ReceivedLanJob { manifest, files: paths, stream })
 }
 
 fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
@@ -518,32 +693,7 @@ fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
     Ok(())
 }
 
-fn authenticate_server(stream: &mut TcpStream, pairing_code: &str) -> Result<()> {
-    let challenge = *uuid::Uuid::new_v4().as_bytes();
-    stream.write_all(&challenge)?;
-    let mut proof = [0u8; 32];
-    stream.read_exact(&mut proof).context("LAN client did not provide an authentication proof")?;
-    let mut mac = HmacSha256::new_from_slice(pairing_code.as_bytes())
-        .map_err(|_| anyhow!("Invalid LAN pairing code"))?;
-    mac.update(&challenge);
-    mac.verify_slice(&proof).map_err(|_| anyhow!("LAN pairing authentication failed"))?;
-    Ok(())
-}
-
-fn authenticate_client(stream: &mut TcpStream, pairing_code: &str) -> Result<()> {
-    if pairing_code.trim().len() < 8 {
-        return Err(anyhow!("LAN pairing code must contain at least 8 characters"));
-    }
-    let mut challenge = [0u8; 16];
-    stream.read_exact(&mut challenge).context("LAN host did not send an authentication challenge")?;
-    let mut mac = HmacSha256::new_from_slice(pairing_code.as_bytes())
-        .map_err(|_| anyhow!("Invalid LAN pairing code"))?;
-    mac.update(&challenge);
-    stream.write_all(&mac.finalize().into_bytes())?;
-    Ok(())
-}
-
-fn write_json_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<()> {
+fn write_json_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> Result<()> {
     let payload = serde_json::to_vec(value)?;
     if payload.len() > MAX_MANIFEST_BYTES {
         return Err(anyhow!("LAN metadata frame is too large"));
@@ -553,40 +703,16 @@ fn write_json_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<(
     Ok(())
 }
 
-fn read_json_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
+fn read_json_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T> {
     let mut length = [0u8; 4];
-    stream.read_exact(&mut length)?;
+    stream.read_exact(&mut length).context("LAN peer closed before metadata frame")?;
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > MAX_MANIFEST_BYTES {
         return Err(anyhow!("LAN metadata frame length is invalid"));
     }
     let mut payload = vec![0u8; length];
     stream.read_exact(&mut payload)?;
-    serde_json::from_slice(&payload).context("LAN metadata frame contains invalid JSON")
-}
-
-fn safe_file_name(path: &Path) -> Result<String> {
-    let name = path.file_name().and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("LAN input has an invalid file name"))?;
-    if name.is_empty() || name.len() > 255 || name.chars().any(|character| matches!(character, '/' | '\\' | ':')) {
-        return Err(anyhow!("LAN input file name is unsafe"));
-    }
-    if !name.to_ascii_lowercase().ends_with(".pdf") {
-        return Err(anyhow!("LAN mode accepts PDF files only"));
-    }
-    Ok(name.to_string())
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; TRANSFER_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 { break; }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(serde_json::from_slice(&payload)?)
 }
 
 fn host_name() -> String {
@@ -616,6 +742,68 @@ struct LanResultReply {
     ready: bool,
     message: String,
     manifest: Option<LanResultManifest>,
+}
+
+/// Reconciles fully uploaded, durable LAN input folders with SQLite history.
+/// This closes the small crash window between accepting an upload and starting
+/// its worker process. Existing history rows are left untouched.
+pub fn recover_pending_host_jobs(settings: &crate::storage::settings::AppSettings) -> Result<usize> {
+    use crate::{
+        core::models::{ConversionMethod, JobItem},
+        storage::history::JobHistoryStore,
+    };
+    let jobs_root = lan_data_directory()?.join("jobs");
+    if !jobs_root.is_dir() {
+        return Ok(0);
+    }
+    let mut history = JobHistoryStore::open_default()?;
+    let mut recovered = 0usize;
+    for entry in std::fs::read_dir(&jobs_root)? {
+        let entry = entry?;
+        let job_root = entry.path();
+        if !job_root.is_dir() || entry.file_name().to_string_lossy().starts_with(".lan-staging-") {
+            continue;
+        }
+        let request_path = job_root.join("request.json");
+        if !request_path.is_file() {
+            continue;
+        }
+        let manifest: LanJobManifest = serde_json::from_slice(&std::fs::read(&request_path)?)
+            .with_context(|| format!("Saved LAN request '{}' is invalid", request_path.display()))?;
+        validate_manifest(&manifest)?;
+        if entry.file_name().to_string_lossy() != manifest.job_id {
+            anyhow::bail!("Retained LAN folder name does not match its job manifest");
+        }
+        if history.contains_job(&manifest.job_id)? {
+            continue;
+        }
+        let mut items = Vec::with_capacity(manifest.files.len());
+        for (index, metadata) in manifest.files.iter().enumerate() {
+            let path = job_root.join("inputs").join(format!("input-{:04}.pdf", index + 1));
+            if !path.is_file()
+                || path.metadata()?.len() != metadata.byte_length
+                || !sha256_file(&path)?.eq_ignore_ascii_case(&metadata.sha256)
+            {
+                anyhow::bail!("Retained LAN input '{}' is missing or failed integrity verification", metadata.file_name);
+            }
+            items.push(JobItem {
+                path,
+                display_name: metadata.file_name.clone(),
+                sha256: Some(metadata.sha256.clone()),
+                source_kind: "LAN".into(),
+                archive_path: None,
+            });
+        }
+        let methods = manifest.methods.iter().map(|method| match method.as_str() {
+            "Color_Table" => Ok(ConversionMethod::BilingualTable),
+            "Color_Source" => Ok(ConversionMethod::WordConversion),
+            _ => Err(anyhow!("Unsupported conversion method in retained LAN request")),
+        }).collect::<Result<Vec<_>>>()?;
+        if history.register_interrupted_lan_job(&manifest.job_id, &items, &methods, settings)? {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
 }
 
 /// Stores converted files under the user's local application-data directory.
@@ -685,7 +873,7 @@ pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout
     };
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    authenticate_server(&mut stream, pairing_code)?;
+    let mut stream = authenticate_server(stream, pairing_code)?;
     let request: LanResultRequest = read_json_frame(&mut stream)?;
     if request.action != "download_results" {
         return Err(anyhow!("Unsupported LAN request"));
@@ -693,7 +881,7 @@ pub fn serve_result_download(listener: &TcpListener, pairing_code: &str, timeout
     serve_result_download_stream(&mut stream, &request.job_id)
 }
 
-fn serve_result_download_stream(stream: &mut TcpStream, job_id: &str) -> Result<()> {
+fn serve_result_download_stream(stream: &mut SecureLanStream, job_id: &str) -> Result<()> {
     validate_job_id(job_id)?;
     let root = lan_data_directory()?.join("results").join(job_id);
     let manifest: LanResultManifest = serde_json::from_slice(
@@ -743,7 +931,7 @@ pub fn download_results(
         .context("Could not reconnect to the LAN host")?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    authenticate_client(&mut stream, pairing_code)?;
+    let mut stream = authenticate_client(stream, pairing_code)?;
     write_json_frame(&mut stream, &LanResultRequest {
         action: "download_results".into(),
         job_id: job_id.to_string(),
@@ -795,7 +983,7 @@ pub fn download_results(
 
 /// Runs one uploaded LAN job on the host's local conversion worker and
 /// retains every completed output before reporting success to the caller.
-/// The received workspace remains alive until the worker has finished.
+/// The verified input files remain in durable host storage while the worker runs.
 pub fn process_received_job(
     mut received: ReceivedLanJob,
     settings: crate::storage::settings::AppSettings,
@@ -995,6 +1183,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_plaintext_lan_protocol_version_is_rejected() {
+        let manifest = LanJobManifest {
+            protocol_version: 1,
+            job_id: "legacy-protocol-job".into(),
+            methods: vec!["Color_Source".into()],
+            files: vec![LanFileManifest {
+                file_name: "sample.pdf".into(),
+                byte_length: 12,
+                sha256: "a".repeat(64),
+            }],
+        };
+        assert!(validate_manifest(&manifest).is_err());
+        assert_eq!(LAN_PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
     fn manifest_rejects_windows_path_separators_and_drive_prefixes() {
         let mut manifest = LanJobManifest {
             protocol_version: LAN_PROTOCOL_VERSION,
@@ -1103,16 +1307,71 @@ mod tests {
     }
 
     #[test]
-    fn host_and_client_authentication_accept_the_same_pairing_code() {
+    fn host_and_client_establish_encrypted_bidirectional_transport() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            authenticate_server(&mut stream, "local-pairing-secret").unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let mut secure = authenticate_server(stream, "local-pairing-secret").unwrap();
+            let request: serde_json::Value = read_json_frame(&mut secure).unwrap();
+            assert_eq!(request["action"], "encrypted-test");
+            write_json_frame(&mut secure, &serde_json::json!({"accepted": true})).unwrap();
         });
-        let mut client = TcpStream::connect(address).unwrap();
-        authenticate_client(&mut client, "local-pairing-secret").unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let mut secure = authenticate_client(client, "local-pairing-secret").unwrap();
+        write_json_frame(&mut secure, &serde_json::json!({"action": "encrypted-test"})).unwrap();
+        let response: serde_json::Value = read_json_frame(&mut secure).unwrap();
+        assert_eq!(response["accepted"], true);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn lan_handshake_rejects_a_different_pairing_code() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            authenticate_server(stream, "correct-pairing-secret").is_err()
+        });
+        let client = TcpStream::connect(address).unwrap();
+        assert!(authenticate_client(client, "incorrect-pairing-secret").is_err());
+        assert!(server.join().unwrap());
+    }
+
+    fn noise_transport_pair() -> (TransportState, TransportState) {
+        let initiator_params: NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let responder_params: NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let psk = derive_lan_pairing_psk("local-pairing-secret", b"test-salt-123456").unwrap();
+        let mut initiator = NoiseBuilder::new(initiator_params).psk(0, &psk).prologue(NOISE_PROLOGUE).build_initiator().unwrap();
+        let mut responder = NoiseBuilder::new(responder_params).psk(0, &psk).prologue(NOISE_PROLOGUE).build_responder().unwrap();
+        let mut message_one = vec![0u8; 1024];
+        let length_one = initiator.write_message(&[], &mut message_one).unwrap();
+        let mut payload = vec![0u8; 1024];
+        responder.read_message(&message_one[..length_one], &mut payload).unwrap();
+        let mut message_two = vec![0u8; 1024];
+        let length_two = responder.write_message(&[], &mut message_two).unwrap();
+        initiator.read_message(&message_two[..length_two], &mut payload).unwrap();
+        (initiator.into_transport_mode().unwrap(), responder.into_transport_mode().unwrap())
+    }
+
+    #[test]
+    fn encrypted_transport_rejects_tampered_records() {
+        let (mut sender, mut receiver) = noise_transport_pair();
+        let mut ciphertext = vec![0u8; 128];
+        let length = sender.write_message(b"authenticated payload", &mut ciphertext).unwrap();
+        ciphertext[length - 1] ^= 0x80;
+        let mut plaintext = vec![0u8; 128];
+        assert!(receiver.read_message(&ciphertext[..length], &mut plaintext).is_err());
+    }
+
+    #[test]
+    fn encrypted_transport_rejects_replayed_records() {
+        let (mut sender, mut receiver) = noise_transport_pair();
+        let mut ciphertext = vec![0u8; 128];
+        let length = sender.write_message(b"one-time record", &mut ciphertext).unwrap();
+        let mut plaintext = vec![0u8; 128];
+        receiver.read_message(&ciphertext[..length], &mut plaintext).unwrap();
+        assert!(receiver.read_message(&ciphertext[..length], &mut plaintext).is_err());
     }
 
     #[test]
@@ -1122,12 +1381,14 @@ mod tests {
         std::fs::write(&input, b"%PDF-1.7\\nsource fixture").unwrap();
         let result_bytes = b"test docx payload";
         let result_hash = hex::encode(Sha256::digest(result_bytes));
+        let job_id = format!("job-live-{}", uuid::Uuid::new_v4());
+        let retained_job_id = job_id.clone();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            authenticate_server(&mut stream, "local-pairing-secret").unwrap();
-            let mut received = receive_job(&mut stream).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let secure = authenticate_server(stream, "local-pairing-secret").unwrap();
+            let mut received = receive_job(secure).unwrap();
             let result_manifest = LanResultManifest {
                 protocol_version: LAN_PROTOCOL_VERSION,
                 job_id: received.manifest.job_id.clone(),
@@ -1148,7 +1409,7 @@ mod tests {
         let paths = submit_job_and_receive_results(
             address,
             "local-pairing-secret",
-            "job-live",
+            job_id,
             &[input],
             &["Color_Source".into()],
             &destination,
@@ -1156,6 +1417,7 @@ mod tests {
         server.join().unwrap();
         assert_eq!(paths.len(), 1);
         assert_eq!(std::fs::read(&paths[0]).unwrap(), result_bytes);
+        std::fs::remove_dir_all(lan_data_directory().unwrap().join("jobs").join(retained_job_id)).ok();
     }
 
     #[test]
@@ -1164,14 +1426,21 @@ mod tests {
         std::fs::write(input.path(), b"%PDF-1.7\nminimal test fixture").unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
+        let job_id = format!("job-{}", uuid::Uuid::new_v4());
+        let expected_job_id = job_id.clone();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            authenticate_server(&mut stream, "local-pairing-secret").unwrap();
-            receive_job(&mut stream).unwrap()
+            let (stream, _) = listener.accept().unwrap();
+            let secure = authenticate_server(stream, "local-pairing-secret").unwrap();
+            receive_job(secure).unwrap()
         });
-        let manifest = upload_job(address, "local-pairing-secret", "job-2", &[input.path().to_path_buf()]).unwrap();
+        let manifest = upload_job(address, "local-pairing-secret", job_id, &[input.path().to_path_buf()]).unwrap();
         let received = server.join().unwrap();
         assert_eq!(manifest.files.len(), 1);
+        assert!(received.files[0].starts_with(lan_data_directory().unwrap().join("jobs").join(&expected_job_id)));
         assert_eq!(std::fs::read(&received.files[0]).unwrap(), b"%PDF-1.7\nminimal test fixture");
+        let retained_input = received.files[0].clone();
+        drop(received);
+        assert!(retained_input.is_file(), "LAN inputs must survive the received-job object being dropped");
+        std::fs::remove_dir_all(lan_data_directory().unwrap().join("jobs").join(expected_job_id)).ok();
     }
 }

@@ -36,7 +36,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 whatlang = "0.18.0"
 wait-timeout = "0.2"
-hmac = "0.12"
+argon2 = "0.5"
+snow = "0.9"
 
 [profile.release]
 lto = true

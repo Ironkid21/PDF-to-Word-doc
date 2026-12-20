@@ -258,6 +258,15 @@ impl PdfConverterApp {
         let (stop_tx, stop_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         thread::Builder::new().name("pdf-converter-lan-host".into()).spawn(move || {
+            match crate::lan::recover_pending_host_jobs(&settings) {
+                Ok(0) => {}
+                Ok(count) => { let _ = event_tx.send(format!(
+                    "Recovered {count} fully uploaded LAN job(s). Open Job History to resume interrupted host conversions."
+                )); }
+                Err(error) => { let _ = event_tx.send(format!(
+                    "LAN recovery warning: retained uploads could not all be reconciled with job history: {error:#}"
+                )); }
+            }
             let host = match crate::lan::LanHost::bind(("0.0.0.0", crate::lan::LAN_TCP_PORT), std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PDF Converter Host".into()), pairing) {
                 Ok(host) => host,
                 Err(error) => { let _ = event_tx.send(format!("Host startup failed: {error:#}")); return; }
@@ -540,7 +549,9 @@ impl PdfConverterApp {
                     method,
                     output_path,
                 } => {
-                    self.output_paths.push(output_path.clone());
+                    if !self.output_paths.contains(&output_path) {
+                        self.output_paths.push(output_path.clone());
+                    }
                     self.status = format!(
                         "{} output created for {}: {}",
                         method.label(),
@@ -595,6 +606,17 @@ impl PdfConverterApp {
         }
 
         if finished {
+            if self.mode == Some(AppMode::Lan) {
+                if let Some(job_id) = self.job_id.as_deref() {
+                    if !self.output_paths.is_empty() {
+                        if let Err(error) = crate::lan::persist_results(job_id, &self.output_paths) {
+                            self.worker_messages.push(format!(
+                                "LAN recovery completed, but durable result retention failed: {error:#}"
+                            ));
+                        }
+                    }
+                }
+            }
             self.worker_progress = 1.0;
             self.worker = None;
             if !self.status.starts_with("Job cancelled.") {
@@ -859,7 +881,16 @@ impl PdfConverterApp {
         self.settings_tesseract_path = settings.tesseract_executable_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.settings_libreoffice_path = settings.libreoffice_executable_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.settings_languages = settings.ocr_languages.join(", ");
-        match WorkerHandle::spawn_resuming(resume.job_id.clone(), resume.mode, self.items.clone(), self.methods.clone(), settings) {
+        let worker_result = if resume.mode == AppMode::Lan {
+            WorkerHandle::spawn_lan_host_job_resuming(
+                resume.job_id.clone(), self.items.clone(), self.methods.clone(), settings,
+            )
+        } else {
+            WorkerHandle::spawn_resuming(
+                resume.job_id.clone(), resume.mode, self.items.clone(), self.methods.clone(), settings,
+            )
+        };
+        match worker_result {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.status = format!("Resuming job {} from saved conversion checkpoints.", resume.job_id);
