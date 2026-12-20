@@ -926,6 +926,33 @@ mod tests {
     }
 
     #[test]
+    fn job_ids_reject_path_traversal_and_invalid_characters() {
+        for value in ["../job", "job\\\\name", "job/name", "", "job?query"] {
+            assert!(validate_job_id(value).is_err(), "accepted {value}");
+        }
+        assert!(validate_job_id("job-123_safe").is_ok());
+    }
+
+    #[test]
+    fn result_manifest_enforces_safe_names_and_total_size() {
+        let mut manifest = LanResultManifest {
+            protocol_version: LAN_PROTOCOL_VERSION,
+            job_id: "job-result".into(),
+            files: vec![LanFileManifest {
+                file_name: "result.docx".into(),
+                byte_length: 12,
+                sha256: "b".repeat(64),
+            }],
+        };
+        assert!(validate_result_manifest(&manifest).is_ok());
+        manifest.files[0].file_name = "../escape.docx".into();
+        assert!(validate_result_manifest(&manifest).is_err());
+        manifest.files[0].file_name = "result.docx".into();
+        manifest.files[0].byte_length = MAX_LAN_FILE_BYTES + 1;
+        assert!(validate_result_manifest(&manifest).is_err());
+    }
+
+    #[test]
     fn manifest_rejects_oversized_jobs_and_invalid_hashes() {
         let mut manifest = LanJobManifest {
             protocol_version: LAN_PROTOCOL_VERSION,
