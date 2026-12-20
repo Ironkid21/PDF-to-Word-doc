@@ -200,8 +200,8 @@ pub fn generate_word_conversion_docx(
                             && bounds.width.is_finite() && bounds.height.is_finite()
                             && bounds.width > 0.0 && bounds.height > 0.0
                     });
+                    let drawing_id = embedded_images.len() as u64 + 1;
                     if let (Some(bounds), Some(left), Some(top)) = (bounds, page_left, page_top) {
-                        let drawing_id = embedded_images.len() as u64 + 1;
                         write_anchored_jpeg(
                             writer, &relationship_id, drawing_id,
                             bounds.x - left,
@@ -210,7 +210,7 @@ pub fn generate_word_conversion_docx(
                         )?;
                         report.image_assets_positioned += 1;
                     } else {
-                        write_inline_jpeg(writer, &relationship_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
+                        write_inline_jpeg(writer, &relationship_id, drawing_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
                         report.image_assets_inline_fallback += 1;
                         if !image.placement_supported {
                             report.warning_count += 1;
@@ -269,11 +269,11 @@ pub fn generate_word_conversion_docx(
 }
 
 
-fn write_inline_jpeg<W: Write>(writer: &mut W, relationship_id: &str, width_px: u32, height_px: u32) -> Result<()> {
+fn write_inline_jpeg<W: Write>(writer: &mut W, relationship_id: &str, image_id: u64, width_px: u32, height_px: u32) -> Result<()> {
     // Fallback for images whose PDF transform cannot be represented safely.
     let cx = u64::from(width_px.max(1)).saturating_mul(9525).min(5_486_400);
     let cy = u64::from(height_px.max(1)).saturating_mul(9525).min(7_315_200);
-    write!(writer, r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Embedded PDF image"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="Embedded PDF image"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#)?;
+    write!(writer, r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{image_id}" name="Embedded PDF image {image_id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{image_id}" name="Embedded PDF image {image_id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#)?;
     Ok(())
 }
 
