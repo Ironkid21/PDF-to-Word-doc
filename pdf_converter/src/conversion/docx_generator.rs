@@ -838,7 +838,7 @@ mod tests {
         document_model::PageLayoutModel,
         pdf_reader::{ExtractedPage, PageContentKind, PageGeometry},
     };
-    use std::path::PathBuf;
+    use std::{io::Read, path::PathBuf};
     use uuid::Uuid;
 
     fn make_store_pdf(text: &str) -> PathBuf {
