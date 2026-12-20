@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::Write,
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -29,6 +29,7 @@ const CONTENT_TYPES_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standa
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="jpg" ContentType="image/jpeg"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
 </Types>"#;
 
@@ -38,7 +39,7 @@ const ROOT_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone
 </Relationships>"#;
 
 const DOCUMENT_XML_START: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
 <w:body>"#;
 
 const DOCUMENT_XML_END: &[u8] = br#"</w:body></w:document>"#;
@@ -49,6 +50,7 @@ pub struct DocxGenerationReport {
     pub paragraph_count: usize,
     pub table_count: usize,
     pub sentence_row_count: usize,
+    pub image_assets_embedded: usize,
     pub image_assets_not_embedded: usize,
     pub merged_table_cells_not_reconstructed: usize,
     pub invalid_xml_characters_replaced: usize,
@@ -148,6 +150,7 @@ pub fn generate_word_conversion_docx(
     write_streaming_package(output_path, |writer| {
         writer.write_all(DOCUMENT_XML_START)?;
         let page_numbers = store.page_numbers();
+        let mut embedded_images: Vec<(String, Vec<u8>)> = Vec::new();
 
         for (page_index, page_number) in page_numbers.iter().enumerate() {
             let page = store.load_page(*page_number)?;
@@ -185,7 +188,16 @@ pub fn generate_word_conversion_docx(
                 report.table_count += 1;
             }
 
-            report.image_assets_not_embedded += page.images.len();
+            for image in &page.images {
+                if let Some(bytes) = image.encoded_jpeg.as_ref() {
+                    let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
+                    write_inline_jpeg(writer, &relationship_id, image.width_pixels.unwrap_or(1), image.height_pixels.unwrap_or(1))?;
+                    embedded_images.push((relationship_id, bytes.clone()));
+                    report.image_assets_embedded += 1;
+                } else {
+                    report.image_assets_not_embedded += 1;
+                }
+            }
             report.warning_count += page.warnings.len();
 
             let is_last_page = page_index + 1 == page_numbers.len();
@@ -212,6 +224,19 @@ pub fn generate_word_conversion_docx(
         }
 
         writer.write_all(DOCUMENT_XML_END)?;
+        if !embedded_images.is_empty() {
+            writer.start_file("word/_rels/document.xml.rels", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
+            writer.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)?;
+            for (index, (relationship_id, _)) in embedded_images.iter().enumerate() {
+                let filename = format!("image{}.jpg", index + 1);
+                write!(writer, r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#)?;
+            }
+            writer.write_all(b"</Relationships>")?;
+            for (index, (_, bytes)) in embedded_images.iter().enumerate() {
+                writer.start_file(format!("word/media/image{}.jpg", index + 1), SimpleFileOptions::default().compression_method(CompressionMethod::Stored))?;
+                writer.write_all(bytes)?;
+            }
+        }
         Ok(())
     })?;
 
@@ -219,6 +244,15 @@ pub fn generate_word_conversion_docx(
     Ok(report)
 }
 
+
+fn write_inline_jpeg<W: Write>(writer: &mut W, relationship_id: &str, width_px: u32, height_px: u32) -> Result<()> {
+    // Inline sizing preserves aspect ratio from the source pixel dimensions.
+    // Placement remains conservative: PDF Do/CTM placement is not yet mapped.
+    let cx = u64::from(width_px.max(1)).saturating_mul(9525).min(5_486_400);
+    let cy = u64::from(height_px.max(1)).saturating_mul(9525).min(7_315_200);
+    write!(writer, r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Embedded PDF image"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="Embedded PDF image"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{relationship_id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#)?;
+    Ok(())
+}
 
 fn page_spans_for_sentence_table(page: &PageLayoutModel) -> Vec<TextSpan> {
     let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
@@ -804,7 +838,7 @@ mod tests {
         document_model::PageLayoutModel,
         pdf_reader::{ExtractedPage, PageContentKind, PageGeometry},
     };
-    use std::path::PathBuf;
+    use std::{io::Read, path::PathBuf};
     use uuid::Uuid;
 
     fn make_store_pdf(text: &str) -> PathBuf {
@@ -868,6 +902,63 @@ mod tests {
             .read_to_string(&mut xml)
             .unwrap();
         xml
+    }
+
+    #[test]
+    fn word_conversion_embeds_supported_pdf_jpeg_and_relationship() {
+        use lopdf::{content::{Content, Operation}, dictionary, Document, Object, Stream};
+        let pdf_path = std::env::temp_dir().join(format!("image-docx-{}.pdf", Uuid::new_v4()));
+        let jpeg_bytes = vec![0xFF, 0xD8, 0x31, 0x32, 0xFF, 0xD9];
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 2, "Height" => 3, "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+        }, jpeg_bytes.clone()));
+        let resources_id = document.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => image_id },
+        });
+        let content_id = document.add_object(Stream::new(dictionary! {}, Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 10.into(), 20.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "Contents" => content_id, "Resources" => resources_id,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+        let catalog_id = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog_id);
+        document.save(&pdf_path).unwrap();
+
+        let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
+        let output = output_path("word-image");
+        let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
+        assert_eq!(report.image_assets_embedded, 1);
+        assert_eq!(report.image_assets_not_embedded, 0);
+
+        let file = File::open(&output).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut media = Vec::new();
+        archive.by_name("word/media/image1.jpg").unwrap().read_to_end(&mut media).unwrap();
+        assert_eq!(media, jpeg_bytes);
+        let mut relationships = String::new();
+        archive.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut relationships).unwrap();
+        assert!(relationships.contains("rIdImage1"));
+        let mut xml = String::new();
+        archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"r:embed="rIdImage1""#));
+
+        std::fs::remove_file(pdf_path).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 
     #[test]
@@ -1008,7 +1099,6 @@ mod tests {
         assert!(!xml.contains("<w:spacing"));
     }
 
-    #[test]
     #[test]
     fn table_model_validation_rejects_invalid_dimensions_and_overlaps() {
         use crate::engine::document_model::TableCell;

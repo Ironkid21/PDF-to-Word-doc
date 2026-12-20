@@ -142,6 +142,10 @@ pub struct ImageElement {
     pub bits_per_component: Option<u8>,
     /// Optional path into a job-managed image asset store.
     pub asset_reference: Option<String>,
+    /// Original JPEG bytes for a supported embedded PDF image. Kept page-local
+    /// in the disk-backed layout spool and released with that page model.
+    #[serde(default)]
+    pub encoded_jpeg: Option<Vec<u8>>,
     pub bounds: Option<LayoutRect>,
     pub reading_order: u32,
 }
@@ -237,6 +241,7 @@ impl PageLayoutModel {
                 color_space: image.color_space,
                 bits_per_component: u8::try_from(image.bits_per_component.unwrap_or_default()).ok(),
                 asset_reference: None,
+                encoded_jpeg: image.encoded_jpeg,
                 bounds: None,
                 reading_order: u32::try_from(model.images.len()).unwrap_or(u32::MAX),
             });
@@ -699,6 +704,7 @@ mod tests {
                 color_space: Some("DeviceRGB".into()),
                 bits_per_component: Some(8),
                 filters: vec!["DCTDecode".into()],
+                encoded_jpeg: None,
             }],
             warnings: Vec::new(),
         }
