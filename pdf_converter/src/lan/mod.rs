@@ -989,6 +989,49 @@ mod tests {
     }
 
     #[test]
+    fn client_receives_results_over_the_original_authenticated_connection() {
+        let workspace = tempfile::tempdir().unwrap();
+        let input = workspace.path().join("source.pdf");
+        std::fs::write(&input, b"%PDF-1.7\\nsource fixture").unwrap();
+        let result_bytes = b"test docx payload";
+        let result_hash = hex::encode(Sha256::digest(result_bytes));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            authenticate_server(&mut stream, "local-pairing-secret").unwrap();
+            let received = receive_job(&mut stream).unwrap();
+            let result_manifest = LanResultManifest {
+                protocol_version: LAN_PROTOCOL_VERSION,
+                job_id: received.manifest.job_id.clone(),
+                files: vec![LanFileManifest {
+                    file_name: "result-01.docx".into(),
+                    byte_length: result_bytes.len() as u64,
+                    sha256: result_hash,
+                }],
+            };
+            write_json_frame(&mut received.stream, &LanResultReply {
+                ready: true,
+                message: "complete".into(),
+                manifest: Some(result_manifest),
+            }).unwrap();
+            received.stream.write_all(result_bytes).unwrap();
+        });
+        let destination = workspace.path().join("downloaded");
+        let paths = submit_job_and_receive_results(
+            address,
+            "local-pairing-secret",
+            "job-live",
+            &[input],
+            &["Color_Source".into()],
+            &destination,
+        ).unwrap();
+        server.join().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), result_bytes);
+    }
+
+    #[test]
     fn upload_job_streams_and_hash_verifies_files() {
         let input = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(input.path(), b"%PDF-1.7\nminimal test fixture").unwrap();
