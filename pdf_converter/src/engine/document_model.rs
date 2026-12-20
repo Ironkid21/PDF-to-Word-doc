@@ -388,10 +388,14 @@ impl PageLayoutModel {
         if raster_width_px > 0 && raster_height_px > 0 {
             self.raster_dimensions = Some((raster_width_px, raster_height_px));
         }
-        let existing_keys = self
+        let existing_pdf_blocks = self
             .text_blocks
             .iter()
             .filter(|block| block.origin == TextOrigin::PdfTextLayer)
+            .cloned()
+            .collect::<Vec<_>>();
+        let existing_keys = existing_pdf_blocks
+            .iter()
             .map(|block| duplicate_key(&block.plain_text()))
             .collect::<HashSet<_>>();
 
@@ -430,18 +434,6 @@ impl PageLayoutModel {
             }
 
             let key = duplicate_key(&text);
-            if existing_keys.contains(&key) {
-                summary.duplicate_lines_suppressed += 1;
-                continue;
-            }
-
-            // Avoid adding the exact same OCR line twice if a malformed or
-            // unusual TSV stream repeats a line inside the same OCR result.
-            if !summary.seen_ocr_lines.insert(key) {
-                summary.duplicate_lines_suppressed += 1;
-                continue;
-            }
-
             let left = words.iter().map(|word| word.left).min().unwrap_or_default();
             let top = words.iter().map(|word| word.top).min().unwrap_or_default();
             let right = words
@@ -470,6 +462,34 @@ impl PageLayoutModel {
                 summary.invalid_raster_dimensions += 1;
                 None
             };
+
+            let exact_duplicate = existing_keys.contains(&key);
+            let spatial_duplicate = raster_bounds.is_some_and(|bounds| {
+                existing_pdf_blocks.iter().any(|block| {
+                    block_text_covers_ocr_line(&block.plain_text(), &text)
+                        && block.bounds.is_some_and(|pdf_bounds| {
+                            pdf_rect_to_raster_pixels(
+                                pdf_bounds,
+                                self.geometry.crop_box.or(self.geometry.media_box),
+                                (raster_width_px, raster_height_px),
+                            )
+                            .is_some_and(|native_bounds| {
+                                intersection_over_area(native_bounds, bounds) >= 0.60
+                            })
+                        })
+                })
+            });
+            if exact_duplicate || spatial_duplicate {
+                summary.duplicate_lines_suppressed += 1;
+                continue;
+            }
+
+            // Avoid adding the exact same OCR line twice if a malformed or
+            // unusual TSV stream repeats a line inside the same OCR result.
+            if !summary.seen_ocr_lines.insert(key) {
+                summary.duplicate_lines_suppressed += 1;
+                continue;
+            }
 
             let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
             self.text_blocks.push(TextBlock {
@@ -752,6 +772,71 @@ fn raster_rect_to_pdf_points(
         .then_some(mapped)
 }
 
+/// Converts a PDF user-space rectangle into the top-left-origin raster
+/// coordinate system used by Tesseract.
+fn pdf_rect_to_raster_pixels(
+    bounds: LayoutRect,
+    page_bounds: Option<[f64; 4]>,
+    raster_dimensions: (u32, u32),
+) -> Option<LayoutRect> {
+    let page = page_bounds?;
+    let (width, height) = raster_dimensions;
+    if bounds.coordinate_space != CoordinateSpace::PdfPoints
+        || width == 0 || height == 0
+        || ![bounds.x, bounds.y, bounds.width, bounds.height].iter().all(|v| v.is_finite())
+        || bounds.width < 0.0 || bounds.height < 0.0
+        || !page.iter().all(|v| v.is_finite())
+        || page[2] <= page[0] || page[3] <= page[1]
+    {
+        return None;
+    }
+    let scale_x = f64::from(width) / (page[2] - page[0]);
+    let scale_y = f64::from(height) / (page[3] - page[1]);
+    let mapped = LayoutRect {
+        x: (bounds.x - page[0]) * scale_x,
+        y: (page[3] - (bounds.y + bounds.height)) * scale_y,
+        width: bounds.width * scale_x,
+        height: bounds.height * scale_y,
+        coordinate_space: CoordinateSpace::RasterPixels,
+    };
+    [mapped.x, mapped.y, mapped.width, mapped.height]
+        .iter().all(|v| v.is_finite()).then_some(mapped)
+}
+
+/// Returns the proportion of OCR tokens represented in the native text.
+/// Partial overlap is accepted only with matching page geometry, preventing
+/// common words elsewhere on the page from suppressing unrelated OCR lines.
+fn block_text_covers_ocr_line(native: &str, ocr: &str) -> bool {
+    let native = duplicate_key(native);
+    let ocr = duplicate_key(ocr);
+    if native.is_empty() || ocr.is_empty() {
+        return false;
+    }
+    if native == ocr {
+        return true;
+    }
+    let native_tokens = native.split_whitespace().collect::<HashSet<_>>();
+    let ocr_tokens = ocr.split_whitespace().collect::<Vec<_>>();
+    if ocr_tokens.is_empty() {
+        return false;
+    }
+    let matched = ocr_tokens.iter().filter(|token| native_tokens.contains(**token)).count();
+    matched as f64 / ocr_tokens.len() as f64 >= 0.80
+}
+
+fn intersection_over_area(first: LayoutRect, second: LayoutRect) -> f64 {
+    if first.coordinate_space != second.coordinate_space {
+        return 0.0;
+    }
+    let left = first.x.max(second.x);
+    let top = first.y.max(second.y);
+    let right = first.right().min(second.right());
+    let bottom = first.bottom().min(second.bottom());
+    let intersection = (right - left).max(0.0) * (bottom - top).max(0.0);
+    let area = second.width.max(0.0) * second.height.max(0.0);
+    if area <= f64::EPSILON { 0.0 } else { intersection / area }
+}
+
 fn duplicate_key(text: &str) -> String {
     // Normalize case and whitespace only. Removing punctuation or symbols can
     // merge distinct source content (for example, "C++" and "C", or "A-B"
@@ -924,6 +1009,54 @@ mod tests {
         assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    #[test]
+    fn suppresses_partially_duplicated_ocr_when_native_text_overlaps_spatially() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(None, PageContentKind::MixedContent));
+        page.text_blocks.push(TextBlock {
+            block_id: 99,
+            kind: TextBlockKind::Unknown,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Scanned sentence. Extra".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 4.95, y: 826.21, width: 23.0, height: 5.5,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        });
+        let merged = page.append_ocr_result(
+            &ocr_result(vec![word("Scanned", 1, 1, 10, 20), word("sentence.", 1, 2, 35, 20)]),
+            1200, 1600,
+        );
+        assert_eq!(merged.ocr_lines_added, 0);
+        assert_eq!(merged.duplicate_lines_suppressed, 1);
+    }
+
+    #[test]
+    fn does_not_suppress_partial_text_match_without_spatial_overlap() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(None, PageContentKind::MixedContent));
+        page.text_blocks.push(TextBlock {
+            block_id: 99,
+            kind: TextBlockKind::Unknown,
+            origin: TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Scanned sentence. Extra".into(), style: TextStyle::default() }],
+            bounds: Some(LayoutRect {
+                x: 300.0, y: 400.0, width: 100.0, height: 20.0,
+                coordinate_space: CoordinateSpace::PdfPoints,
+            }),
+            reading_order: 0,
+            column_index: None,
+            confidence: None,
+        });
+        let merged = page.append_ocr_result(
+            &ocr_result(vec![word("Scanned", 1, 1, 10, 20), word("sentence.", 1, 2, 35, 20)]),
+            1200, 1600,
+        );
+        assert_eq!(merged.ocr_lines_added, 1);
+        assert_eq!(merged.duplicate_lines_suppressed, 0);
     }
 
     #[test]
