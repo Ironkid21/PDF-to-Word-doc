@@ -991,6 +991,10 @@ mod tests {
                 Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 10.into(), 20.into()]),
                 Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
                 Operation::new("Q", vec![]),
+                Operation::new("q", vec![]),
+                Operation::new("cm", vec![2.into(), 0.into(), 0.into(), 3.into(), 40.into(), 50.into()]),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
             ],
         }.encode().unwrap()));
         let page_id = document.add_object(dictionary! {
@@ -1008,9 +1012,9 @@ mod tests {
         let store = PageLayoutStore::from_pdf(&pdf_path).unwrap();
         let output = output_path("word-image");
         let report = generate_and_validate_word_conversion_docx(&store, &output).unwrap();
-        assert_eq!(report.image_assets_embedded, 1);
+        assert_eq!(report.image_assets_embedded, 2);
         assert_eq!(report.image_assets_not_embedded, 0);
-        assert_eq!(report.image_assets_positioned, 1);
+        assert_eq!(report.image_assets_positioned, 2);
         assert_eq!(report.image_assets_inline_fallback, 0);
 
         let file = File::open(&output).unwrap();
@@ -1024,10 +1028,15 @@ mod tests {
         let mut xml = String::new();
         archive.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
         assert!(xml.contains(r#"r:embed="rIdImage1""#));
-        assert!(xml.contains("<wp:anchor"));
+        assert_eq!(xml.matches("<wp:anchor").count(), 2);
+        assert_eq!(xml.matches("r:embed=\"rIdImage1\"").count(), 2);
         assert!(xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>127000</wp:posOffset>"));
-        // Source image top is 23 points below the page top: (792 - 23) * 12,700 EMUs.
+        // First invocation: (792 - (20 + 3)) * 12,700 EMUs from page top.
         assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9766300</wp:posOffset>"));
+        // Second invocation is a separate drawing with its own page-relative origin.
+        assert!(xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>508000</wp:posOffset>"));
+        assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9385300</wp:posOffset>"));
+        assert_eq!(archive.file_names().filter(|name| name.starts_with("word/media/")).count(), 1);
 
         std::fs::remove_file(pdf_path).unwrap();
         std::fs::remove_file(output).unwrap();
