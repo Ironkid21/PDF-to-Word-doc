@@ -721,7 +721,17 @@ pub fn process_received_job(
         })
     }).collect::<Result<Vec<_>>>()?;
     let job_id = received.manifest.job_id.clone();
-    let worker = WorkerHandle::spawn_lan_host_job(job_id.clone(), items, methods, settings)?;
+    let worker = match WorkerHandle::spawn_lan_host_job(job_id.clone(), items, methods, settings) {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = write_json_frame(&mut received.stream, &LanResultReply {
+                ready: false,
+                message: format!("The host could not start the conversion worker: {error:#}"),
+                manifest: None,
+            });
+            return Err(error);
+        }
+    };
     let mut outputs = Vec::new();
     let mut finished = false;
     while !finished {
