@@ -887,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn appends_ocr_text_with_raster_bounds_and_language() {
+    fn appends_ocr_text_with_pdf_point_bounds_and_language() {
         let mut page = PageLayoutModel::from_extracted_page(pdf_page(
             Some("Existing selectable text"),
             PageContentKind::MixedContent,
@@ -905,10 +905,25 @@ mod tests {
             .find(|block| block.origin == TextOrigin::Ocr)
             .unwrap();
         assert_eq!(ocr_block.plain_text(), "Scanned sentence.");
-        assert_eq!(ocr_block.bounds.unwrap().coordinate_space, CoordinateSpace::RasterPixels);
-        assert_eq!(ocr_block.bounds.unwrap().x, 10.0);
-        assert_eq!(ocr_block.bounds.unwrap().width, 45.0);
+        let bounds = ocr_block.bounds.unwrap();
+        assert_eq!(bounds.coordinate_space, CoordinateSpace::PdfPoints);
+        assert!((bounds.x - 10.0 * 595.0 / 1200.0).abs() < 1e-9);
+        assert!((bounds.width - 45.0 * 595.0 / 1200.0).abs() < 1e-9);
+        assert!((bounds.y - (842.0 - 30.0 * 842.0 / 1600.0)).abs() < 1e-9);
         assert_eq!(ocr_block.spans[0].style.language.as_deref(), Some("eng"));
+    }
+
+    #[test]
+    fn rotated_page_keeps_ocr_bounds_in_raster_space() {
+        let mut source = pdf_page(None, PageContentKind::ImageBasedCandidate);
+        source.geometry.rotation_degrees = Some(90);
+        let mut page = PageLayoutModel::from_extracted_page(source);
+        page.append_ocr_result(&ocr_result(vec![word("Rotated", 1, 1, 10, 20)]), 1200, 1600);
+
+        let bounds = page.text_blocks[0].bounds.unwrap();
+        assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
+        assert_eq!(bounds.x, 10.0);
+        assert_eq!(bounds.y, 20.0);
     }
 
     #[test]
