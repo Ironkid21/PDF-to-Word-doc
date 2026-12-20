@@ -47,7 +47,7 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 ## Not implemented yet
 
 - A LAN host retains completed outputs across client connection loss, but queued/in-progress host jobs are not recovered automatically after the host application itself exits or crashes.
-- LAN pairing currently authenticates the client with an HMAC challenge-response, but the TCP file stream is not encrypted. Use only on a trusted private network; transport encryption and pairing-attempt rate limiting remain outstanding.
+- LAN pairing authenticates the client with an HMAC challenge-response and temporarily rate-limits repeated failed attempts from the same peer. The TCP file stream is not encrypted: HMAC authentication and SHA-256 integrity checks do not provide confidentiality. Use only on a trusted private network and do not send confidential documents until authenticated transport encryption is implemented.
 - LAN host/client behaviour still requires Windows firewall validation and real two-computer acceptance testing. Allow inbound TCP 39211 and UDP 39210 on the trusted Private network profile only; do not expose them on Public networks.
 - Worker process crash restart is not yet automatic. Timeout, cooperative cancellation and forced termination after the cancellation grace period are implemented.
 - Rotated/skewed PDF text matrices, unsupported CMaps, vertical writing, mixed-font line positioning and fonts without usable width metrics still use conservative editable-paragraph fallbacks. Exact glyph placement and visual reproduction in Word/LibreOffice remain subject to manual review.
