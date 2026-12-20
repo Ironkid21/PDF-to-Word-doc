@@ -176,7 +176,8 @@ where
         let images = match document.get_page_images(page_id) {
             Ok(images) => {
                 let mut output = Vec::new();
-                for (invocation_order, image) in images.into_iter().enumerate() {
+                let mut fallback_order = 0u32;
+                for image in images {
                     let filters = image.filters.unwrap_or_default();
                     let encoded_jpeg = if filters.iter().any(|filter| filter == "DCTDecode")
                         && image.content.len() <= MAX_EMBEDDED_JPEG_BYTES
@@ -198,14 +199,16 @@ where
                     if placements.is_empty() {
                         // Retain one conservative inline instance when this image
                         // could not be resolved in the page content stream.
-                        placements.push(None);
+                        placements.push((u32::MAX - fallback_order, None));
+                        fallback_order = fallback_order.saturating_add(1);
                     }
-                    for (instance_index, placement) in placements.into_iter().enumerate() {
+                    let mut first_instance = true;
+                    for (reading_order, placement) in placements {
                         let placement_pdf_points = placement;
                         let placement_supported = placement_pdf_points.is_some();
-                        if instance_index > 0 {
+                        if !first_instance {
                             page_warnings.push(format!(
-                                "PDF image XObject {:?} is reused on page {page_number}; invocation {instance_index} is retained as a separate image instance.",
+                                "PDF image XObject {:?} is reused on page {page_number}; an additional invocation is retained as a separate image instance.",
                                 object_id
                             ));
                         }
@@ -218,9 +221,13 @@ where
                             object_id: Some(object_id),
                             placement_pdf_points,
                             placement_supported,
-                            encoded_jpeg: encoded_jpeg.clone(),
-                            reading_order: u32::try_from(invocation_order).unwrap_or(u32::MAX),
+                            // Keep the JPEG payload once per source XObject. Later
+                            // invocations refer to the same object ID and reuse its
+                            // relationship during DOCX package generation.
+                            encoded_jpeg: if first_instance { encoded_jpeg.clone() } else { None },
+                            reading_order,
                         });
+                        first_instance = false;
                     }
                 }
                 output
@@ -232,6 +239,8 @@ where
                 Vec::new()
             }
         };
+        let mut images = images;
+        images.sort_by_key(|image| image.reading_order);
 
         let positioned_text = if extracted_text.as_deref().is_some_and(|text| !text.trim().is_empty())
             && geometry.rotation_degrees.unwrap_or(0).rem_euclid(360) == 0
@@ -327,7 +336,7 @@ fn inspect_image_invocations(
     page_id: ObjectId,
     rotation_degrees: Option<i64>,
     warnings: &mut Vec<String>,
-) -> HashMap<ObjectId, Vec<Option<[f64; 4]>>> {
+) -> HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>> {
     if rotation_degrees.unwrap_or(0).rem_euclid(360) != 0 {
         warnings.push("Exact image placement is deferred for rotated PDF pages; image invocations use the inline fallback.".into());
         return HashMap::new();
@@ -372,7 +381,8 @@ fn inspect_image_invocations(
         }
     };
 
-    let mut result: HashMap<ObjectId, Vec<Option<[f64; 4]>>> = HashMap::new();
+    let mut result: HashMap<ObjectId, Vec<(u32, Option<[f64; 4]>)>> = HashMap::new();
+    let mut next_reading_order = 0u32;
     let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut stack = Vec::new();
     for operation in content.operations {
@@ -407,7 +417,8 @@ fn inspect_image_invocations(
             "Do" if operation.operands.len() == 1 => {
                 let Ok(name) = operation.operands[0].as_name() else { continue };
                 let Some(object_id) = xobjects.get(name).copied() else { continue };
-                result.entry(object_id).or_default().push(transform_unit_square(ctm));
+                result.entry(object_id).or_default().push((next_reading_order, transform_unit_square(ctm)));
+                next_reading_order = next_reading_order.saturating_add(1);
             }
             _ => {}
         }
