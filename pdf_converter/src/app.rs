@@ -12,15 +12,24 @@ use crate::{
     worker::{WorkerEvent, WorkerHandle},
 };
 use eframe::egui;
-use std::{fs::File, path::PathBuf};
+use std::{fs::File, path::PathBuf, sync::mpsc::{self, Receiver, Sender, TryRecvError}, thread, time::Duration};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage { Welcome, Files, Methods, Processing, Results }
+pub(crate) enum Stage { Welcome, LanSetup, Files, Methods, Processing, Results }
 
 pub struct PdfConverterApp {
     stage: Stage,
     mode: Option<AppMode>,
+    lan_role: gui::lan_setup::LanRole,
+    lan_host_address: String,
+    lan_pairing_code: Zeroizing<String>,
+    lan_hosts: Vec<crate::lan::LanHostAdvertisement>,
+    lan_host_status: String,
+    lan_host_running: bool,
+    lan_host_stop: Option<Sender<()>>,
+    lan_host_events: Option<Receiver<String>>,
+    lan_client_result: Option<Receiver<Result<Vec<PathBuf>, String>>>,
     selected_items: Vec<SubmissionItem>,
     items: Vec<JobItem>,
     _archive_workspace: Option<tempfile::TempDir>,
@@ -178,6 +187,15 @@ impl PdfConverterApp {
         Self {
             stage: Stage::Welcome,
             mode: None,
+            lan_role: gui::lan_setup::LanRole::Client,
+            lan_host_address: String::new(),
+            lan_pairing_code: Zeroizing::new(String::new()),
+            lan_hosts: Vec::new(),
+            lan_host_status: String::new(),
+            lan_host_running: false,
+            lan_host_stop: None,
+            lan_host_events: None,
+            lan_client_result: None,
             selected_items: vec![],
             items: vec![],
             _archive_workspace: None,
@@ -219,11 +237,105 @@ impl PdfConverterApp {
     fn go_back(&mut self) {
         self.stage = match self.stage {
             Stage::Welcome => Stage::Welcome,
-            Stage::Files => Stage::Welcome,
+            Stage::LanSetup => Stage::Welcome,
+            Stage::Files => if self.mode == Some(AppMode::Lan) { Stage::LanSetup } else { Stage::Welcome },
             Stage::Methods => Stage::Files,
             Stage::Processing => Stage::Methods,
             Stage::Results => Stage::Welcome,
         };
+    }
+
+    fn start_lan_host(&mut self) {
+        if self.lan_host_running { return; }
+        if self.lan_pairing_code.trim().len() < 8 {
+            self.lan_host_status = "Pairing code must contain at least 8 characters.".into();
+            return;
+        }
+        let pairing = self.lan_pairing_code.to_string();
+        let settings = self.settings.clone();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        thread::Builder::new().name("pdf-converter-lan-host".into()).spawn(move || {
+            let host = match crate::lan::LanHost::bind(("0.0.0.0", 0), std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PDF Converter Host".into()), pairing) {
+                Ok(host) => host,
+                Err(error) => { let _ = event_tx.send(format!("Host startup failed: {error:#}")); return; }
+            };
+            let _ = event_tx.send(format!("LAN host active on TCP port {}. Share the pairing code with your client.", host.advertisement().port));
+            loop {
+                if stop_rx.try_recv().is_ok() { break; }
+                match host.accept_request(Duration::from_millis(500)) {
+                    Ok(crate::lan::LanRequest::Job(job)) => {
+                        let id = job.manifest.job_id.clone();
+                        let _ = event_tx.send(format!("Received job {id}; processing on host."));
+                        match crate::lan::process_received_job(job, settings.clone()) {
+                            Ok(manifest) => { let _ = event_tx.send(format!("Job {id} completed; {} output(s) retained and sent when the client connection was available.", manifest.files.len())); }
+                            Err(error) => { let _ = event_tx.send(format!("Job {id}: {error:#}. Any completed output remains retained on the host if conversion reached the result stage.")); }
+                        }
+                    }
+                    Ok(crate::lan::LanRequest::ResultsDownloaded { job_id }) => {
+                        let _ = event_tx.send(format!("Client retrieved results for job {job_id}."));
+                    }
+                    Err(error) if error.to_string().contains("Timed out waiting") => {}
+                    Err(error) => { let _ = event_tx.send(format!("LAN request warning: {error:#}")); }
+                }
+            }
+            let _ = event_tx.send("LAN host stopped.".into());
+        }).expect("LAN host thread could not be started");
+        self.lan_host_stop = Some(stop_tx);
+        self.lan_host_events = Some(event_rx);
+        self.lan_host_running = true;
+        self.lan_host_status = "Starting LAN host…".into();
+    }
+
+    fn stop_lan_host(&mut self) {
+        if let Some(stop) = self.lan_host_stop.take() { let _ = stop.send(()); }
+        self.lan_host_running = false;
+        self.lan_host_status = "Stopping LAN host…".into();
+    }
+
+    fn poll_lan(&mut self) {
+        if let Some(events) = self.lan_host_events.as_ref() {
+            loop {
+                match events.try_recv() {
+                    Ok(message) => {
+                        self.lan_host_status = message;
+                        if self.lan_host_status == "LAN host stopped." || self.lan_host_status.starts_with("Host startup failed:") {
+                            self.lan_host_running = false;
+                            self.lan_host_stop = None;
+                        }
+                    }
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        if let Some(result_rx) = self.lan_client_result.as_ref() {
+            match result_rx.try_recv() {
+                Ok(result) => {
+                    self.lan_client_result = None;
+                    match result {
+                        Ok(paths) => {
+                            self.output_paths = paths;
+                            self.worker_output_count = self.output_paths.len();
+                            self.worker_failure_count = 0;
+                            self.worker_progress = 1.0;
+                            self.status = format!("LAN conversion completed: {} output file(s) received.", self.output_paths.len());
+                            self.stage = Stage::Results;
+                        }
+                        Err(error) => {
+                            self.worker_failure_count = 1;
+                            self.status = format!("LAN job {}: {error}", self.job_id.as_deref().unwrap_or("unknown"));
+                            self.stage = Stage::Results;
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.lan_client_result = None;
+                    self.status = "LAN client task stopped unexpectedly.".into();
+                    self.stage = Stage::Results;
+                }
+            }
+        }
     }
 
     fn start_job(&mut self) {
@@ -300,6 +412,33 @@ impl PdfConverterApp {
         worker_settings.tesseract_executable_path = non_empty_path(&self.settings_tesseract_path);
         worker_settings.libreoffice_executable_path = non_empty_path(&self.settings_libreoffice_path);
         worker_settings.ocr_languages = parse_language_codes(&self.settings_languages);
+
+        if self.mode == Some(AppMode::Lan) && self.lan_role == gui::lan_setup::LanRole::Client {
+            if self.lan_host_address.trim().is_empty() || self.lan_pairing_code.trim().len() < 8 {
+                self.status = "Enter a LAN host address and a valid pairing code.".into();
+                self.stage = Stage::Methods;
+                return;
+            }
+            let address = self.lan_host_address.trim().to_string();
+            let pairing = self.lan_pairing_code.to_string();
+            let job_id = self.job_id.clone().unwrap_or_default();
+            let paths = self.items.iter().map(|item| item.path.clone()).collect::<Vec<_>>();
+            let methods = self.methods.iter().map(|method| match method {
+                ConversionMethod::BilingualTable => "Color_Table".to_string(),
+                ConversionMethod::WordConversion => "Color_Source".to_string(),
+            }).collect::<Vec<_>>();
+            let destination = worker_settings.output_directory.clone();
+            let (sender, receiver) = mpsc::channel();
+            thread::Builder::new().name("pdf-converter-lan-client".into()).spawn(move || {
+                let result = crate::lan::submit_job_and_receive_results(&address, &pairing, job_id, &paths, &methods, &destination)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(result);
+            }).expect("LAN client task could not be started");
+            self.lan_client_result = Some(receiver);
+            self.status = "Uploading PDFs to the LAN host. Conversion will run on the host computer…".into();
+            self.stage = Stage::Processing;
+            return;
+        }
 
         match WorkerHandle::spawn(
             self.job_id.clone().unwrap_or_default(),
@@ -467,6 +606,7 @@ impl PdfConverterApp {
     fn start_new_run(&mut self) {
         self.selected_items.clear();
         self.items.clear();
+        self.lan_client_result = None;
         self._archive_workspace = None;
         self.archive_passwords.clear();
         self.skipped_archives.clear();
@@ -919,6 +1059,7 @@ enum PasswordPromptAction {
 impl eframe::App for PdfConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.poll_lan();
         gui::theme::apply(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -946,7 +1087,24 @@ impl eframe::App for PdfConverterApp {
             match self.stage {
                 Stage::Welcome => {
                     if gui::welcome::show(ui, &mut self.mode) {
-                        next_stage = Some(Stage::Files);
+                        next_stage = Some(if self.mode == Some(AppMode::Lan) { Stage::LanSetup } else { Stage::Files });
+                    }
+                }
+                Stage::LanSetup => {
+                    match gui::lan_setup::show(
+                        ui,
+                        &mut self.lan_role,
+                        &mut self.lan_host_address,
+                        &mut self.lan_pairing_code,
+                        &mut self.lan_hosts,
+                        &self.lan_host_status,
+                        self.lan_host_running,
+                        &self.status,
+                    ) {
+                        gui::lan_setup::LanSetupAction::StartHost => self.start_lan_host(),
+                        gui::lan_setup::LanSetupAction::StopHost => self.stop_lan_host(),
+                        gui::lan_setup::LanSetupAction::ContinueAsClient => next_stage = Some(Stage::Files),
+                        gui::lan_setup::LanSetupAction::None => {}
                     }
                 }
                 Stage::Files => {
