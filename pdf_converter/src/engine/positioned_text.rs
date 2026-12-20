@@ -175,6 +175,9 @@ fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<
 fn identity_h_cid_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<CidFontMetrics> {
     if font.get(b"Subtype").ok()?.as_name().ok()? != b"Type0" { return None; }
     if font.get(b"Encoding").ok()?.as_name().ok()? != b"Identity-H" { return None; }
+    // Require ToUnicode so the same two-byte codes used for CID metrics are
+    // also decoded to trustworthy text by lopdf.
+    font.get_deref(b"ToUnicode", document).ok()?.as_stream().ok()?;
     let descendants = font.get_deref(b"DescendantFonts", document).ok()?.as_array().ok()?;
     if descendants.len() != 1 { return None; }
     let (_, descendant) = document.dereference(&descendants[0]).ok()?;
@@ -572,10 +575,12 @@ mod tests {
                 Object::Integer(750),
             ])),
         ]));
+        let to_unicode_id = document.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), Vec::new()));
         let mut font = lopdf::Dictionary::new();
         font.set("Type", "Font");
         font.set("Subtype", "Type0");
         font.set("Encoding", "Identity-H");
+        font.set("ToUnicode", to_unicode_id);
         font.set("DescendantFonts", vec![Object::Reference(descendant_id)]);
         let metrics = font_metrics(&font, &document).unwrap();
         let state = TextState {
