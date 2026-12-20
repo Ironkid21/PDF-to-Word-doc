@@ -1011,7 +1011,7 @@ mod tests {
                 font_family: Some("Arial".to_string()),
                 bold: true,
                 italic: true,
-                width_points: None,
+                width_points: Some(96.0),
             },
         ]);
 
@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(block.bounds.unwrap().coordinate_space, CoordinateSpace::PdfPoints);
         assert_eq!(block.bounds.unwrap().x, 72.0);
         assert_eq!(block.bounds.unwrap().y, 708.0);
-        assert_eq!(block.bounds.unwrap().width, 0.0);
+        assert_eq!(block.bounds.unwrap().width, 96.0);
         assert_eq!(block.spans[0].style.font_size_points, Some(12.0));
         assert_eq!(block.spans[0].style.font_family.as_deref(), Some("Arial"));
         assert!(block.spans[0].style.bold);
