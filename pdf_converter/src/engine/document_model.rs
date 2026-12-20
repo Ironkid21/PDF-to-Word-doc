@@ -521,6 +521,27 @@ impl PageLayoutModel {
             summary.ocr_lines_added += 1;
         }
 
+        if raster_width_px > 0 && raster_height_px > 0 {
+            if let Some((table, table_row_keys)) = infer_ocr_table(
+                &result.words,
+                result.languages.as_slice(),
+                self.geometry.rotation_degrees.unwrap_or(0),
+                self.geometry.crop_box.or(self.geometry.media_box),
+                (raster_width_px, raster_height_px),
+                self.next_block_id,
+            ) {
+                self.text_blocks.retain(|block| {
+                    block.origin != TextOrigin::Ocr
+                        || !table_row_keys.contains(&duplicate_key(&block.plain_text()))
+                });
+                self.next_block_id = self.next_block_id.saturating_add(1);
+                self.tables.push(table);
+                self.warnings.push(
+                    "A tabular OCR region was reconstructed from repeated word-column alignment; verify its row and column boundaries.".into()
+                );
+            }
+        }
+
         self.rebuild_ocr_spatial_reading_order();
 
         if summary.duplicate_lines_suppressed > 0 {
@@ -781,6 +802,130 @@ fn raster_rect_to_pdf_points(
         .then_some(mapped)
 }
 
+/// Conservatively infers a simple OCR table when at least three text rows
+/// have the same number of cells and stable column start positions. It does
+/// not infer borders, merged cells, or irregular layouts.
+fn infer_ocr_table(
+    words: &[OcrWordBox],
+    languages: &[String],
+    rotation_degrees: i64,
+    page_bounds: Option<[f64; 4]>,
+    raster_dimensions: (u32, u32),
+    table_id: u64,
+) -> Option<(TableElement, HashSet<String>)> {
+    if rotation_degrees.rem_euclid(360) != 0 || raster_dimensions.0 == 0 || raster_dimensions.1 == 0 {
+        return None;
+    }
+
+    let mut heights = words.iter().map(|word| word.height)
+        .filter(|height| *height > 0)
+        .collect::<Vec<_>>();
+    heights.sort_unstable();
+    let median_height = *heights.get(heights.len() / 2)? as i32;
+    let gap_threshold = (median_height * 3 / 2).max(8);
+
+    let mut grouped = BTreeMap::<(u32, u32, u32, u32), Vec<&OcrWordBox>>::new();
+    for word in words {
+        if word.left < 0 || word.top < 0 || word.width <= 0 || word.height <= 0 {
+            continue;
+        }
+        grouped.entry((word.page_number, word.block_number, word.paragraph_number, word.line_number))
+            .or_default().push(word);
+    }
+
+    let mut rows = Vec::<(String, Vec<Vec<&OcrWordBox>>)>::new();
+    for mut line_words in grouped.into_values() {
+        line_words.sort_by_key(|word| (word.left, word.word_number));
+        if line_words.len() < 2 {
+            continue;
+        }
+        let mut cells = Vec::<Vec<&OcrWordBox>>::new();
+        for word in line_words {
+            let starts_new_cell = cells.last().and_then(|cell| cell.last())
+                .is_some_and(|previous| word.left.saturating_sub(previous.left.saturating_add(previous.width)) > gap_threshold);
+            if starts_new_cell || cells.is_empty() {
+                cells.push(vec![word]);
+            } else if let Some(cell) = cells.last_mut() {
+                cell.push(word);
+            }
+        }
+        if cells.len() >= 2 {
+            let row_text = cells.iter()
+                .map(|cell| cell.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>().join(" ");
+            rows.push((row_text, cells));
+        }
+    }
+
+    if rows.len() < 3 {
+        return None;
+    }
+    let column_count = rows[0].1.len();
+    if column_count < 2 || rows.iter().any(|(_, cells)| cells.len() != column_count) {
+        return None;
+    }
+
+    let tolerance = f64::from(gap_threshold * 2);
+    for column in 0..column_count {
+        let starts = rows.iter().map(|(_, cells)| f64::from(cells[column][0].left)).collect::<Vec<_>>();
+        let mean = starts.iter().sum::<f64>() / starts.len() as f64;
+        if starts.iter().any(|start| (start - mean).abs() > tolerance) {
+            return None;
+        }
+    }
+
+    let language = (languages.len() == 1).then(|| languages[0].clone());
+    let mut cells = Vec::new();
+    let mut table_bounds: Option<LayoutRect> = None;
+    let mut row_keys = HashSet::new();
+    for (row_index, (row_text, row_cells)) in rows.iter().enumerate() {
+        row_keys.insert(duplicate_key(row_text));
+        for (column_index, words_in_cell) in row_cells.iter().enumerate() {
+            let left = words_in_cell.iter().map(|word| word.left).min()?;
+            let top = words_in_cell.iter().map(|word| word.top).min()?;
+            let right = words_in_cell.iter().map(|word| word.left.saturating_add(word.width)).max()?;
+            let bottom = words_in_cell.iter().map(|word| word.top.saturating_add(word.height)).max()?;
+            let raster_rect = LayoutRect {
+                x: f64::from(left),
+                y: f64::from(top),
+                width: f64::from(right.saturating_sub(left)),
+                height: f64::from(bottom.saturating_sub(top)),
+                coordinate_space: CoordinateSpace::RasterPixels,
+            };
+            let cell_bounds = page_bounds
+                .and_then(|page| raster_rect_to_pdf_points(raster_rect, page, raster_dimensions))
+                .unwrap_or(raster_rect);
+            table_bounds = match table_bounds {
+                Some(bounds) => bounds.union(cell_bounds),
+                None => Some(cell_bounds),
+            };
+
+            cells.push(TableCell {
+                row: u32::try_from(row_index).ok()?,
+                column: u32::try_from(column_index).ok()?,
+                row_span: 1,
+                column_span: 1,
+                text: vec![TextSpan {
+                    text: words_in_cell.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "),
+                    style: TextStyle { language: language.clone(), ..TextStyle::default() },
+                }],
+                bounds: Some(cell_bounds),
+                background: None,
+                vertical_alignment: None,
+            });
+        }
+    }
+
+    Some((TableElement {
+        table_id,
+        bounds: table_bounds,
+        row_count: u32::try_from(rows.len()).ok()?,
+        column_count: u32::try_from(column_count).ok()?,
+        cells,
+        reading_order: 0,
+    }, row_keys))
+}
+
 /// Converts a PDF user-space rectangle into the top-left-origin raster
 /// coordinate system used by Tesseract.
 fn pdf_rect_to_raster_pixels(
@@ -1019,6 +1164,38 @@ mod tests {
         assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    #[test]
+    fn detects_regular_multicolumn_ocr_rows_as_an_editable_table() {
+        let words = vec![
+            word("Name", 1, 1, 10, 10), word("Role", 1, 2, 180, 10),
+            word("Alice", 2, 1, 10, 35), word("Designer", 2, 2, 180, 35),
+            word("Bob", 3, 1, 10, 60), word("Engineer", 3, 2, 180, 60),
+        ];
+        let (table, row_keys) = infer_ocr_table(
+            &words, &["eng".into()], 0, Some([0.0, 0.0, 595.0, 842.0]),
+            (1200, 1600), 7,
+        ).unwrap();
+        assert_eq!(table.row_count, 3);
+        assert_eq!(table.column_count, 2);
+        assert_eq!(table.cells.len(), 6);
+        assert_eq!(table.cells[0].text[0].text, "Name");
+        assert_eq!(table.cells[1].text[0].text, "Role");
+        assert_eq!(row_keys.len(), 3);
+    }
+
+    #[test]
+    fn does_not_infer_a_table_from_inconsistent_column_alignment() {
+        let words = vec![
+            word("Name", 1, 1, 10, 10), word("Role", 1, 2, 180, 10),
+            word("Alice", 2, 1, 10, 35), word("Designer", 2, 2, 180, 35),
+            word("Bob", 3, 1, 10, 60), word("Engineer", 3, 2, 350, 60),
+        ];
+        assert!(infer_ocr_table(
+            &words, &["eng".into()], 0, Some([0.0, 0.0, 595.0, 842.0]),
+            (1200, 1600), 7,
+        ).is_none());
     }
 
     #[test]
