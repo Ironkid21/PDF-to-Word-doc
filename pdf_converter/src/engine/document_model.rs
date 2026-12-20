@@ -105,6 +105,22 @@ pub struct TextSpan {
     pub style: TextStyle,
 }
 
+/// Position of one encoded PDF character after ToUnicode decoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlyphPosition {
+    /// Index of the source positioned line before paragraph reconstruction.
+    pub source_line_index: u32,
+    /// Index within the encoded source string, not a Unicode scalar index.
+    pub glyph_index: u32,
+    /// Decoded text for this PDF character code.
+    pub text: String,
+    /// Start point in PDF user space.
+    pub x: f64,
+    pub y: f64,
+    /// Signed horizontal advance in PDF user-space points.
+    pub advance_x: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextBlock {
     pub block_id: u64,
@@ -193,6 +209,9 @@ pub struct PageLayoutModel {
     pub content_kind: PageContentKind,
     pub geometry: PageGeometry,
     pub text_blocks: Vec<TextBlock>,
+    /// Per-character PDF positions retained independently of paragraph grouping.
+    #[serde(default)]
+    pub glyph_positions: Vec<GlyphPosition>,
     pub images: Vec<ImageElement>,
     pub tables: Vec<TableElement>,
     pub columns: Vec<ColumnRegion>,
@@ -217,6 +236,7 @@ impl PageLayoutModel {
             content_kind: page.content_kind,
             geometry: page.geometry,
             text_blocks: Vec::new(),
+            glyph_positions: Vec::new(),
             images: Vec::new(),
             tables: Vec::new(),
             columns: Vec::new(),
@@ -307,6 +327,16 @@ impl PageLayoutModel {
                 continue;
             }
             let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
+            self.glyph_positions.extend(line.glyphs.iter().enumerate().map(|(index, glyph)| {
+                GlyphPosition {
+                    source_line_index: reading_order,
+                    glyph_index: u32::try_from(index).unwrap_or(u32::MAX),
+                    text: glyph.text.clone(),
+                    x: glyph.x,
+                    y: glyph.y,
+                    advance_x: glyph.advance_x,
+                }
+            }));
             let height = f64::from(line.font_size_points.max(0.0));
             self.text_blocks.push(TextBlock {
                 block_id: self.next_block_id,
@@ -852,6 +882,7 @@ mod tests {
                 bold: false,
                 italic: false,
                 width_points: None,
+                glyphs: Vec::new(),
             },
             crate::engine::positioned_text::PositionedTextLine {
                 text: "Native footer".into(),
@@ -863,6 +894,7 @@ mod tests {
                 bold: false,
                 italic: false,
                 width_points: None,
+                glyphs: Vec::new(),
             },
         ]);
         let mut page = PageLayoutModel::from_extracted_page(source);
@@ -1012,6 +1044,14 @@ mod tests {
                 bold: true,
                 italic: true,
                 width_points: Some(96.0),
+                glyphs: vec![
+                    crate::engine::positioned_text::PositionedTextGlyph {
+                        text: "P".into(), x: 72.0, y: 720.0, advance_x: 6.0,
+                    },
+                    crate::engine::positioned_text::PositionedTextGlyph {
+                        text: "o".into(), x: 78.0, y: 720.0, advance_x: 6.5,
+                    },
+                ],
             },
         ]);
 
@@ -1027,6 +1067,12 @@ mod tests {
         assert_eq!(block.spans[0].style.font_family.as_deref(), Some("Arial"));
         assert!(block.spans[0].style.bold);
         assert!(block.spans[0].style.italic);
+        assert_eq!(page.glyph_positions.len(), 2);
+        assert_eq!(page.glyph_positions[0].source_line_index, 0);
+        assert_eq!(page.glyph_positions[0].text, "P");
+        assert_eq!(page.glyph_positions[0].x, 72.0);
+        assert_eq!(page.glyph_positions[1].x, 78.0);
+        assert_eq!(page.glyph_positions[1].advance_x, 6.5);
     }
 
 }

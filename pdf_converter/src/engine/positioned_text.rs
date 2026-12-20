@@ -1,16 +1,25 @@
-//! Conservative extraction of selectable PDF text with line-origin geometry.
+//! Conservative extraction of selectable PDF text with line and glyph geometry.
 //!
-//! This module deliberately records line anchors rather than inventing glyph
-//! widths. It uses lopdf's own font encodings (including ToUnicode CMaps) so
-//! decoded source text follows the same rules as lopdf's text extractor.
-//! Unsupported text operators or non-horizontal text matrices cause the caller
-//! to retain the established text-only fallback instead of emitting guessed
-//! geometry.
+//! The extractor uses lopdf's font encodings (including ToUnicode CMaps) and
+//! records decoded per-code positions with measured horizontal advances.
+//! Unsupported font encodings and non-horizontal text matrices retain the
+//! established text-only fallback instead of emitting guessed geometry.
 
 use anyhow::{anyhow, Context, Result};
 use lopdf::{content::Content, Document, Encoding, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionedTextGlyph {
+    /// Unicode text decoded from one PDF character code (may contain multiple Unicode scalars).
+    pub text: String,
+    /// Start point in PDF user space.
+    pub x: f64,
+    pub y: f64,
+    /// Signed horizontal advance in PDF user-space points.
+    pub advance_x: f64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionedTextLine {
@@ -35,6 +44,9 @@ pub struct PositionedTextLine {
     pub italic: bool,
     #[serde(default)]
     pub width_points: Option<f64>,
+    /// Per-character positions in source content-stream order.
+    #[serde(default)]
+    pub glyphs: Vec<PositionedTextGlyph>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,7 +77,10 @@ fn font_metadata(font: &lopdf::Dictionary) -> FontMetadata {
 
 #[derive(Debug, Clone, Copy)]
 struct TextState {
+    /// Current text matrix (advanced by every text-showing operator).
     matrix: [f64; 6],
+    /// Text line matrix (changed only by Tm, Td, TD and T*).
+    line_matrix: [f64; 6],
     font_size: f64,
     leading: f64,
     fill_color: Option<[u8; 3]>,
@@ -76,15 +91,29 @@ struct TextState {
 
 impl Default for TextState {
     fn default() -> Self {
-        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None, character_spacing: 0.0, word_spacing: 0.0, horizontal_scaling: 1.0 }
+        Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], line_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], font_size: 0.0, leading: 0.0, fill_color: None, character_spacing: 0.0, word_spacing: 0.0, horizontal_scaling: 1.0 }
     }
 }
 
 impl TextState {
-    fn translate(&mut self, tx: f64, ty: f64) {
-        let [a, b, c, d, e, f] = self.matrix;
-        self.matrix[4] = tx * a + ty * c + e;
-        self.matrix[5] = tx * b + ty * d + f;
+    /// Applies Td/TD/T* to the text line matrix, then resets the text matrix to it.
+    fn translate_line(&mut self, tx: f64, ty: f64) {
+        let [a, b, c, d, e, f] = self.line_matrix;
+        self.line_matrix[4] = tx * a + ty * c + e;
+        self.line_matrix[5] = tx * b + ty * d + f;
+        self.matrix = self.line_matrix;
+    }
+
+    /// Applies a text-space horizontal displacement to the current text matrix only.
+    fn advance_text(&mut self, tx: f64) {
+        let [a, b, _, _, e, f] = self.matrix;
+        self.matrix[4] = tx * a + e;
+        self.matrix[5] = tx * b + f;
+    }
+
+    fn set_text_matrix(&mut self, matrix: [f64; 6]) {
+        self.matrix = matrix;
+        self.line_matrix = matrix;
     }
 
     fn line_height(&self) -> f64 {
@@ -251,22 +280,50 @@ fn append_decoded(
     output: &mut String,
     encoding: &Encoding<'_>,
     metrics: &FontMetrics,
-    state: TextState,
+    state: &mut TextState,
     operands: &[Object],
     width: &mut f64,
+    glyphs: &mut Vec<PositionedTextGlyph>,
 ) -> Result<()> {
     for operand in operands {
         match operand {
             Object::String(bytes, _) => {
-                encoding.write_to_string(bytes, output)?;
-                *width += measure_string_advance(bytes, metrics, state)?;
+                let code_width = match metrics {
+                    FontMetrics::Simple(_) => 1,
+                    FontMetrics::IdentityH(_) => 2,
+                };
+                if bytes.len() % code_width != 0 {
+                    return Err(anyhow!("PDF text string ends with an incomplete encoded character"));
+                }
+                for code in bytes.chunks_exact(code_width) {
+                    let mut decoded = String::new();
+                    encoding.write_to_string(code, &mut decoded)?;
+                    let advance = measure_string_advance(code, metrics, *state)?;
+                    glyphs.push(PositionedTextGlyph {
+                        text: decoded.clone(),
+                        x: state.matrix[4],
+                        y: state.matrix[5],
+                        advance_x: advance * state.matrix[0],
+                    });
+                    output.push_str(&decoded);
+                    *width += advance;
+                    state.advance_text(advance);
+                }
             },
             Object::Array(items) => {
                 for item in items {
                     match item {
-                        Object::String(_, _) => append_decoded(output, encoding, metrics, state, std::slice::from_ref(item), width)?,
-                        Object::Integer(value) => *width -= (*value as f64) * state.font_size / 1000.0 * state.horizontal_scaling,
-                        Object::Real(value) if value.is_finite() => *width -= *value * state.font_size / 1000.0 * state.horizontal_scaling,
+                        Object::String(_, _) => append_decoded(output, encoding, metrics, state, std::slice::from_ref(item), width, glyphs)?,
+                        Object::Integer(value) => {
+                            let adjustment = -(*value as f64) * state.font_size / 1000.0 * state.horizontal_scaling;
+                            *width += adjustment;
+                            state.advance_text(adjustment);
+                        }
+                        Object::Real(value) if value.is_finite() => {
+                            let adjustment = -*value * state.font_size / 1000.0 * state.horizontal_scaling;
+                            *width += adjustment;
+                            state.advance_text(adjustment);
+                        }
                         _ => return Err(anyhow!("Invalid PDF TJ array item")),
                     }
                 }
@@ -307,6 +364,7 @@ pub fn extract_positioned_text(
     let mut active_font: Option<FontMetadata> = None;
     let mut active_metrics: Option<FontMetrics> = None;
     let mut current_width = 0.0_f64;
+    let mut current_glyphs = Vec::new();
     let mut lines = Vec::new();
     let mut current_text = String::new();
     let mut in_text_object = false;
@@ -319,7 +377,8 @@ pub fn extract_positioned_text(
                        lines: &mut Vec<PositionedTextLine>,
                        state: TextState,
                        active_font: Option<&FontMetadata>,
-                       width: &mut f64| {
+                       width: &mut f64,
+                       glyphs: &mut Vec<PositionedTextGlyph>| {
         if !text.is_empty() {
             if let Some((x, y)) = *origin {
                 lines.push(PositionedTextLine {
@@ -332,6 +391,7 @@ pub fn extract_positioned_text(
                     bold: active_font.is_some_and(|font| font.bold),
                     italic: active_font.is_some_and(|font| font.italic),
                     width_points: Some(*width * state.matrix[0].abs()),
+                    glyphs: std::mem::take(glyphs),
                 });
             } else {
                 text.clear();
@@ -339,12 +399,13 @@ pub fn extract_positioned_text(
         }
         *origin = None;
         *width = 0.0;
+        glyphs.clear();
     };
 
     for operation in &content.operations {
         match operation.operator.as_ref() {
             "BT" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
                 let fill_color = state.fill_color;
                 state = TextState::default();
                 state.fill_color = fill_color;
@@ -352,7 +413,7 @@ pub fn extract_positioned_text(
                 in_text_object = true;
             }
             "ET" => {
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
                 in_text_object = false;
             }
             "Tf" => {
@@ -385,19 +446,19 @@ pub fn extract_positioned_text(
                 if !state.horizontal_baseline() && !current_text.is_empty() {
                     return Err(anyhow!("Rotated or skewed PDF text matrix is not yet position-safe"));
                 }
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
-                state.matrix = matrix;
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
+                state.set_text_matrix(matrix);
             }
             "Td" | "TD" => {
                 let [tx, ty] = floats::<2>(&operation.operands)
                     .ok_or_else(|| anyhow!("PDF Td/TD operator has invalid operands"))?;
                 if operation.operator == "TD" { state.leading = -ty; }
-                state.translate(tx, ty);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                state.translate_line(tx, ty);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
             }
             "T*" => {
-                state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                state.translate_line(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
             }
             "Tj" | "TJ" => {
                 let encoding = active_encoding
@@ -408,25 +469,27 @@ pub fn extract_positioned_text(
                 if current_origin.is_none() {
                     current_origin = Some((state.matrix[4], state.matrix[5]));
                 }
-                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported horizontal width metrics"))?, state, &operation.operands, &mut current_width)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported horizontal width metrics"))?, &mut state, &operation.operands, &mut current_width, &mut current_glyphs)?;
             }
             "'" => {
-                state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                state.translate_line(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF quote operator has no active font encoding"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, &operation.operands, &mut current_width)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, &mut state, &operation.operands, &mut current_width, &mut current_glyphs)?;
             }
             "\"" => {
-                state.translate(0.0, -state.leading);
-                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+                state.translate_line(0.0, -state.leading);
+                finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
                 let encoding = active_encoding
                     .ok_or_else(|| anyhow!("PDF double-quote operator has no active font encoding"))?;
+                state.word_spacing = operation.operands.get(0).ok_or_else(|| anyhow!("PDF double-quote operator is missing word spacing"))?.as_float_f64()?;
+                state.character_spacing = operation.operands.get(1).ok_or_else(|| anyhow!("PDF double-quote operator is missing character spacing"))?.as_float_f64()?;
                 let string = operation.operands.get(2)
                     .ok_or_else(|| anyhow!("PDF double-quote operator is missing its string"))?;
                 current_origin = Some((state.matrix[4], state.matrix[5]));
-                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, state, std::slice::from_ref(string), &mut current_width)?;
+                append_decoded(&mut current_text, encoding, active_metrics.as_ref().ok_or_else(|| anyhow!("PDF font has no supported simple-font widths"))?, &mut state, std::slice::from_ref(string), &mut current_width, &mut current_glyphs)?;
             }
             // Graphics-state transforms and text rise still affect placement and remain
             // unsupported. Horizontal scaling and character/word spacing are
@@ -471,7 +534,7 @@ pub fn extract_positioned_text(
             _ => {}
         }
     }
-    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width);
+    finish_line(&mut current_text, &mut current_origin, &mut lines, state, active_font.as_ref(), &mut current_width, &mut current_glyphs);
     Ok(lines)
 }
 
@@ -530,10 +593,24 @@ mod tests {
 
     #[test]
     fn text_state_translation_respects_text_matrix() {
-        let mut state = TextState { matrix: [1.0, 0.0, 0.0, 1.0, 12.0, 40.0], ..TextState::default() };
-        state.translate(8.0, -5.0);
+        let mut state = TextState::default();
+        state.set_text_matrix([1.0, 0.0, 0.0, 1.0, 12.0, 40.0]);
+        state.translate_line(8.0, -5.0);
         assert_eq!(state.matrix[4], 20.0);
         assert_eq!(state.matrix[5], 35.0);
+    }
+
+    #[test]
+    fn text_showing_advances_text_matrix_but_not_text_line_matrix() {
+        let mut state = TextState::default();
+        state.set_text_matrix([1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        state.advance_text(7.5);
+        assert_eq!(state.matrix[4], 17.5);
+        assert_eq!(state.line_matrix[4], 10.0);
+        state.translate_line(0.0, -12.0);
+        assert_eq!(state.matrix[4], 10.0);
+        assert_eq!(state.matrix[5], 8.0);
+        assert_eq!(state.line_matrix, state.matrix);
     }
 
     #[test]
@@ -604,6 +681,68 @@ mod tests {
             default_width: 1000.0,
         });
         assert!(measure_string_advance(&[0x00], &metrics, TextState::default()).is_err());
+    }
+
+    #[test]
+    fn extracts_per_character_positions_across_text_showing_and_line_moves() {
+        use lopdf::{content::{Content, Operation}, dictionary, Stream};
+
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+            "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 65,
+            "Widths" => Object::Array(vec![500.into(), 600.into(), 700.into()]),
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 10.into()]),
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 100.into(), 200.into()]),
+                Operation::new("Tj", vec![Object::string_literal("AB")]),
+                Operation::new("Tj", vec![Object::string_literal("C")]),
+                Operation::new("Td", vec![0.into(), (-20).into()]),
+                Operation::new("Tj", vec![Object::string_literal("A")]),
+                Operation::new("TL", vec![12.into()]),
+                Operation::new("T*", vec![]),
+                Operation::new("Tj", vec![Object::string_literal("B")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+        let catalog_id = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog_id);
+
+        let lines = extract_positioned_text(&document, page_id, 1_000_000).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "ABC");
+        assert_eq!(lines[0].glyphs.len(), 3);
+        assert_eq!(lines[0].glyphs[0].x, 100.0);
+        assert_eq!(lines[0].glyphs[1].x, 105.0);
+        assert_eq!(lines[0].glyphs[2].x, 111.0);
+        assert_eq!(lines[0].glyphs[2].advance_x, 7.0);
+        assert_eq!(lines[1].glyphs[0].x, 100.0);
+        assert_eq!(lines[1].glyphs[0].y, 180.0);
+        assert_eq!(lines[2].glyphs[0].x, 100.0);
+        assert_eq!(lines[2].glyphs[0].y, 168.0);
     }
 
     #[test]
