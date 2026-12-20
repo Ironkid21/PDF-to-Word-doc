@@ -23,18 +23,20 @@ Record the application build/commit, Windows version, input PDF, selected output
 |---|---|---|---|
 | A01 | Digital PDF with selectable text | Text is editable; source wording and reading order are retained as far as supported. | Not run |
 | A02 | Scanned PDF with installed PDFium and Tesseract | OCR output is editable; pages without usable OCR show a visible warning/placeholder. | Not run |
-| A03 | Mixed PDF with native text and scanned pages | Native text and OCR content are both retained without silently dropping either source. | Not run |
+| A03 | Mixed PDF with native text and scanned pages | Native text and OCR content are interleaved using geometry where available; duplicate suppression requires text similarity and spatial overlap for partial matches. | Automated heuristic regression; visual check pending |
 | A04 | One JPEG XObject with a simple axis-aligned transform on an unrotated page | Word Conversion embeds the original JPEG bytes and places the image at the source page-relative rectangle. | Automated regression; visual check pending |
 | A05 | Rotated page, rotated/sheared/mirrored image transform, or repeated image invocation | Conversion completes using the documented inline fallback and reports the unsupported placement. | Automated transform coverage; visual check pending |
 | A06 | Non-JPEG image encoding | Unsupported image bytes are not mislabeled as JPEG; conversion reports that the image was not embedded. | Not run |
 | A07 | Multi-page PDF with mixed page sizes/orientations | Word sections preserve supported page sizes/orientations and later pages continue converting. | Not run |
-| A08 | Multi-column PDF | Text remains editable and detected column transitions are represented conservatively. | Not run |
-| A09 | PDF containing tables | Supported table models produce valid editable Word tables; unsupported geometry is not fabricated. | Not run |
+| A08 | Multi-column PDF | Text remains editable and detected column transitions are represented conservatively. | Automated synthetic layout coverage; visual check pending |
+| A09 | PDF containing tables | Simple OCR tables with at least three consistently aligned rows and columns produce editable Word table cells; irregular tables are not guessed. | Automated synthetic OCR-table coverage; real-document check pending |
 | A10 | Bilingual Table output | Sentence rows are editable and retain source wording. Image embedding is not part of this output method. | Not run |
 | A11 | Legacy .doc export with LibreOffice configured | Export produces a real OLE-based .doc file and the output opens in a compatible office application. | Not run |
 | A12 | 30-file submission / ZIP input / duplicate PDFs | Intake limits, ZIP-as-one-item handling and duplicate detection behave as specified. | Not run |
 | A13 | Long PDF on an 8 GB Windows machine | Page-at-a-time processing remains usable without unbounded memory growth. | Not run |
 | A14 | Cancel a queued job and restart the app | Cancellation/history state is accurate; current limitations around in-progress operations are documented. | Not run |
+| A15 | Multilingual OCR with multiple selected language models | Unicode scripts are recorded; sufficiently long, reliable lines are labelled only when the inferred language belongs to the selected OCR model set. Short or ambiguous lines remain unlabelled. | Automated script/language regression coverage; real-document check pending |
+| A16 | OCR paragraph reconstruction | Nearby lines with aligned geometry are grouped into editable paragraphs; large vertical gaps remain separate paragraphs. | Automated synthetic layout coverage; visual check pending |
 
 ## Visual review criteria
 

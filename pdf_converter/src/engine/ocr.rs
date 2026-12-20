@@ -46,7 +46,12 @@ pub struct OcrWordBox {
 pub struct OcrPageResult {
     pub text: String,
     pub words: Vec<OcrWordBox>,
+    /// Languages requested from Tesseract. This is not a per-word language
+    /// classification when more than one traineddata model was selected.
     pub languages: Vec<String>,
+    /// Unicode writing systems actually observed in recognized text. This is
+    /// script classification, not a claim that a specific language was found.
+    pub detected_scripts: Vec<String>,
     pub engine_version: String,
     pub warnings: Vec<String>,
 }
@@ -274,10 +279,12 @@ impl TesseractEngine {
         let tsv = String::from_utf8(stdout)?;
         let (text, words, warnings) = parse_tesseract_tsv(&tsv);
 
+        let detected_scripts = detect_scripts(&text);
         Ok(OcrPageResult {
             text,
             words,
             languages: requested_languages.to_vec(),
+            detected_scripts,
             engine_version: self.version.clone(),
             warnings,
         })
@@ -320,6 +327,39 @@ fn is_valid_language_code(language: &str) -> bool {
         && language
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Classifies writing systems from recognized Unicode letters without
+/// downloading language models or guessing a language within a shared script.
+fn detect_scripts(text: &str) -> Vec<String> {
+    let mut counts = BTreeMap::<&'static str, usize>::new();
+    for character in text.chars().filter(|character| character.is_alphabetic()) {
+        let code = character as u32;
+        let script = match code {
+            0x0041..=0x024F => Some("Latin"),
+            0x0370..=0x03FF => Some("Greek"),
+            0x0400..=0x052F => Some("Cyrillic"),
+            0x0590..=0x05FF => Some("Hebrew"),
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => Some("Arabic"),
+            0x0900..=0x097F => Some("Devanagari"),
+            0x0980..=0x09FF => Some("Bengali"),
+            0x0B80..=0x0BFF => Some("Tamil"),
+            0x0C00..=0x0C7F => Some("Telugu"),
+            0x0E00..=0x0E7F => Some("Thai"),
+            0x3040..=0x309F => Some("Hiragana"),
+            0x30A0..=0x30FF => Some("Katakana"),
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF => Some("Han"),
+            0xAC00..=0xD7AF => Some("Hangul"),
+            _ => None,
+        };
+        if let Some(script) = script {
+            *counts.entry(script).or_default() += 1;
+        }
+    }
+    counts.into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(script, _)| script.to_string())
+        .collect()
 }
 
 fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
@@ -392,6 +432,20 @@ fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
             ));
             continue;
         };
+
+        // Invalid or out-of-image geometry can otherwise poison layout
+        // clustering and create negative/NaN-sized Word objects. Tesseract
+        // word rows must have a positive rectangle and a finite confidence.
+        if left < 0 || top < 0 || width <= 0 || height <= 0
+            || !confidence.is_finite()
+            || !(0.0..=100.0).contains(&confidence)
+        {
+            warnings.push(format!(
+                "Tesseract TSV word row {} has invalid bounds or confidence and was skipped.",
+                line_index + 1
+            ));
+            continue;
+        }
 
         words.push(OcrWordBox {
             page_number,
@@ -499,6 +553,34 @@ mod tests {
     }
 
     #[test]
+    fn detects_multiple_unicode_scripts_without_claiming_languages() {
+        assert_eq!(
+            detect_scripts("Hello தமிழ் العربية"),
+            vec!["Arabic".to_string(), "Latin".to_string(), "Tamil".to_string()]
+        );
+        assert_eq!(
+            detect_scripts("中文かなカナ한글"),
+            vec!["Han".to_string(), "Hangul".to_string(), "Hiragana".to_string(), "Katakana".to_string()]
+        );
+        assert!(detect_scripts("123 !?").is_empty());
+    }
+
+    #[test]
+    fn skips_word_rows_with_invalid_geometry_or_confidence() {
+        let tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "5\t1\t1\t1\t1\t1\t-1\t20\t10\t12\t90\tNegativeLeft\n",
+            "5\t1\t1\t1\t1\t2\t10\t20\t0\t12\t90\tZeroWidth\n",
+            "5\t1\t1\t1\t1\t3\t10\t20\t10\t12\tNaN\tBadConfidence\n",
+            "5\t1\t1\t1\t1\t4\t10\t20\t10\t12\t90\tValid\n"
+        );
+        let (text, words, warnings) = parse_tesseract_tsv(tsv);
+        assert_eq!(text, "Valid");
+        assert_eq!(words.len(), 1);
+        assert_eq!(warnings.len(), 3);
+    }
+
+    #[test]
     fn accepts_simple_tesseract_language_codes_only() {
         assert!(is_valid_language_code("eng"));
         assert!(is_valid_language_code("chi_sim"));
@@ -512,7 +594,7 @@ mod tests {
     #[test]
     fn reads_installed_languages_from_tesseract_list_output() {
         let output = concat!(
-            "List of available languages in \"C:\\Program Files\\Tesseract-OCR\\tessdata\" (3):\n",
+            "List of available languages in \"C:\\Program Files\\Tesseract-OCR\tessdata\" (3):\n",
             "eng\n",
             "osd\n",
             "chi_sim\n"
