@@ -315,9 +315,8 @@ impl PdfConverterApp {
     }
 
     fn stop_lan_host(&mut self) {
-        if let Some(stop) = self.lan_host_stop.take() { let _ = stop.send(()); }
-        self.lan_host_running = false;
-        self.lan_host_status = "Stopping LAN host…".into();
+        if let Some(stop) = self.lan_host_stop.as_ref() { let _ = stop.send(()); }
+        self.lan_host_status = "Stop requested. Any active conversion will finish before the host shuts down.".into();
     }
 
     fn poll_lan(&mut self) {
