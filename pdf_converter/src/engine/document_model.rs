@@ -637,6 +637,25 @@ impl PageLayoutModel {
         }
 
         unpositioned.extend(ordered_positioned);
+
+        // Once OCR/native reading order has been reconstructed in raster space,
+        // convert OCR rectangles back to PDF points for downstream Word layout.
+        // Rotated pages and pages without trustworthy geometry retain raster
+        // coordinates rather than receiving a guessed transform.
+        if can_merge_pdf_and_ocr {
+            if let (Some(page), Some(dimensions)) = (page_bounds, raster_dimensions) {
+                for block in &mut unpositioned {
+                    if block.origin == TextOrigin::Ocr {
+                        if let Some(bounds) = block.bounds {
+                            if bounds.coordinate_space == CoordinateSpace::RasterPixels {
+                                block.bounds = raster_rect_to_pdf_points(bounds, page, dimensions);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for (index, block) in unpositioned.iter_mut().enumerate() {
             block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
         }
@@ -688,6 +707,41 @@ pub struct OcrMergeSummary {
     pub duplicate_lines_suppressed: usize,
     pub invalid_raster_dimensions: usize,
     seen_ocr_lines: HashSet<String>,
+}
+
+/// Maps a top-left-origin OCR raster rectangle into PDF user-space points.
+fn raster_rect_to_pdf_points(
+    bounds: LayoutRect,
+    page_bounds: [f64; 4],
+    raster_dimensions: (u32, u32),
+) -> Option<LayoutRect> {
+    let (raster_width, raster_height) = raster_dimensions;
+    if bounds.coordinate_space != CoordinateSpace::RasterPixels
+        || raster_width == 0
+        || raster_height == 0
+        || ![bounds.x, bounds.y, bounds.width, bounds.height].iter().all(|value| value.is_finite())
+        || bounds.width < 0.0
+        || bounds.height < 0.0
+        || !page_bounds.iter().all(|value| value.is_finite())
+        || page_bounds[2] <= page_bounds[0]
+        || page_bounds[3] <= page_bounds[1]
+    {
+        return None;
+    }
+
+    let scale_x = (page_bounds[2] - page_bounds[0]) / f64::from(raster_width);
+    let scale_y = (page_bounds[3] - page_bounds[1]) / f64::from(raster_height);
+    let mapped = LayoutRect {
+        x: page_bounds[0] + bounds.x * scale_x,
+        y: page_bounds[3] - (bounds.y + bounds.height) * scale_y,
+        width: bounds.width * scale_x,
+        height: bounds.height * scale_y,
+        coordinate_space: CoordinateSpace::PdfPoints,
+    };
+    [mapped.x, mapped.y, mapped.width, mapped.height]
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(mapped)
 }
 
 fn duplicate_key(text: &str) -> String {
@@ -1001,6 +1055,38 @@ mod tests {
         let merged = page.append_ocr_result(&result, 1200, 1600);
         assert_eq!(merged.ocr_lines_added, 1);
         assert_eq!(page.text_blocks[0].plain_text(), "Hello world");
+    }
+
+    #[test]
+    fn maps_ocr_raster_rectangles_back_to_pdf_points() {
+        let raster = LayoutRect {
+            x: 100.0,
+            y: 200.0,
+            width: 200.0,
+            height: 100.0,
+            coordinate_space: CoordinateSpace::RasterPixels,
+        };
+        let mapped = raster_rect_to_pdf_points(raster, [10.0, 20.0, 610.0, 820.0], (1200, 1600))
+            .unwrap();
+
+        assert_eq!(mapped.coordinate_space, CoordinateSpace::PdfPoints);
+        assert!((mapped.x - 60.0).abs() < 1e-9);
+        assert!((mapped.y - 670.0).abs() < 1e-9);
+        assert!((mapped.width - 100.0).abs() < 1e-9);
+        assert!((mapped.height - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_invalid_ocr_raster_or_page_geometry() {
+        let raster = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            coordinate_space: CoordinateSpace::RasterPixels,
+        };
+        assert!(raster_rect_to_pdf_points(raster, [0.0, 0.0, 0.0, 842.0], (1200, 1600)).is_none());
+        assert!(raster_rect_to_pdf_points(raster, [0.0, 0.0, 595.0, 842.0], (0, 1600)).is_none());
     }
 
     #[test]
