@@ -132,6 +132,42 @@ fn parse_non_stroking_color(operator: &str, operands: &[Object]) -> Result<[u8; 
     Ok(rgb.map(|component| (component * 255.0).round() as u8))
 }
 
+#[derive(Debug, Clone)]
+struct SimpleFontMetrics { widths: [Option<f64>; 256] }
+
+fn simple_font_metrics(font: &lopdf::Dictionary, document: &Document) -> Option<SimpleFontMetrics> {
+    let subtype = font.get(b"Subtype").ok()?.as_name().ok()?;
+    if !matches!(subtype, b"Type1" | b"TrueType" | b"MMType1" | b"Type3") { return None; }
+    let first = usize::try_from(font.get(b"FirstChar").ok()?.as_i64().ok()?).ok()?;
+    let widths = font.get_deref(b"Widths", document).ok()?.as_array().ok()?;
+    let mut result = [None; 256];
+    for (offset, object) in widths.iter().enumerate() {
+        let code = first.checked_add(offset)?;
+        if code > 255 { break; }
+        let value = object.as_float_f64().ok()?;
+        if !value.is_finite() || value < 0.0 { return None; }
+        result[code] = Some(value);
+    }
+    if let Ok(descriptor) = font.get_deref(b"FontDescriptor", document).and_then(Object::as_dict) {
+        if let Ok(missing) = descriptor.get(b"MissingWidth").and_then(Object::as_float_f64) {
+            if missing.is_finite() && missing >= 0.0 {
+                for width in &mut result { if width.is_none() { *width = Some(missing); } }
+            }
+        }
+    }
+    Some(SimpleFontMetrics { widths: result })
+}
+
+fn measure_string_advance(bytes: &[u8], metrics: &SimpleFontMetrics, state: TextState) -> Result<f64> {
+    let mut advance = 0.0;
+    for code in bytes {
+        let glyph = metrics.widths[*code as usize].ok_or_else(|| anyhow!("PDF simple font width is unavailable"))?;
+        advance += glyph * state.font_size / 1000.0 + state.character_spacing;
+        if *code == 32 { advance += state.word_spacing; }
+    }
+    Ok(advance * state.horizontal_scaling)
+}
+
 fn append_decoded(
     output: &mut String,
     encoding: &Encoding<'_>,
