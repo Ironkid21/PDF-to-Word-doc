@@ -318,6 +318,9 @@ impl PageLayoutModel {
                     style: TextStyle {
                         font_size_points: Some(line.font_size_points),
                         color: line.color_rgb.map(|[red, green, blue]| RgbColor { red, green, blue }),
+                        font_family: line.font_family.clone(),
+                        bold: line.bold,
+                        italic: line.italic,
                         ..TextStyle::default()
                     },
                 }],
@@ -846,6 +849,9 @@ mod tests {
                 y: 760.0,
                 font_size_points: 12.0,
                 color_rgb: None,
+                font_family: None,
+                bold: false,
+                italic: false,
             },
             crate::engine::positioned_text::PositionedTextLine {
                 text: "Native footer".into(),
@@ -853,6 +859,9 @@ mod tests {
                 y: 100.0,
                 font_size_points: 12.0,
                 color_rgb: None,
+                font_family: None,
+                bold: false,
+                italic: false,
             },
         ]);
         let mut page = PageLayoutModel::from_extracted_page(source);
@@ -998,6 +1007,9 @@ mod tests {
                 y: 720.0,
                 font_size_points: 12.0,
                 color_rgb: None,
+                font_family: None,
+                bold: false,
+                italic: false,
             },
         ]);
 
