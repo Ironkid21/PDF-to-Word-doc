@@ -543,6 +543,7 @@ impl PageLayoutModel {
         }
 
         self.rebuild_ocr_spatial_reading_order();
+        self.reconstruct_ocr_paragraphs();
 
         if summary.duplicate_lines_suppressed > 0 {
             self.warnings.push(format!(
@@ -718,6 +719,63 @@ impl PageLayoutModel {
             block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
         }
         self.text_blocks = unpositioned;
+    }
+
+    /// Joins adjacent OCR lines into conservative editable paragraphs after
+    /// spatial ordering. Lines must share a column, have aligned left edges,
+    /// and have a normal line-to-line vertical gap; larger gaps start a new
+    /// paragraph. Native PDF blocks are never merged with OCR blocks.
+    fn reconstruct_ocr_paragraphs(&mut self) {
+        let mut reconstructed = Vec::<TextBlock>::with_capacity(self.text_blocks.len());
+        for mut block in self.text_blocks.drain(..) {
+            let can_join = reconstructed.last().is_some_and(|previous| {
+                previous.origin == TextOrigin::Ocr
+                    && block.origin == TextOrigin::Ocr
+                    && previous.column_index == block.column_index
+                    && previous.bounds.zip(block.bounds).is_some_and(|(a, b)| {
+                        if a.coordinate_space != b.coordinate_space
+                            || ![a.x, a.y, a.width, a.height, b.x, b.y, b.width, b.height]
+                                .iter().all(|value| value.is_finite())
+                        {
+                            return false;
+                        }
+                        let line_height = a.height.max(b.height).max(1.0);
+                        let vertical_gap = match a.coordinate_space {
+                            CoordinateSpace::PdfPoints => a.y - (b.y + b.height),
+                            CoordinateSpace::RasterPixels => b.y - (a.y + a.height),
+                        };
+                        (vertical_gap >= -line_height * 0.5)
+                            && (vertical_gap <= line_height * 1.5)
+                            && (a.x - b.x).abs() <= (line_height * 2.0).max(24.0)
+                    })
+            });
+
+            if can_join {
+                if let Some(previous) = reconstructed.last_mut() {
+                    if let Some(first) = block.spans.first_mut() {
+                        first.text.insert(0, ' ');
+                    }
+                    previous.spans.extend(block.spans);
+                    previous.bounds = match (previous.bounds, block.bounds) {
+                        (Some(a), Some(b)) => a.union(b),
+                        (a, b) => a.or(b),
+                    };
+                    previous.kind = TextBlockKind::Paragraph;
+                    previous.confidence = match (previous.confidence, block.confidence) {
+                        (Some(a), Some(b)) => Some((a + b) / 2.0),
+                        (a, b) => a.or(b),
+                    };
+                    continue;
+                }
+            }
+            block.kind = TextBlockKind::Paragraph;
+            reconstructed.push(block);
+        }
+
+        for (index, block) in reconstructed.iter_mut().enumerate() {
+            block.reading_order = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+        self.text_blocks = reconstructed;
     }
 
     /// Keeps a failed OCR page visibly represented in the editable output.
@@ -1164,6 +1222,24 @@ mod tests {
         assert_eq!(bounds.coordinate_space, CoordinateSpace::RasterPixels);
         assert_eq!(bounds.x, 10.0);
         assert_eq!(bounds.y, 20.0);
+    }
+
+    #[test]
+    fn groups_neighbouring_ocr_lines_into_paragraphs_but_keeps_large_gaps() {
+        let mut page = PageLayoutModel::from_extracted_page(pdf_page(
+            None,
+            PageContentKind::ImageBasedCandidate,
+        ));
+        let result = ocr_result(vec![
+            word("First", 1, 1, 40, 20), word("line", 1, 2, 70, 20),
+            word("continues", 2, 1, 40, 35), word("here", 2, 2, 95, 35),
+            word("New", 3, 1, 40, 100), word("paragraph", 3, 2, 70, 100),
+        ]);
+        page.append_ocr_result(&result, 1200, 1600);
+        assert_eq!(page.text_blocks.len(), 2);
+        assert_eq!(page.text_blocks[0].plain_text(), "First line continues here");
+        assert_eq!(page.text_blocks[0].kind, TextBlockKind::Paragraph);
+        assert_eq!(page.text_blocks[1].plain_text(), "New paragraph");
     }
 
     #[test]
