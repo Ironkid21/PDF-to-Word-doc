@@ -427,6 +427,7 @@ impl PdfConverterApp {
             )
         };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
+        self.lan_reconnect_job_id = self.job_id.clone().unwrap_or_default();
         self.output_paths.clear();
         self.worker_messages.clear();
         self.worker_progress = 0.0;
