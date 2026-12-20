@@ -85,6 +85,10 @@ impl LanHost {
         host_name: impl Into<String>,
         pairing_code: impl Into<String>,
     ) -> Result<Self> {
+        let pairing_code = pairing_code.into();
+        if pairing_code.trim().len() < 8 {
+            return Err(anyhow!("LAN pairing code must contain at least 8 characters"));
+        }
         let listener = TcpListener::bind(bind_address).context("Could not bind the LAN host listener")?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
@@ -95,7 +99,7 @@ impl LanHost {
             port: local.port(),
         };
         let discovery = LanDiscoveryResponder::start(local.port())?;
-        Ok(Self { listener, pairing_code: pairing_code.into(), advertisement, discovery })
+        Ok(Self { listener, pairing_code, advertisement, discovery })
     }
 
     pub fn advertisement(&self) -> &LanHostAdvertisement {
@@ -324,7 +328,7 @@ fn validate_manifest(manifest: &LanJobManifest) -> Result<()> {
     let mut total = 0u64;
     for file in &manifest.files {
         if file.file_name.trim().is_empty() || file.file_name.len() > 255
-            || file.file_name.contains(['/', '\\', ':'])
+            || file.file_name.chars().any(|character| matches!(character, '/' | '\\' | ':'))
             || file.file_name == "." || file.file_name == ".." {
             return Err(anyhow!("LAN job contains an unsafe file name"));
         }
@@ -395,7 +399,7 @@ fn read_json_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Resu
 fn safe_file_name(path: &Path) -> Result<String> {
     let name = path.file_name().and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("LAN input has an invalid file name"))?;
-    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', ':']) {
+    if name.is_empty() || name.len() > 255 || name.chars().any(|character| matches!(character, '/' | '\\' | ':')) {
         return Err(anyhow!("LAN input file name is unsafe"));
     }
     if !name.to_ascii_lowercase().ends_with(".pdf") {
@@ -440,6 +444,29 @@ mod tests {
         assert!(validate_manifest(&manifest).is_err());
         manifest.files[0].file_name = "notes.txt".into();
         assert!(validate_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_windows_path_separators_and_drive_prefixes() {
+        let mut manifest = LanJobManifest {
+            protocol_version: LAN_PROTOCOL_VERSION,
+            job_id: "job-path".into(),
+            files: vec![LanFileManifest {
+                file_name: "safe.pdf".into(),
+                byte_length: 10,
+                sha256: "a".repeat(64),
+            }],
+        };
+        for unsafe_name in ["folder\\report.pdf", "folder/report.pdf", "C:report.pdf"] {
+            manifest.files[0].file_name = unsafe_name.into();
+            assert!(validate_manifest(&manifest).is_err(), "accepted {unsafe_name}");
+        }
+    }
+
+    #[test]
+    fn host_rejects_short_pairing_codes_before_opening_listener() {
+        let result = LanHost::bind(("127.0.0.1", 0), "test-host", "short");
+        assert!(result.is_err());
     }
 
     #[test]
