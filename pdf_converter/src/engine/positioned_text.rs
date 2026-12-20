@@ -684,6 +684,68 @@ mod tests {
     }
 
     #[test]
+    fn extracts_per_character_positions_across_text_showing_and_line_moves() {
+        use lopdf::{content::{Content, Operation}, dictionary, Stream};
+
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+            "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 65,
+            "Widths" => vec![500, 600, 700],
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 10.into()]),
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 100.into(), 200.into()]),
+                Operation::new("Tj", vec![Object::string_literal("AB")]),
+                Operation::new("Tj", vec![Object::string_literal("C")]),
+                Operation::new("Td", vec![0.into(), (-20).into()]),
+                Operation::new("Tj", vec![Object::string_literal("A")]),
+                Operation::new("TL", vec![12.into()]),
+                Operation::new("T*", vec![]),
+                Operation::new("Tj", vec![Object::string_literal("B")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+        });
+        document.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        }));
+        let catalog_id = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog_id);
+
+        let lines = extract_positioned_text(&document, page_id, 1_000_000).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "ABC");
+        assert_eq!(lines[0].glyphs.len(), 3);
+        assert_eq!(lines[0].glyphs[0].x, 100.0);
+        assert_eq!(lines[0].glyphs[1].x, 105.0);
+        assert_eq!(lines[0].glyphs[2].x, 111.0);
+        assert_eq!(lines[0].glyphs[2].advance_x, 7.0);
+        assert_eq!(lines[1].glyphs[0].x, 100.0);
+        assert_eq!(lines[1].glyphs[0].y, 180.0);
+        assert_eq!(lines[2].glyphs[0].x, 100.0);
+        assert_eq!(lines[2].glyphs[0].y, 168.0);
+    }
+
+    #[test]
     fn simple_font_metrics_reject_type0_fonts() {
         let document = Document::with_version("1.7");
         let mut font = lopdf::Dictionary::new();
