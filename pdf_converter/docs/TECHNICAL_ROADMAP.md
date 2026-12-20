@@ -24,7 +24,16 @@
 3. DOCX generation: page-streamed Color_Table and Color_Source OOXML writers are present. Color_Source emits editable glyph-level runs at measured horizontal positions for supported horizontal PDF text, preserving original source-line mapping through paragraph reconstruction; unsupported or inconsistent glyph geometry falls back to the existing editable paragraph path. Unique JPEG payloads are now disk-spooled and streamed into the DOCX ZIP rather than retained as a document-wide collection of byte vectors. Automated coverage verifies glyph tab stops and separate Word anchors for repeated uses of one JPEG XObject while embedding its media part once. Remaining acceptance: visual output in Microsoft Word/LibreOffice, bounded memory on dense text/image pages, tables, styles, unsupported image fallbacks, page sections and genuine DOC round-trip.
 4. DOCX-to-DOC: the LibreOffice-backed exporter and unified method-to-output API are connected to the standalone in-process worker; header checks reject invalid/renamed DOCX packages. Next validate on Windows with an existing LibreOffice installation and representative PDFs, then confirm opening/round-trip in Microsoft Word.
 5. Worker and history: the standalone wizard uses an in-process FIFO background thread, reports progress/results/errors, and persists jobs/events/output references in SQLite. Previous-session Running jobs are marked Interrupted on app startup, protected by a session lock. Outputs are separated by job and conversion method. Cooperative cancellation is available at safe file/method checkpoints and is persisted as Cancelled in history. Failed document-export operations now receive one bounded retry, with retry events recorded in SQLite. Windows session-lock contention is normalized as an already-held lock. The worker executable entry point and JSON Lines request/event protocol are now implemented and covered by serialization tests. Remaining work: have the GUI launch and supervise this process, add process-level cancellation/timeouts and durable per-method resume state.
-6. LAN: the local worker refuses LAN mode so it cannot silently process a LAN-selected job on the wrong machine. Discovery, authentication, host lease, election/takeover, transfer and reconnect behaviour remain to be implemented.
+6. LAN: the desktop wizard now has host/client roles, UDP discovery and pairing-code entry. Clients stream PDFs to the host with bounded metadata and SHA-256 checks; the host dispatches each accepted job to the existing conversion worker and processes submissions sequentially. Converted outputs are copied to a durable per-job folder on the host before delivery. The client keeps the authenticated connection open while conversion runs and receives outputs automatically if that connection remains available. If it drops, the host retains the outputs and accepts an authenticated reconnect/download request using the job ID. Result manifests and transfers are size-bounded and filename-validated. Pairing authentication does not encrypt the TCP payload; LAN transfer must not be described as encrypted. Windows firewall/network validation, transport encryption, restart recovery of an in-progress host job, and actual two-machine testing remain outstanding.
+
+### LAN host networking and data handling
+
+- Host TCP listener: port 39211.
+- UDP discovery: broadcast request/reply on port 39210.
+- Windows Firewall must allow inbound TCP 39211 and UDP 39210 on the trusted Private network profile for discovery and job transfer to work. Do not expose these ports on Public networks.
+- Input and output files are streamed in 64 KiB chunks; the whole PDF or DOCX payload is not held in memory by the LAN transfer layer.
+- Completed host-side outputs are retained under the user's local application-data folder at `PDF Converter/LAN/results/<job-id>`. Client output is written beneath the configured output folder in a matching job-ID subfolder.
+- The current HMAC pairing handshake authenticates possession of the pairing code but does not encrypt the TCP stream. Do not use this transport for sensitive documents on an untrusted network until transport encryption is added.
 
 ## Development phases
 
@@ -47,4 +56,13 @@
 - [x] Reject resume metadata when original input paths are missing or refer to temporary ZIP extraction paths.
 - [x] Add a user-facing resume action for eligible jobs, restore saved non-secret settings, verify SHA-256 input identity, and skip completed outputs whose checkpoint remains valid.
 - [ ] Add ZIP reselect-and-rebuild resume support.
-- [ ] Add bounded worker restart policy and explicit timeout handling.
+- [x] Add bounded worker runtime and cancellation grace-period handling.
+- [x] Terminate the worker process when the cancellation control pipe is broken.
+- [ ] Add a bounded restart policy for unexpected worker exits.
+- [x] Add LAN host/client setup UI, host discovery and pairing-code entry.
+- [x] Accept and process LAN submissions sequentially through the host worker.
+- [x] Retain converted outputs on the host before attempting client delivery.
+- [x] Deliver results over the active client connection and support authenticated reconnect/download by job ID.
+- [ ] Add transport encryption and rate-limit failed pairing attempts.
+- [ ] Recover queued/in-progress LAN jobs after host application restart.
+- [ ] Validate Windows firewall rules and two-machine LAN operation.

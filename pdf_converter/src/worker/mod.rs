@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::{
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
     path::{Path, PathBuf},
     sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender, TryRecvError}, Arc},
     thread::{self, JoinHandle},
@@ -125,17 +125,25 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     pub fn spawn(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
-        Self::spawn_with_resume(job_id, mode, items, methods, settings, false)
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, false, false)
     }
 
     pub fn spawn_resuming(job_id: String, mode: AppMode, items: Vec<JobItem>,
         methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
-        Self::spawn_with_resume(job_id, mode, items, methods, settings, true)
+        Self::spawn_with_resume(job_id, mode, items, methods, settings, true, false)
+    }
+
+    /// Starts a worker for a job received by an authenticated LAN host.
+    /// This entry point is intentionally separate from client-side spawn so a
+    /// desktop client cannot silently run a LAN job on its own machine.
+    pub fn spawn_lan_host_job(job_id: String, items: Vec<JobItem>,
+        methods: Vec<ConversionMethod>, settings: AppSettings) -> Result<Self> {
+        Self::spawn_with_resume(job_id, AppMode::Lan, items, methods, settings, false, true)
     }
 
     fn spawn_with_resume(job_id: String, mode: AppMode, items: Vec<JobItem>,
-        methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool) -> Result<Self> {
-        if mode != AppMode::Standalone {
+        methods: Vec<ConversionMethod>, settings: AppSettings, resume: bool, authorized_lan_host: bool) -> Result<Self> {
+        if mode != AppMode::Standalone && !(mode == AppMode::Lan && authorized_lan_host) {
             return Err(anyhow!("LAN processing is not available in this build. Select Standalone mode to run a local conversion."));
         }
         if items.is_empty() { return Err(anyhow!("The conversion queue is empty.")); }
@@ -177,14 +185,34 @@ impl WorkerHandle {
                             }
                         }
                     });
+                const MAX_WORKER_RUNTIME: Duration = Duration::from_secs(12 * 60 * 60);
+                const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(10);
+                let started_at = Instant::now();
                 let mut cancel_sent = false;
+                let mut cancel_deadline = None;
+                let mut timeout_triggered = false;
                 let status = loop {
-                    if !cancel_sent && cancel_receiver.try_recv().is_ok() {
-                        if serde_json::to_writer(&mut child_stdin, &serde_json::json!({"type":"cancel"})).is_ok()
-                            && child_stdin.write_all(b"\n").is_ok() {
-                            let _ = child_stdin.flush();
+                    let user_cancelled = cancel_receiver.try_recv().is_ok();
+                    let runtime_expired = started_at.elapsed() >= MAX_WORKER_RUNTIME;
+                    if !cancel_sent && (user_cancelled || runtime_expired) {
+                        timeout_triggered = runtime_expired && !user_cancelled;
+                        if send_cancel_command(&mut child_stdin).is_ok() {
                             cancel_sent = true;
+                            cancel_deadline = Some(Instant::now() + CANCEL_GRACE_PERIOD);
+                        } else {
+                            // A broken control pipe means cooperative cancellation
+                            // cannot be delivered. Do not leave the child running
+                            // without a bounded shutdown path.
+                            let _ = child.kill();
+                            break child.wait().ok();
                         }
+                    }
+                    if cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        // A child may be blocked in a native OCR/PDF/Office call
+                        // and unable to observe cooperative cancellation. Bound
+                        // shutdown so the GUI cannot retain a stuck worker forever.
+                        let _ = child.kill();
+                        break child.wait().ok();
                     }
                     match child.try_wait() {
                         Ok(Some(status)) => break Some(status),
@@ -192,16 +220,23 @@ impl WorkerHandle {
                         Err(error) => {
                             let _ = event_sender.send(WorkerEvent::Error { input_name: None,
                                 method: None, message: format!("Could not monitor worker process: {error}") });
-                            break None;
+                            let _ = child.kill();
+                            break child.wait().ok();
                         }
                     }
                 };
                 drop(child_stdin);
                 if let Ok(reader) = reader { let _ = reader.join(); }
                 if !finished.load(Ordering::Acquire) {
-                    let message = match status {
-                        Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
-                        None => "Worker process monitoring stopped before completion.".to_string(),
+                    let message = if timeout_triggered {
+                        "Worker exceeded the 12-hour safety limit and did not stop within the 10-second cancellation grace period.".to_string()
+                    } else if cancel_sent {
+                        "Worker did not stop within the 10-second cancellation grace period after cancellation; the process was terminated.".to_string()
+                    } else {
+                        match status {
+                            Some(exit) => format!("Worker process exited ({exit}) before sending its Finished event."),
+                            None => "Worker process monitoring stopped before completion.".to_string(),
+                        }
                     };
                     let _ = event_sender.send(WorkerEvent::Error { input_name: None, method: None, message });
                     let _ = event_sender.send(WorkerEvent::Finished {
@@ -218,6 +253,17 @@ impl WorkerHandle {
 
     /// Requests cooperative cancellation at the worker's next safe checkpoint.
     pub fn cancel(&self) { let _ = self.cancel_sender.send(()); }
+}
+
+
+/// Sends the worker's cooperative cancellation command over its JSON-lines
+/// control channel. Kept separate so broken-pipe behaviour is testable.
+fn send_cancel_command(writer: &mut impl Write) -> io::Result<()> {
+    let mut command = serde_json::to_vec(&serde_json::json!({"type":"cancel"}))
+        .map_err(io::Error::other)?;
+    command.push(b'\n');
+    writer.write_all(&command)?;
+    writer.flush()
 }
 
 fn run_worker(
@@ -1053,6 +1099,20 @@ fn send_history_warning(sender: &mpsc::Sender<WorkerEvent>, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed control pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn cancellation_command_reports_a_broken_control_pipe() {
+        let result = send_cancel_command(&mut FailingWriter);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn worker_process_request_round_trips_through_json() {
