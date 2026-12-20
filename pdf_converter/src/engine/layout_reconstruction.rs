@@ -123,6 +123,7 @@ pub fn reconstruct_positioned_pdf_layout(
 
     let mut reconstructed = Vec::new();
     let mut column_regions = Vec::new();
+    let mut glyph_line_block_ids = page.glyph_line_block_ids.clone();
     for (column_index, mut column) in recurring.into_iter().enumerate() {
         column.sort_by(|a, b| {
             let a_bounds = a.bounds.unwrap();
@@ -148,6 +149,7 @@ pub fn reconstruct_positioned_pdf_layout(
             });
 
             if !should_join && !paragraph_lines.is_empty() {
+                record_glyph_line_mapping(&paragraph_lines, &mut glyph_line_block_ids);
                 let block = build_paragraph(
                     std::mem::take(&mut paragraph_lines),
                     use_columns.then_some(column_index),
@@ -159,6 +161,7 @@ pub fn reconstruct_positioned_pdf_layout(
         }
 
         if !paragraph_lines.is_empty() {
+            record_glyph_line_mapping(&paragraph_lines, &mut glyph_line_block_ids);
             reconstructed.push(build_paragraph(
                 paragraph_lines,
                 use_columns.then_some(column_index),
@@ -196,7 +199,19 @@ pub fn reconstruct_positioned_pdf_layout(
     }
     page.text_blocks = reconstructed;
     page.columns = column_regions;
+    page.glyph_line_block_ids = glyph_line_block_ids;
     summary
+}
+
+fn record_glyph_line_mapping(lines: &[TextBlock], mapping: &mut [u64]) {
+    let Some(paragraph_block_id) = lines.first().map(|line| line.block_id) else {
+        return;
+    };
+    for line in lines {
+        if let Some(target) = mapping.get_mut(line.reading_order as usize) {
+            *target = paragraph_block_id;
+        }
+    }
 }
 
 fn build_paragraph(lines: Vec<TextBlock>, column_index: Option<usize>) -> TextBlock {
