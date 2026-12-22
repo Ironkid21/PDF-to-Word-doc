@@ -9,7 +9,7 @@ pub fn show(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut Str
     ui.label(egui::RichText::new("Start with PDF documents or a ZIP archive. Your files remain on your computer in local mode.").color(theme::MUTED));
     ui.add_space(18.0);
 
-    egui::Frame::group(ui.style()).fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::BORDER)).rounding(egui::Rounding::same(12.0)).inner_margin(egui::Margin::same(24.0)).show(ui, |ui| {
+    egui::Frame::group(ui.style()).fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(egui::CornerRadius::same(12)).inner_margin(egui::Margin::same(24)).show(ui, |ui| {
         ui.set_min_height(112.0);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new("＋").size(30.0).color(theme::CYAN));
@@ -43,7 +43,7 @@ pub fn show(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut Str
     ui.label(egui::RichText::new("A folder or ZIP archive counts as one item. ZIP files are treated as a single submission.").small().color(theme::MUTED));
     ui.add_space(8.0);
 
-    egui::Frame::group(ui.style()).fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::BORDER)).rounding(egui::Rounding::same(8.0)).show(ui, |ui| {
+    egui::Frame::group(ui.style()).fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(egui::CornerRadius::same(8)).show(ui, |ui| {
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             let mut remove = None;
             for (index, item) in items.iter().enumerate() {

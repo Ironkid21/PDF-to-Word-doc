@@ -27,16 +27,16 @@ pub fn apply(ctx: &egui::Context) {
     visuals.selection.bg_fill = VIOLET;
     visuals.selection.stroke.color = CYAN;
     visuals.window_stroke.color = BORDER;
-    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(12.0, 10.0);
     style.spacing.button_padding = egui::vec2(16.0, 9.0);
-    style.spacing.window_margin = egui::Margin::same(18.0);
+    style.spacing.window_margin = egui::Margin::same(18);
     style.visuals.override_text_color = Some(egui::Color32::from_rgb(232, 237, 245));
     style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
     style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
