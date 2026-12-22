@@ -312,6 +312,18 @@ impl TesseractEngine {
                 .with_context(|| format!("Could not install the '{language}' OCR model into '{}'", target.display()))?;
         }
 
+        let validated = Self::from_executable(&self.executable)?;
+        let still_missing = validated.missing_languages(requested);
+        if !still_missing.is_empty() {
+            for language in &still_missing {
+                let _ = fs::remove_file(target.join(format!("{language}.traineddata")));
+            }
+            return Err(anyhow!(
+                "Tesseract could not load the downloaded model(s): {}. The incomplete files were removed so you can retry.",
+                still_missing.join(", ")
+            ));
+        }
+
         Ok(target)
     }
 
