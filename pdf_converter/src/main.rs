@@ -10,6 +10,14 @@ mod worker;
 mod conversion;
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|argument| argument == "--validate-runtime") {
+        if let Err(error) = validate_bundled_runtime() {
+            eprintln!("Bundled runtime validation failed: {error:#}");
+            std::process::exit(3);
+        }
+        return Ok(());
+    }
+
     infrastructure::logging::init();
     if std::env::args().any(|argument| argument == "--worker") {
         if let Err(error) = worker::run_worker_process() {
@@ -34,4 +42,22 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app::PdfConverterApp::new()))
         }),
     )
+}
+
+fn validate_bundled_runtime() -> anyhow::Result<()> {
+    let executable = std::env::current_exe()?;
+    let directory = executable.parent()
+        .ok_or_else(|| anyhow::anyhow!("Application executable has no parent directory"))?;
+    let pdfium_path = directory.join("pdfium.dll");
+    let tesseract_path = directory.join("tesseract").join("tesseract.exe");
+
+    let _pdfium = engine::pdf_renderer::PdfiumRenderer::from_library_path(&pdfium_path)?;
+    let tesseract = engine::ocr::TesseractEngine::from_executable(&tesseract_path)?;
+    let missing = tesseract.missing_languages(&vec!["eng".to_string()]);
+    if !missing.is_empty() {
+        anyhow::bail!("Bundled Tesseract is missing the English model: {}", missing.join(", "));
+    }
+
+    println!("Bundled PDFium and Tesseract runtimes loaded successfully.");
+    Ok(())
 }

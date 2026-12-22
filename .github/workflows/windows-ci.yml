@@ -97,6 +97,8 @@ jobs:
           Copy-Item 'pdf_converter/target/release/PdfConverter.exe' $packageDir
           Copy-Item 'pdf_converter/README.md' $packageDir
           Copy-Item 'pdf_converter/LICENSE' $packageDir
+          & (Join-Path $packageDir 'PdfConverter.exe') --validate-runtime
+          if ($LASTEXITCODE -ne 0) { throw "Bundled PDFium/Tesseract runtime validation failed with exit code $LASTEXITCODE." }
           @'
           PDF to Word - Windows x64 build
 
