@@ -119,7 +119,7 @@ pub fn show(
             let requested = languages.split(',')
                 .map(str::trim)
                 .filter(|language| !language.is_empty())
-                .map(|language| language.replace('-', "_"))
+                 .map(|language| language.replace('-', "_").to_ascii_lowercase())
                 .collect::<Vec<_>>();
             if let Some(engine) = tesseract {
                 let missing = engine.missing_languages(&requested);

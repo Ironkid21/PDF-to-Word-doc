@@ -706,7 +706,7 @@ impl PdfConverterApp {
             .split(',')
             .map(str::trim)
             .filter(|language| !language.is_empty())
-            .map(|language| language.replace('-', "_"))
+             .map(|language| language.replace('-', "_").to_ascii_lowercase())
             .filter(|language| language.len() <= 16 && language.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
             .collect::<Vec<_>>();
 
