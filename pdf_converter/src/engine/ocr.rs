@@ -441,7 +441,7 @@ fn user_tessdata_directory() -> Option<PathBuf> {
 fn directory_has_traineddata(directory: &Path) -> bool {
     fs::read_dir(directory).ok().is_some_and(|entries| {
         entries.flatten().any(|entry| {
-            entry.path().extension().is_some_and(|extension| extension == "traineddata")
+            entry.path().extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("traineddata"))
         })
     })
 }
