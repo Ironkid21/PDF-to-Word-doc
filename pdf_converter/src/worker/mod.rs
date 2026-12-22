@@ -4,10 +4,7 @@
 //! references are persisted to SQLite; file contents and passwords are not.
 
 use crate::{
-    conversion::{
-        legacy_doc_exporter::LegacyDocExporter,
-        output_pipeline::{generate_legacy_word_document, suggested_legacy_doc_path},
-    },
+    conversion::output_pipeline::{generate_word_document, suggested_word_path},
     core::models::{AppMode, ConversionMethod, JobItem},
     engine::{
         layout_pipeline::PageLayoutStore,
@@ -440,21 +437,6 @@ fn run_worker(
             return;
         }
     };
-    let exporter = match resolve_legacy_exporter(&settings) {
-        Ok(exporter) => exporter,
-        Err(error) => {
-            let message = format!("Legacy Word export is unavailable: {error:#}");
-            send_global_error(&sender, &mut history, &job_id, &message);
-            finish_history(&sender, &mut history, &job_id, 0, items.len().saturating_mul(methods.len()));
-            let _ = sender.send(WorkerEvent::Finished {
-                outputs_created: 0,
-                failed_operations: items.len().saturating_mul(methods.len()),
-                cancelled: false,
-            });
-            return;
-        }
-    };
-
     if let Err(error) = std::fs::create_dir_all(&settings.output_directory) {
         let message = format!(
             "Could not create output folder '{}': {error}",
@@ -784,7 +766,7 @@ fn run_worker(
                     *method,
                 );
 
-                match generate_legacy_word_document(&store, *method, &exporter, &output_path) {
+                match generate_word_document(&store, *method, &output_path) {
                     Ok(report) => {
                         conversion_result = Some(Ok(report));
                         break;
@@ -817,7 +799,7 @@ fn run_worker(
             match conversion_result.expect("conversion loop always records a result") {
                 Ok(report) => {
                     outputs_created += 1;
-                    let final_path = report.legacy_doc_report.output_path;
+                    let final_path = report.output_path;
                     if let Some(store) = history.as_mut() {
                         if let Err(error) = store.record_completed_method_output(
                             &job_id, one_based_file_index, &item.display_name, *method, &final_path,
@@ -915,15 +897,6 @@ fn run_worker(
         failed_operations,
         cancelled,
     });
-}
-
-fn resolve_legacy_exporter(settings: &AppSettings) -> Result<LegacyDocExporter> {
-    if let Some(path) = settings.libreoffice_executable_path.as_deref() {
-        return LegacyDocExporter::from_executable(path);
-    }
-
-    LegacyDocExporter::discover()?
-        .ok_or_else(|| anyhow!("LibreOffice was not found. Select an existing soffice executable in Settings."))
 }
 
 fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<String>) {
@@ -1032,7 +1005,7 @@ fn unique_output_path(
     input_display_name: &str,
     method: ConversionMethod,
 ) -> PathBuf {
-    let suggested = suggested_legacy_doc_path(output_directory, input_display_name, method);
+    let suggested = suggested_word_path(output_directory, input_display_name, method);
     if !suggested.exists() {
         return suggested;
     }
@@ -1042,7 +1015,7 @@ fn unique_output_path(
         .and_then(|value| value.to_str())
         .unwrap_or("converted-document");
     for suffix in 2..10_000u32 {
-        let candidate = output_directory.join(format!("{stem}_{suffix}.doc"));
+        let candidate = output_directory.join(format!("{stem}_{suffix}.docx"));
         if !candidate.exists() {
             return candidate;
         }
