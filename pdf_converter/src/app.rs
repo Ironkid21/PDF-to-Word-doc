@@ -828,8 +828,11 @@ impl PdfConverterApp {
             Ok((directory, languages)) => {
                 self.settings.ocr_languages = languages.clone();
                 self.settings_languages = languages.join(", ");
-                let engine_result = if let Some(path) = self.settings.tesseract_executable_path.as_deref() {
-                    TesseractEngine::from_executable(path)
+                let executable = self.tesseract_engine.as_ref()
+                    .map(|engine| engine.executable().to_path_buf())
+                    .or_else(|| self.settings.tesseract_executable_path.clone());
+                let engine_result = if let Some(path) = executable {
+                    TesseractEngine::from_executable(&path)
                 } else {
                     TesseractEngine::discover()
                         .and_then(|engine| engine.ok_or_else(|| anyhow::anyhow!("Tesseract was not found after model download.")))

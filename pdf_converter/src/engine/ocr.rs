@@ -1,8 +1,8 @@
 //! Offline OCR adapter for a portable or already-installed Tesseract executable.
 //!
 //! The Windows release package includes Tesseract and the English traineddata.
-//! Additional language models remain local user-supplied resources; this module
-//! never downloads or installs language packs.
+//! Additional models can be downloaded only through the explicit Settings
+//! permission action; normal discovery and conversion remain offline.
 
 use anyhow::{anyhow, Context, Result};
 use std::{
@@ -80,7 +80,7 @@ pub enum OcrError {
 impl TesseractEngine {
     /// Finds the portable runtime beside the application first, then machine installs.
     ///
-    /// TESSERACT_EXE remains an explicit override; no executable or model is downloaded.
+    /// TESSERACT_EXE remains an explicit override. Discovery itself never downloads models.
     pub fn discover() -> Result<Option<Self>> {
         let mut candidates = Vec::<PathBuf>::new();
 
