@@ -741,3 +741,29 @@ mod tests {
         assert!(languages.contains("osd"));
     }
 }
+
+#[cfg(test)]
+mod language_download_tests {
+    use super::*;
+
+    #[test]
+    fn language_model_download_rejects_path_traversal_codes_before_network_access() {
+        let engine = TesseractEngine {
+            executable: PathBuf::from("tesseract.exe"),
+            version: "test".to_string(),
+            available_languages: BTreeSet::new(),
+            tessdata_directory: None,
+        };
+        let error = engine.download_language_models(&["../eng".to_string()]).unwrap_err();
+        assert!(error.to_string().contains("Invalid Tesseract language code"));
+    }
+
+    #[test]
+    fn tesseract_language_codes_accept_multilingual_underscore_codes() {
+        assert!(is_valid_language_code("eng"));
+        assert!(is_valid_language_code("chi_sim"));
+        assert!(is_valid_language_code("srp_latn"));
+        assert!(!is_valid_language_code("../eng"));
+        assert!(!is_valid_language_code("chi/sim"));
+    }
+}
