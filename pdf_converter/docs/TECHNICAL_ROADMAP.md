@@ -47,7 +47,7 @@
 
 ## Worker process integration
 
-- [x] Emit page-by-page extraction and OCR activity progress events so long-running PDFs do not appear idle during pre-export work.
+- [x] Emit page-by-page PDF extraction, OCR and DOCX-writing progress events so long-running conversions do not appear idle.
 - [x] Bundle a pinned PDFium runtime and Tesseract 5.5.3 with English traineddata in the Windows CI package.
 - [x] Add explicit user-consent flow for obtaining additional OCR language models; downloads are opt-in, pinned to a fixed tessdata_fast revision and installed per-user.
 
