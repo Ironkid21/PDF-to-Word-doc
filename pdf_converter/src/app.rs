@@ -521,11 +521,12 @@ impl PdfConverterApp {
                     total_units,
                     message,
                 } => {
-                    self.worker_progress = if total_units == 0 {
+                    let completed_progress = if total_units == 0 {
                         0.0
                     } else {
                         (completed_units as f32 / total_units as f32).clamp(0.0, 1.0)
                     };
+                    self.worker_progress = self.worker_progress.max(completed_progress);
                     self.status = message;
                 }
                 WorkerEvent::ActivityProgress { progress, message } => {
