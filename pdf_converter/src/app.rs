@@ -70,7 +70,7 @@ pub struct PdfConverterApp {
 
 impl PdfConverterApp {
     pub fn new() -> Self {
-        let (settings, mut settings_status) = match AppSettings::load() {
+        let (mut settings, mut settings_status) = match AppSettings::load() {
             Ok(settings) => (settings, "Settings loaded.".to_string()),
             Err(error) => (
                 AppSettings::default(),
@@ -78,8 +78,13 @@ impl PdfConverterApp {
             ),
         };
 
+        let bundled_pdfium = std::env::current_exe().ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
+            .filter(|path| path.is_file());
+        let configured_pdfium = settings.pdfium_library_path.clone().or(bundled_pdfium);
+        if settings.pdfium_library_path.is_none() { settings.pdfium_library_path = configured_pdfium.clone(); }
         let mut pdfium_renderer = None;
-        if let Some(path) = settings.pdfium_library_path.as_deref() {
+        if let Some(path) = configured_pdfium.as_deref() {
             match PdfiumRenderer::from_library_path(path) {
                 Ok(renderer) => {
                     pdfium_renderer = Some(renderer);
@@ -106,10 +111,8 @@ impl PdfConverterApp {
             }
         }
 
-        let settings_pdfium_path = settings.pdfium_library_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+        let settings_pdfium_path = configured_pdfium.as_ref()
+            .map(|path| path.display().to_string()).unwrap_or_default();
         let settings_tesseract_path = tesseract_engine
             .as_ref()
             .map(|engine| engine.executable().display().to_string())
@@ -518,6 +521,10 @@ impl PdfConverterApp {
                     } else {
                         (completed_units as f32 / total_units as f32).clamp(0.0, 1.0)
                     };
+                    self.status = message;
+                }
+                WorkerEvent::ActivityProgress { progress, message } => {
+                    self.worker_progress = self.worker_progress.max(progress.clamp(0.0, 1.0));
                     self.status = message;
                 }
                 WorkerEvent::OutputCreated {

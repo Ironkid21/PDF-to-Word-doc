@@ -1,9 +1,8 @@
 //! Optional PDFium rasterization backend.
 //!
-//! pdfium-render does not bundle the native Pdfium library. The application
-//! therefore requires a user-selected, compatible pdfium.dll (or an existing
-//! PDFium DLL path supplied by the user). This module never downloads or
-//! installs native libraries.
+//! pdfium-render does not bundle the native library. The portable Windows
+//! package places a compatible pdfium.dll beside the executable; a configured
+//! user-supplied DLL remains supported.
 //!
 //! The renderer opens a PDF once, rasterizes one page at a time to a temporary
 //! PNG, invokes the supplied callback while that page image exists, and then

@@ -40,6 +40,7 @@ pub enum WorkerEvent {
         total_units: usize,
         message: String,
     },
+    ActivityProgress { progress: f32, message: String },
     OutputCreated {
         input_name: String,
         method: ConversionMethod,
@@ -549,7 +550,13 @@ fn run_worker(
 
         let failures_before_file = failed_operations;
 
-        let store = match PageLayoutStore::from_pdf(&item.path) {
+        send_status_progress(&sender, completed_units, total_units,
+            format!("Inspecting PDF and extracting page data: {}", item.display_name));
+        let store = match PageLayoutStore::from_pdf_with_progress(&item.path, |page, total| {
+            send_activity_progress(&sender,
+                (completed_units as f32 + 0.15 * page as f32 / total.max(1) as f32) / total_units as f32,
+                format!("Extracting page {page} of {total}: {}", item.display_name));
+        }) {
             Ok(store) => store,
             Err(error) => {
                 failed_operations += methods.len();
@@ -651,13 +658,12 @@ fn run_worker(
                 format!("Running OCR on candidate pages in {}", item.display_name),
             );
 
-            match store.run_ocr(
-                renderer,
-                tesseract,
-                &item.path,
-                None,
-                &settings.ocr_languages,
+            match store.run_ocr_with_progress(
+                renderer, tesseract, &item.path, None, &settings.ocr_languages,
                 PdfRenderOptions::default(),
+                |page, total| send_activity_progress(&sender,
+                    (completed_units as f32 + 0.15 + 0.25 * page as f32 / total.max(1) as f32) / total_units as f32,
+                    format!("OCR page {page} of {total}: {}", item.display_name)),
             ) {
                 Ok(summary) => {
                     if summary.ocr_failed_page_count > 0 {
@@ -900,9 +906,11 @@ fn run_worker(
 }
 
 fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<String>) {
-    let Some(path) = settings.pdfium_library_path.as_deref() else {
-        return (None, None);
-    };
+    let bundled = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
+        .filter(|path| path.is_file());
+    let configured = settings.pdfium_library_path.as_deref().or(bundled.as_deref());
+    let Some(path) = configured else { return (None, None); };
 
     match PdfiumRenderer::from_library_path(path) {
         Ok(renderer) => (Some(renderer), None),
@@ -971,6 +979,10 @@ fn send_status_progress(
         total_units,
         message,
     });
+}
+
+fn send_activity_progress(sender: &mpsc::Sender<WorkerEvent>, progress: f32, message: String) {
+    let _ = sender.send(WorkerEvent::ActivityProgress { progress: progress.clamp(0.0, 1.0), message });
 }
 
 /// Creates the job-specific folder for one selected conversion method.
