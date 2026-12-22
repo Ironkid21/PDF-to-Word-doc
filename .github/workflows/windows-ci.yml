@@ -62,12 +62,16 @@ jobs:
           $licenseDir = Join-Path $packageDir 'THIRD-PARTY-LICENSES'
           New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tesseract/5.5.3/LICENSE' -OutFile (Join-Path $licenseDir 'Tesseract-LICENSE.txt')
-          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/bblanchon/pdfium-binaries/master/LICENSE' -OutFile (Join-Path $licenseDir 'PDFium-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/bblanchon/pdfium-binaries/master/LICENSE' -OutFile (Join-Path $licenseDir 'PDFium-Binary-Distribution-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/chromium/pdfium/main/LICENSE' -OutFile (Join-Path $licenseDir 'PDFium-Upstream-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/DanBloomberg/leptonica/4af068b56a9674da915debea4ed7e1b9885b17e8/leptonica-license.txt' -OutFile (Join-Path $licenseDir 'Leptonica-LICENSE.txt')
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata/main/LICENSE' -OutFile (Join-Path $licenseDir 'Tesseract-English-Model-LICENSE.txt')
           @'
-          PDFium binary distribution: https://github.com/bblanchon/pdfium-binaries (PDFium build 8179)
-          Tesseract OCR: https://github.com/tesseract-ocr/tesseract (version 5.5.3)
-          English traineddata: https://github.com/tesseract-ocr/tessdata
+          PDFium source: https://pdfium.googlesource.com/pdfium/ (BSD-style upstream license; see PDFium-Upstream-LICENSE.txt).
+          PDFium binary distribution: https://github.com/bblanchon/pdfium-binaries (build 8179; see its included distribution license).
+          Tesseract OCR: https://github.com/tesseract-ocr/tesseract (version 5.5.3; Apache-2.0).
+          English traineddata: https://github.com/tesseract-ocr/tessdata (Apache-2.0).
+          Leptonica: https://github.com/DanBloomberg/leptonica (BSD-2-Clause).
           The Tesseract installer may include additional third-party runtime libraries; consult the corresponding upstream license files included in the Tesseract installation folder.
           '@ | Set-Content -Path (Join-Path $licenseDir 'THIRD-PARTY-NOTICES.txt') -Encoding UTF8
           Get-ChildItem -Path $tesseractDir -Recurse -File | Where-Object { $_.Name -match 'LICENSE|COPYING|NOTICE' } | ForEach-Object {
