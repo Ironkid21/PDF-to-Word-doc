@@ -19,7 +19,7 @@ pub fn show(
     );
     ui.add_space(10.0);
     ui.label(format!(
-        "{} PDF file(s) · {} conversion method(s) selected · FIFO execution",
+        "{} PDF file(s) · {} conversion method(s) selected · FIFO execution · editable .DOCX output",
         items.len(),
         methods.len()
     ));

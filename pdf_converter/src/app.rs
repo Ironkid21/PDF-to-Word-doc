@@ -165,8 +165,8 @@ impl PdfConverterApp {
             };
 
         Self {
-            stage: Stage::Welcome,
-            mode: None,
+            stage: Stage::Files,
+            mode: Some(AppMode::Standalone),
             lan_role: gui::lan_setup::LanRole::Client,
             lan_host_address: String::new(),
             lan_pairing_code: Zeroizing::new(String::new()),
@@ -660,7 +660,8 @@ impl PdfConverterApp {
         self.worker_failure_count = 0;
         self.mode = None;
         self.status = "Ready for a new run.".into();
-        self.stage = Stage::Welcome;
+        self.stage = Stage::Files;
+        self.mode = Some(AppMode::Standalone);
     }
 
     fn save_settings(&mut self) {
@@ -1071,8 +1072,10 @@ impl eframe::App for PdfConverterApp {
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("PDF CONVERTER");
+                ui.heading(egui::RichText::new("PDF / WORD").size(19.0).strong().color(gui::theme::CYAN));
+                ui.label(egui::RichText::new("DOCUMENT WORKSPACE").small().color(gui::theme::MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("LAN MODE").clicked() { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
                     if ui.button("Job History").clicked() {
                         self.history_open = true;
                         self.refresh_job_history();
