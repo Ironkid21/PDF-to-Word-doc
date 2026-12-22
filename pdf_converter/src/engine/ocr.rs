@@ -23,6 +23,7 @@ pub struct TesseractEngine {
     executable: PathBuf,
     version: String,
     available_languages: BTreeSet<String>,
+    tessdata_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +114,12 @@ impl TesseractEngine {
             );
         }
 
-        // Command::new resolves this name through PATH on Windows.
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                candidates.push(directory.join("tesseract").join("tesseract.exe"));
+                candidates.push(directory.join("ocr").join("tesseract.exe"));
+            }
+        }
         candidates.push(PathBuf::from("tesseract"));
 
         let mut visited = HashSet::new();
@@ -165,8 +171,15 @@ impl TesseractEngine {
         let version = combined.lines().next().unwrap_or("Tesseract (version unknown)")
             .trim().to_string();
 
-        let languages_output = Command::new(&executable)
-            .arg("--list-langs")
+        let tessdata_directory = executable.parent()
+            .map(|parent| parent.join("tessdata"))
+            .filter(|directory| directory.is_dir());
+        let mut language_command = Command::new(&executable);
+        language_command.arg("--list-langs");
+        if let Some(directory) = tessdata_directory.as_ref() {
+            language_command.arg("--tessdata-dir").arg(directory);
+        }
+        let languages_output = language_command
             .output()
             .with_context(|| {
                 format!("Could not list languages from Tesseract at {}", executable.display())
@@ -188,6 +201,7 @@ impl TesseractEngine {
             executable,
             version,
             available_languages,
+            tessdata_directory,
         }))
     }
 
@@ -246,9 +260,12 @@ impl TesseractEngine {
         let stdout_capture = stdout_file.try_clone()?;
         let stderr_capture = stderr_file.try_clone()?;
 
-        let mut child = Command::new(&self.executable)
-            .arg(image_path)
-            .arg("-")
+        let mut command = Command::new(&self.executable);
+        command.arg(image_path).arg("-");
+        if let Some(directory) = self.tessdata_directory.as_ref() {
+            command.arg("--tessdata-dir").arg(directory);
+        }
+        let mut child = command
             .arg("-l")
             .arg(&language_argument)
             .arg("--oem")

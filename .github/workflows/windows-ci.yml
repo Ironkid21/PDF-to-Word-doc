@@ -39,35 +39,24 @@ jobs:
           $runtimeRoot = Join-Path $env:RUNNER_TEMP 'pdf-to-word-runtime'
           $tesseractDir = Join-Path $runtimeRoot 'tesseract'
           New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
-
-          # Pin the official Tesseract Windows installer and verify its published SHA-256.
-          $tesseractInstaller = Join-Path $runtimeRoot 'tesseract-setup.exe'
-          Invoke-WebRequest -Uri 'https://github.com/tesseract-ocr/tesseract/releases/download/5.5.3/tesseract-ocr-w64-setup-5.5.3.20260724.exe' -OutFile $tesseractInstaller
-          $tesseractHash = (Get-FileHash -Algorithm SHA256 $tesseractInstaller).Hash
-          if ($tesseractHash -ne 'BEE9E3434BD94FD65387D9BE28CD467A41F61B1275383B55B0F59A1331270AE4') {
-            throw "Tesseract installer SHA-256 mismatch: $tesseractHash"
-          }
-          $install = Start-Process -FilePath $tesseractInstaller -ArgumentList @('/S', "/D=$tesseractDir") -Wait -PassThru
-          if ($install.ExitCode -ne 0 -or -not (Test-Path (Join-Path $tesseractDir 'tesseract.exe'))) {
-            throw "Portable Tesseract staging failed (exit code $($install.ExitCode))."
-          }
-          if (-not (Test-Path (Join-Path $tesseractDir 'tessdata/eng.traineddata'))) {
-            throw 'The Tesseract package did not include the required English OCR model.'
-          }
-
-          # Match pdfium-render's pdfium_8179 bindings to the pinned PDFium build.
-          $pdfiumArchive = Join-Path $runtimeRoot 'pdfium-win-x64.tgz'
-          $pdfiumExtract = Join-Path $runtimeRoot 'pdfium'
-          Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz' -OutFile $pdfiumArchive
-          New-Item -ItemType Directory -Path $pdfiumExtract -Force | Out-Null
-          tar -xzf $pdfiumArchive -C $pdfiumExtract
-          $pdfiumDll = Get-ChildItem -Path $pdfiumExtract -Filter 'pdfium.dll' -Recurse | Select-Object -First 1
-          if ($null -eq $pdfiumDll) { throw 'The pinned PDFium archive did not contain pdfium.dll.' }
-
+          $installer = Join-Path $runtimeRoot 'tesseract-setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/tesseract-ocr/tesseract/releases/download/5.5.3/tesseract-ocr-w64-setup-5.5.3.20260724.exe' -OutFile $installer
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash
+          if ($hash -ne 'BEE9E3434BD94FD65387D9BE28CD467A41F61B1275383B55B0F59A1331270AE4') { throw "Tesseract installer SHA-256 mismatch: $hash" }
+          $install = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$tesseractDir") -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or -not (Test-Path (Join-Path $tesseractDir 'tesseract.exe'))) { throw "Tesseract staging failed (exit code $($install.ExitCode))." }
+          if (-not (Test-Path (Join-Path $tesseractDir 'tessdata/eng.traineddata'))) { throw 'English OCR traineddata is missing from the Tesseract package.' }
+          $archive = Join-Path $runtimeRoot 'pdfium-win-x64.tgz'
+          $extract = Join-Path $runtimeRoot 'pdfium'
+          Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz' -OutFile $archive
+          New-Item -ItemType Directory -Path $extract -Force | Out-Null
+          tar -xzf $archive -C $extract
+          $dll = Get-ChildItem -Path $extract -Filter 'pdfium.dll' -Recurse | Select-Object -First 1
+          if ($null -eq $dll) { throw 'Pinned PDFium archive did not contain pdfium.dll.' }
           $packageDir = Join-Path $env:RUNNER_TEMP 'PDF-to-Word-Windows-x64'
           New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
           Copy-Item $tesseractDir (Join-Path $packageDir 'tesseract') -Recurse
-          Copy-Item $pdfiumDll.FullName (Join-Path $packageDir 'pdfium.dll')
+          Copy-Item $dll.FullName (Join-Path $packageDir 'pdfium.dll')
 
       - name: Package Windows x64 application
         shell: pwsh
@@ -84,10 +73,10 @@ jobs:
 
           Bundled offline components:
           - PDFium 8179 (pdfium.dll) for page rendering and OCR input.
-          - Tesseract 5.5.3 and the English (eng) OCR model.
+          - Tesseract 5.5.3 with the English (eng) OCR model.
           - No office suite is required for native .docx generation.
 
-          Additional OCR language models are not bundled in this package.
+          Additional OCR language models are not bundled.
           Native binary .doc export is not yet implemented. Do not rename .docx files to .doc.
           See README.md for setup details and current limitations.
           '@ | Set-Content -Path (Join-Path $packageDir 'PACKAGE-README.txt') -Encoding UTF8
