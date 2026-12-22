@@ -10,7 +10,6 @@ use std::path::PathBuf;
 pub enum SettingsAction {
     ValidatePdfium(PathBuf),
     ValidateTesseract(Option<PathBuf>),
-    ValidateLibreOffice(Option<PathBuf>),
     Save,
 }
 

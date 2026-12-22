@@ -115,33 +115,9 @@ impl PdfConverterApp {
             .map(|engine| engine.executable().display().to_string())
             .or_else(|| settings.tesseract_executable_path.as_ref().map(|path| path.display().to_string()))
             .unwrap_or_default();
-        let mut legacy_doc_exporter = None;
-        if let Some(path) = settings.libreoffice_executable_path.as_deref() {
-            match LegacyDocExporter::from_executable(path) {
-                Ok(exporter) => legacy_doc_exporter = Some(exporter),
-                Err(error) => {
-                    settings_status = format!("Saved LibreOffice executable could not be loaded: {error:#}");
-                }
-            }
-        }
-        if legacy_doc_exporter.is_none() {
-            match LegacyDocExporter::discover() {
-                Ok(Some(exporter)) => {
-                    settings_status = format!("Existing {} detected.", exporter.version());
-                    legacy_doc_exporter = Some(exporter);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    settings_status = format!("LibreOffice discovery failed: {error:#}");
-                }
-            }
-        }
-
-        let settings_libreoffice_path = legacy_doc_exporter
-            .as_ref()
-            .map(|exporter| exporter.executable().display().to_string())
-            .or_else(|| settings.libreoffice_executable_path.as_ref().map(|path| path.display().to_string()))
-            .unwrap_or_default();
+        // DOCX export is native. Do not probe for or require an office suite.
+        let legacy_doc_exporter = None;
+        let settings_libreoffice_path = String::new();
         let settings_output_directory = settings.output_directory.display().to_string();
         let settings_languages = settings.ocr_languages.join(", ");
 
@@ -452,7 +428,7 @@ impl PdfConverterApp {
         worker_settings.output_directory = PathBuf::from(self.settings_output_directory.trim());
         worker_settings.pdfium_library_path = non_empty_path(&self.settings_pdfium_path);
         worker_settings.tesseract_executable_path = non_empty_path(&self.settings_tesseract_path);
-        worker_settings.libreoffice_executable_path = non_empty_path(&self.settings_libreoffice_path);
+        worker_settings.libreoffice_executable_path = None;
         worker_settings.ocr_languages = parse_language_codes(&self.settings_languages);
 
         if self.mode == Some(AppMode::Lan) && self.lan_role == gui::lan_setup::LanRole::Client {
@@ -722,21 +698,10 @@ impl PdfConverterApp {
                 Some(PathBuf::from(self.settings_pdfium_path.trim()));
         }
 
-        if self.settings_libreoffice_path.trim().is_empty() {
-            self.settings.libreoffice_executable_path = None;
-            self.legacy_doc_exporter = None;
-        } else {
-            let selected_path = PathBuf::from(self.settings_libreoffice_path.trim());
-            let validated = match LegacyDocExporter::from_executable(&selected_path) {
-                Ok(exporter) => exporter,
-                Err(error) => {
-                    self.settings_status = format!("LibreOffice validation failed: {error:#}");
-                    return;
-                }
-            };
-            self.settings.libreoffice_executable_path = Some(selected_path);
-            self.legacy_doc_exporter = Some(validated);
-        }
+        // The legacy LibreOffice setting is retained only for backward-compatible
+        // settings deserialization. It is deliberately ignored by native DOCX export.
+        self.settings.libreoffice_executable_path = None;
+        self.legacy_doc_exporter = None;
 
         match self.settings.save() {
             Ok(path) => {
@@ -788,35 +753,6 @@ impl PdfConverterApp {
                     Err(error) => {
                         self.tesseract_engine = None;
                         self.settings_status = format!("Tesseract validation failed: {error:#}");
-                    }
-                }
-            }
-            SettingsAction::ValidateLibreOffice(path) => {
-                let result = if let Some(path) = path {
-                    LegacyDocExporter::from_executable(&path)
-                } else {
-                    LegacyDocExporter::discover()
-                        .and_then(|exporter| exporter.ok_or_else(|| {
-                            anyhow::anyhow!("LibreOffice was not found in the standard Windows locations or PATH.")
-                        }))
-                };
-
-                match result {
-                    Ok(exporter) => {
-                        self.settings_libreoffice_path =
-                            exporter.executable().display().to_string();
-                        self.settings.libreoffice_executable_path =
-                            Some(exporter.executable().to_path_buf());
-                        self.settings_status = format!(
-                            "{} validated. Genuine legacy Word .doc export is available.",
-                            exporter.version()
-                        );
-                        self.legacy_doc_exporter = Some(exporter);
-                        self.save_settings();
-                    }
-                    Err(error) => {
-                        self.settings_status =
-                            format!("LibreOffice validation failed: {error:#}");
                     }
                 }
             }
