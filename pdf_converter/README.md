@@ -24,13 +24,13 @@ Implemented foundation and engine components:
 - Shared page-oriented document-layout model for text spans/styles, provenance, geometry, image inventory, tables, columns, reading-order fields and OCR bounds.
 - Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
 - Resilient page-level OCR/render failure handling, including a visible placeholder and continuation with later pages.
-- Settings window for selecting existing PDFium, Tesseract and LibreOffice executables, viewing detected OCR language packs, setting fallback OCR language codes and changing the output directory. Settings store local paths/preferences, not passwords.
+- Settings window for selecting existing PDFium and Tesseract executables, viewing detected OCR language packs, setting fallback OCR language codes and changing the output directory. Word DOCX export does not require an office suite.
 - Streaming OOXML/DOCX generators write the package ZIP and main document XML directly to a temporary file rather than building a document-wide DOCX object tree. Unique embedded JPEG payloads are staged in a temporary disk-backed spool and copied into the ZIP as streams, avoiding retention of all document image bytes in RAM.
   - Color_Table: one-column Word table with one row per detected sentence; sentence segmentation is performed page by page and retains styled text spans available in the layout model.
   - Color_Source: editable page-based Word document with page dimensions and rotation where available, paragraphs, supported text-run formatting, modelled tables and supported embedded JPEG images. Simple axis-aligned image `Do`/`cm` placements are mapped to page-relative Word anchors, including repeated invocations of the same XObject. Repeated instances reuse one embedded JPEG media part; unsupported transforms retain an inline fallback. Page models are loaded one at a time.
 - DOCX package validation checks for required OOXML package entries. Output is moved into place only after the ZIP package has been finished; existing output files are not overwritten.
-- Legacy Word export module validates an existing LibreOffice executable and converts an intermediate DOCX through LibreOffice's Word 97–2003 Writer filter. It checks the resulting OLE Compound File header and refuses to rename DOCX data as .doc.
-- Unified output API accepts the selected Color_Table or Color_Source method, creates a temporary intermediate DOCX, exports the final .doc and cleans the intermediate workspace. It also suggests sanitized Windows-safe output filenames.
+- The worker writes final editable `.docx` files directly through the in-process streaming OOXML writer for both Color_Table and Color_Source. It does not launch or require Microsoft Word, LibreOffice or another office application.
+- The former LibreOffice-backed `.doc` exporter is not used by the conversion pipeline. Genuine offline binary `.doc` generation remains an open engineering requirement; no `.doc` extension is used for DOCX data.
 - A supervised worker process now runs conversion separately from the GUI, streams JSON Lines progress/output/error events, supports cooperative cancellation, enforces a 12-hour runtime limit and terminates an unresponsive child after a 10-second cancellation grace period.
 - LAN mode provides Host and Client roles. Hosts advertise through UDP discovery on port 39210 and accept authenticated PDF submissions on TCP port 39211. Clients can discover hosts, enter a pairing code, select conversion methods and submit PDFs; the host processes jobs sequentially through its worker.
 - LAN input and output files are streamed in 64 KiB chunks and SHA-256 verified. Converted outputs are retained on the host under local application data before transfer. Results are sent over the original connection when available; clients can reconnect with the job ID and retrieve retained results after a dropped connection.
@@ -40,9 +40,7 @@ Implemented foundation and engine components:
 
 ## Important output distinction
 
-The Word generators create editable intermediate **.docx** files. A separate legacy exporter can turn those into genuine binary Word 97–2003 **.doc** files when a compatible LibreOffice installation already exists on the computer and has been selected or detected in Settings. LibreOffice is never downloaded or installed by the application.
-
-The .doc validation currently verifies the OLE Compound File header and minimum header size. This is a format-signature check, not a full parser of every Word binary stream, and a real-world Word/LibreOffice round-trip test is still required.
+Both selected conversion methods currently generate final editable **.docx** files directly and fully offline. LibreOffice and Microsoft Word are not required. Genuine binary Word 97–2003 **.doc** output is not yet available. It must be implemented and validated as a real Compound File Binary document with valid Word streams and round-trip fixtures; the application must never disguise DOCX or RTF bytes by changing the file extension.
 
 ## Remaining limitations and acceptance work
 
@@ -55,7 +53,7 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 - Rotated, sheared, mirrored or otherwise unsupported image transforms and non-JPEG image decoding are not implemented; unsupported placements use conservative fallback paths where possible.
 - The UI flow for installing missing OCR language packs is not implemented. No resources are downloaded or installed automatically.
 - ZIP resume rebuilds extracted members from the original archive and verifies member order, names and SHA-256 before restoring checkpoints. Worker process recovery allows up to two automatic restarts; interrupted LAN-host jobs can be resumed from Job History.
-- The worker and DOC exporter still need real acceptance testing on Windows using installed PDFium, Tesseract and LibreOffice with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Office rendering or Word round trips. Visual alignment still requires opening representative output in Microsoft Word or LibreOffice.
+- The worker still needs real acceptance testing on Windows using PDFium and Tesseract with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Word rendering or round trips. Visual alignment requires opening representative DOCX output in a compatible Word viewer.
 
 ## Prerequisites
 
@@ -64,9 +62,8 @@ The .doc validation currently verifies the OLE Compound File header and minimum 
 - Visual Studio Build Tools with the C++ workload (required by some native dependencies)
 - An existing compatible 64-bit PDFium DLL for PDF page rendering (select it in Settings; no DLL is bundled)
 - An existing Tesseract installation with the required language data for OCR (select/detect it in Settings)
-- An existing LibreOffice installation for legacy .doc export (select/detect soffice.exe or soffice.com in Settings)
 
-The application does not install or download PDFium, Tesseract, OCR language packs or LibreOffice automatically.
+The application does not install or download PDFium, Tesseract or OCR language packs automatically. Word DOCX generation is built in.
 
 ## Build
 
