@@ -121,21 +121,25 @@ pub fn show(
                 .filter(|language| !language.is_empty())
                 .map(|language| language.replace('-', "_"))
                 .collect::<Vec<_>>();
-            let missing = tesseract.map(|engine| engine.missing_languages(&requested)).unwrap_or_default();
-            if !missing.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), format!("Missing OCR models: {}", missing.join(", ")));
-                if language_download_in_progress {
-                    ui.label("Downloading selected OCR models…");
-                } else if ui.button("Download missing language models").clicked() {
-                    action = Some(SettingsAction::DownloadLanguagePacks(requested));
-                    ui.label("This click authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+            if let Some(engine) = tesseract {
+                let missing = engine.missing_languages(&requested);
+                if !missing.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(235, 180, 90), format!("Missing OCR models: {}", missing.join(", ")));
+                    if language_download_in_progress {
+                        ui.label("Downloading selected OCR models…");
+                    } else if ui.button("Download missing language models").clicked() {
+                        action = Some(SettingsAction::DownloadLanguagePacks(requested));
+                        ui.label("This click authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+                    } else {
+                        ui.label("Clicking the button authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+                    }
                 } else {
-                    ui.label("Clicking the button authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+                    ui.label("All selected OCR language models are installed.");
                 }
             } else if language_download_in_progress {
                 ui.label("Downloading OCR language models…");
             } else {
-                ui.label("All selected OCR language models are installed.");
+                ui.label("Detect a Tesseract runtime before downloading language models.");
             }
 
             ui.add_space(14.0);
