@@ -50,6 +50,7 @@ pub struct PdfConverterApp {
     settings_libreoffice_path: String,
     settings_output_directory: String,
     settings_languages: String,
+    language_download_receiver: Option<Receiver<Result<(PathBuf, Vec<String>), String>>>,
     pdfium_renderer: Option<PdfiumRenderer>,
     tesseract_engine: Option<TesseractEngine>,
     legacy_doc_exporter: Option<LegacyDocExporter>,
@@ -214,6 +215,7 @@ impl PdfConverterApp {
             settings_libreoffice_path,
             settings_output_directory,
             settings_languages,
+            language_download_receiver: None,
             pdfium_renderer,
             tesseract_engine,
             legacy_doc_exporter,
@@ -377,6 +379,10 @@ impl PdfConverterApp {
     }
 
     fn start_job(&mut self) {
+        if self.language_download_receiver.is_some() {
+            self.status = "Wait for the OCR language download to finish before starting conversion.".into();
+            return;
+        }
         if self.selected_items.is_empty() {
             self.status = "Select at least one PDF, folder or ZIP archive.".into();
             return;
@@ -699,14 +705,9 @@ impl PdfConverterApp {
         let languages = self.settings_languages
             .split(',')
             .map(str::trim)
-            .filter(|language| {
-                !language.is_empty()
-                    && language.len() <= 16
-                    && language.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-                    })
-            })
-            .map(str::to_string)
+            .filter(|language| !language.is_empty())
+            .map(|language| language.replace('-', "_"))
+            .filter(|language| language.len() <= 16 && language.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
             .collect::<Vec<_>>();
 
         self.settings.output_directory = output_path;
@@ -783,7 +784,75 @@ impl PdfConverterApp {
                     }
                 }
             }
+            SettingsAction::DownloadLanguagePacks(languages) => {
+                if self.language_download_receiver.is_some() {
+                    self.settings_status = "An OCR language download is already running.".into();
+                    return;
+                }
+                let executable = self.tesseract_engine.as_ref()
+                    .map(|engine| engine.executable().to_path_buf())
+                    .or_else(|| self.settings.tesseract_executable_path.clone());
+                let (sender, receiver) = mpsc::channel();
+                self.language_download_receiver = Some(receiver);
+                self.settings_status = format!("Downloading OCR models: {}. This may take a few minutes.", languages.join(", "));
+                thread::spawn(move || {
+                    let result = (|| -> anyhow::Result<(PathBuf, Vec<String>)> {
+                        let engine = if let Some(path) = executable {
+                            TesseractEngine::from_executable(&path)?
+                        } else {
+                            TesseractEngine::discover()?
+                                .ok_or_else(|| anyhow::anyhow!("Tesseract was not found."))?
+                        };
+                        let directory = engine.download_language_models(&languages)?;
+                        Ok((directory, languages))
+                    })().map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(result);
+                });
+            }
             SettingsAction::Save => self.save_settings(),
+        }
+    }
+
+    fn poll_language_download(&mut self) {
+        let completed = match self.language_download_receiver.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("The OCR language download worker stopped unexpectedly.".into())),
+            },
+            None => None,
+        };
+        let Some(result) = completed else { return; };
+        self.language_download_receiver = None;
+        match result {
+            Ok((directory, languages)) => {
+                self.settings.ocr_languages = languages.clone();
+                self.settings_languages = languages.join(", ");
+                let engine_result = if let Some(path) = self.settings.tesseract_executable_path.as_deref() {
+                    TesseractEngine::from_executable(path)
+                } else {
+                    TesseractEngine::discover()
+                        .and_then(|engine| engine.ok_or_else(|| anyhow::anyhow!("Tesseract was not found after model download.")))
+                };
+                match engine_result {
+                    Ok(engine) => {
+                        let missing = engine.missing_languages(&languages);
+                        if !missing.is_empty() {
+                            self.settings_status = format!("Downloaded model files, but Tesseract still cannot load: {}", missing.join(", "));
+                            return;
+                        }
+                        self.settings_tesseract_path = engine.executable().display().to_string();
+                        self.settings.tesseract_executable_path = Some(engine.executable().to_path_buf());
+                        self.tesseract_engine = Some(engine);
+                        self.save_settings();
+                        self.settings_status = format!("Installed OCR models: {}. Saved under {}.", languages.join(", "), directory.display());
+                    }
+                    Err(error) => {
+                        self.settings_status = format!("Models were downloaded to {}, but Tesseract could not reload them: {error:#}", directory.display());
+                    }
+                }
+            }
+            Err(error) => self.settings_status = format!("OCR language download failed: {error}"),
         }
     }
 
@@ -804,6 +873,7 @@ impl PdfConverterApp {
             &mut self.settings_libreoffice_path,
             &mut self.settings_output_directory,
             &mut self.settings_languages,
+            self.language_download_receiver.is_some(),
             &self.settings_status,
         );
 
@@ -1087,6 +1157,7 @@ impl eframe::App for PdfConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
         self.poll_lan();
+        self.poll_language_download();
         gui::theme::apply(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
