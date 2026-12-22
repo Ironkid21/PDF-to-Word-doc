@@ -664,13 +664,21 @@ fn run_worker(
                 format!("Running OCR on candidate pages in {}", item.display_name),
             );
 
-            match store.run_ocr(
+            match store.run_ocr_with_progress(
                 renderer,
                 tesseract,
                 &item.path,
                 None,
                 &settings.ocr_languages,
                 PdfRenderOptions::default(),
+                |page, total| {
+                    send_status_progress(
+                        &sender,
+                        completed_units,
+                        total_units,
+                        format!("OCR page {page} of {total}: {}", item.display_name),
+                    );
+                },
             ) {
                 Ok(summary) => {
                     if summary.ocr_failed_page_count > 0 {
