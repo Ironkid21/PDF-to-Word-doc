@@ -1495,4 +1495,32 @@ mod tests {
         assert_eq!(word_locale_code("en_GB"), Some("en-GB".into()));
         assert_eq!(word_locale_code("fr-FR"), Some("fr-FR".into()));
     }
+
+    #[test]
+    fn bilingual_writer_reports_page_level_progress() {
+        let input = make_store_pdf("Progress test sentence.");
+        let store = PageLayoutStore::from_pdf(&input).unwrap();
+        let output = output_path("bilingual-progress");
+        let mut last = None;
+        generate_bilingual_table_docx_with_progress(&store, &output, |completed, total| {
+            last = Some((completed, total));
+        }).unwrap();
+        assert_eq!(last, Some((1, 1)));
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn word_conversion_writer_reports_page_level_progress() {
+        let input = make_store_pdf("Progress test sentence.");
+        let store = PageLayoutStore::from_pdf(&input).unwrap();
+        let output = output_path("word-progress");
+        let mut last = None;
+        generate_word_conversion_docx_with_progress(&store, &output, |completed, total| {
+            last = Some((completed, total));
+        }).unwrap();
+        assert_eq!(last, Some((1, 1)));
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+    }
 }

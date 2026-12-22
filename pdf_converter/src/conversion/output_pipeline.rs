@@ -1,6 +1,6 @@
 //! Native offline Word DOCX output pipeline.
 //! Both methods write editable OOXML directly without an external office app.
-use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx, generate_and_validate_word_conversion_docx, generate_and_validate_bilingual_table_docx_with_progress, generate_and_validate_word_conversion_docx_with_progress, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
+use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx_with_progress, generate_and_validate_word_conversion_docx_with_progress, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
