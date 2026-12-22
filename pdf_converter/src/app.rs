@@ -78,8 +78,12 @@ impl PdfConverterApp {
             ),
         };
 
+        let bundled_pdfium = std::env::current_exe().ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
+            .filter(|path| path.is_file());
+        let configured_pdfium = settings.pdfium_library_path.clone().or(bundled_pdfium);
         let mut pdfium_renderer = None;
-        if let Some(path) = settings.pdfium_library_path.as_deref() {
+        if let Some(path) = configured_pdfium.as_deref() {
             match PdfiumRenderer::from_library_path(path) {
                 Ok(renderer) => {
                     pdfium_renderer = Some(renderer);
@@ -106,7 +110,7 @@ impl PdfConverterApp {
             }
         }
 
-        let settings_pdfium_path = settings.pdfium_library_path
+        let settings_pdfium_path = configured_pdfium
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
