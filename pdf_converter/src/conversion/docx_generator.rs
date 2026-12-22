@@ -5,8 +5,8 @@
 //! It loads one PageLayoutModel at a time from PageLayoutStore and does not
 //! build a document-wide DOCX object tree in memory.
 //!
-//! A DOCX is an intermediate editable OOXML document, not a legacy .doc file.
-//! The .doc exporter is a separate conversion stage.
+//! DOCX is the currently supported final Word format. Native binary Word 97–2003
+//! .doc output is a separate, not-yet-implemented format requirement.
 
 use crate::engine::{
     document_model::{GlyphPosition, PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},

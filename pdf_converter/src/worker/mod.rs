@@ -592,7 +592,7 @@ fn run_worker(
             let Some(renderer) = renderer.as_ref() else {
                 failed_operations += methods.len();
                 let message = renderer_error.clone().unwrap_or_else(|| {
-                    "This PDF contains pages that need OCR, but no compatible PDFium DLL is configured in Settings.".to_string()
+                    "This PDF contains pages that need OCR, but no compatible bundled or configured PDFium DLL could be loaded.".to_string()
                 });
                 send_file_error(
                     &sender,
@@ -623,7 +623,7 @@ fn run_worker(
             let Some(tesseract) = tesseract.as_ref() else {
                 failed_operations += methods.len();
                 let message = tesseract_error.clone().unwrap_or_else(|| {
-                    "This PDF contains pages that need OCR, but Tesseract is not configured or detected.".to_string()
+                    "This PDF contains pages that need OCR, but no usable bundled or configured Tesseract runtime was detected.".to_string()
                 });
                 send_file_error(
                     &sender,
