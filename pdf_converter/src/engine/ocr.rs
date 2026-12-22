@@ -256,6 +256,7 @@ impl TesseractEngine {
         // models available after Tesseract switches to the per-user directory.
         let bundled = std::env::current_exe().ok()
             .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tessdata")));
+        let configured_tessdata = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from);
         let mut preserve = BTreeSet::from(["eng".to_string()]);
         preserve.extend(requested.iter().cloned());
         for language in preserve {
@@ -264,7 +265,7 @@ impl TesseractEngine {
                 continue;
             }
             let mut copied = false;
-            for source in [self.tessdata_directory.as_deref(), bundled.as_deref()].into_iter().flatten() {
+            for source in [self.tessdata_directory.as_deref(), configured_tessdata.as_deref(), bundled.as_deref()].into_iter().flatten() {
                 let candidate = source.join(format!("{language}.traineddata"));
                 if candidate.is_file() && candidate != destination {
                     fs::copy(&candidate, &destination).with_context(|| {
