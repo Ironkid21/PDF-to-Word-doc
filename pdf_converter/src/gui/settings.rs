@@ -116,11 +116,13 @@ pub fn show(
             ui.label("Fallback OCR language codes (comma-separated; examples: eng, fra, deu, ara, chi_sim, tam):");
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
-            let requested = languages.split(',')
+            let mut requested = languages.split(',')
                 .map(str::trim)
                 .filter(|language| !language.is_empty())
-                 .map(|language| language.replace('-', "_").to_ascii_lowercase())
+                .map(|language| language.replace('-', "_").to_ascii_lowercase())
                 .collect::<Vec<_>>();
+            let mut seen_languages = std::collections::HashSet::new();
+            requested.retain(|language| seen_languages.insert(language.clone()));
             if requested.is_empty() {
                 ui.label("Enter at least one Tesseract language code.");
             } else if let Some(engine) = tesseract {
