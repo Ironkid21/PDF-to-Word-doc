@@ -1022,7 +1022,7 @@ fn unique_output_path(
     }
 
     output_directory.join(format!(
-        "{stem}_{}.doc",
+        "{stem}_{}.docx",
         uuid::Uuid::new_v4()
     ))
 }
