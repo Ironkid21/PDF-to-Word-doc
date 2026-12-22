@@ -89,6 +89,14 @@ impl TesseractEngine {
             candidates.push(PathBuf::from(path));
         }
 
+        // Prefer the application-local portable runtime over machine-wide installs.
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                candidates.push(directory.join("tesseract").join("tesseract.exe"));
+                candidates.push(directory.join("ocr").join("tesseract.exe"));
+            }
+        }
+
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             candidates.push(
                 PathBuf::from(local_app_data)
@@ -114,12 +122,6 @@ impl TesseractEngine {
             );
         }
 
-        if let Ok(executable) = std::env::current_exe() {
-            if let Some(directory) = executable.parent() {
-                candidates.push(directory.join("tesseract").join("tesseract.exe"));
-                candidates.push(directory.join("ocr").join("tesseract.exe"));
-            }
-        }
         candidates.push(PathBuf::from("tesseract"));
 
         let mut visited = HashSet::new();

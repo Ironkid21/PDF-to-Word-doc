@@ -1,18 +1,7 @@
-use super::{super::app::Stage, theme};
+use super::super::app::Stage;
 use eframe::egui;
-
 pub fn progress(ui: &mut egui::Ui, stage: Stage) {
-    let steps = [("01", "ADD FILES", Stage::Files), ("02", "METHOD", Stage::Methods), ("03", "PROCESS", Stage::Processing), ("04", "RESULTS", Stage::Results)];
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        for (index, (number, label, target)) in steps.iter().enumerate() {
-            let active = *target == stage;
-            let complete = matches!((stage, *target), (Stage::Methods, Stage::Files) | (Stage::Processing, Stage::Files | Stage::Methods) | (Stage::Results, Stage::Files | Stage::Methods | Stage::Processing));
-            let color = if active { theme::CYAN } else if complete { theme::SUCCESS } else { theme::MUTED };
-            ui.label(egui::RichText::new(format!("{number}  {label}")).size(11.0).strong().color(color));
-            if index != steps.len()-1 { ui.label(egui::RichText::new("────────").color(theme::BORDER)); }
-        }
-    });
-    ui.add_space(8.0);
-    ui.separator();
+    let labels = ["01  WORKSPACE", "02  LAN", "03  FILES", "04  METHOD", "05  PROCESS", "06  RESULTS"];
+    let active = match stage { Stage::Welcome => 0, Stage::LanSetup => 1, Stage::Files => 2, Stage::Methods => 3, Stage::Processing => 4, Stage::Results => 5 };
+    ui.horizontal(|ui| { for (i, label) in labels.iter().enumerate() { let color = if i == active { super::theme::LIME } else if i < active { egui::Color32::from_rgb(110, 160, 90) } else { egui::Color32::GRAY }; ui.label(egui::RichText::new(*label).size(11.0).strong().color(color)); if i != 5 { ui.label(egui::RichText::new("────").color(egui::Color32::DARK_GRAY)); } } });
 }

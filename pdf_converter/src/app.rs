@@ -70,7 +70,7 @@ pub struct PdfConverterApp {
 
 impl PdfConverterApp {
     pub fn new() -> Self {
-        let (mut settings, mut settings_status) = match AppSettings::load() {
+        let (settings, mut settings_status) = match AppSettings::load() {
             Ok(settings) => (settings, "Settings loaded.".to_string()),
             Err(error) => (
                 AppSettings::default(),
@@ -78,15 +78,8 @@ impl PdfConverterApp {
             ),
         };
 
-        let bundled_pdfium = std::env::current_exe().ok()
-            .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
-            .filter(|path| path.is_file());
-        let configured_pdfium = settings.pdfium_library_path.clone().or(bundled_pdfium);
-        if settings.pdfium_library_path.is_none() {
-            settings.pdfium_library_path = configured_pdfium.clone();
-        }
         let mut pdfium_renderer = None;
-        if let Some(path) = configured_pdfium.as_deref() {
+        if let Some(path) = settings.pdfium_library_path.as_deref() {
             match PdfiumRenderer::from_library_path(path) {
                 Ok(renderer) => {
                     pdfium_renderer = Some(renderer);
@@ -113,7 +106,7 @@ impl PdfConverterApp {
             }
         }
 
-        let settings_pdfium_path = configured_pdfium
+        let settings_pdfium_path = settings.pdfium_library_path
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
@@ -169,8 +162,8 @@ impl PdfConverterApp {
             };
 
         Self {
-            stage: Stage::Files,
-            mode: Some(AppMode::Standalone),
+            stage: Stage::Welcome,
+            mode: None,
             lan_role: gui::lan_setup::LanRole::Client,
             lan_host_address: String::new(),
             lan_pairing_code: Zeroizing::new(String::new()),
@@ -527,10 +520,6 @@ impl PdfConverterApp {
                     };
                     self.status = message;
                 }
-                WorkerEvent::ActivityProgress { progress, message } => {
-                    self.worker_progress = self.worker_progress.max(progress.clamp(0.0, 1.0));
-                    self.status = message;
-                }
                 WorkerEvent::OutputCreated {
                     input_name,
                     method,
@@ -664,8 +653,7 @@ impl PdfConverterApp {
         self.worker_failure_count = 0;
         self.mode = None;
         self.status = "Ready for a new run.".into();
-        self.stage = Stage::Files;
-        self.mode = Some(AppMode::Standalone);
+        self.stage = Stage::Welcome;
     }
 
     fn save_settings(&mut self) {
@@ -1076,10 +1064,8 @@ impl eframe::App for PdfConverterApp {
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("PDF / WORD").size(19.0).strong().color(gui::theme::CYAN));
-                ui.label(egui::RichText::new("DOCUMENT WORKSPACE").small().color(gui::theme::MUTED));
+                ui.heading("PDF CONVERTER");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("LAN MODE").clicked() { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
                     if ui.button("Job History").clicked() {
                         self.history_open = true;
                         self.refresh_job_history();

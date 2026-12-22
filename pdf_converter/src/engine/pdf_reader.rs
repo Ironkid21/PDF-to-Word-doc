@@ -124,22 +124,9 @@ pub struct PdfInspectionSummary {
 /// No OCR is performed here. Image-only pages are marked as OCR candidates;
 /// vector-only/empty pages are left uncertain rather than incorrectly called
 /// scanned pages.
-pub fn inspect_pdf<F>(path: &Path, on_page: F) -> Result<PdfInspectionSummary>
+pub fn inspect_pdf<F>(path: &Path, mut on_page: F) -> Result<PdfInspectionSummary>
 where
     F: FnMut(ExtractedPage) -> Result<()>,
-{
-    inspect_pdf_with_progress(path, on_page, |_, _| {})
-}
-
-/// Inspects the document sequentially and reports completed page work.
-pub fn inspect_pdf_with_progress<F, P>(
-    path: &Path,
-    mut on_page: F,
-    mut on_progress: P,
-) -> Result<PdfInspectionSummary>
-where
-    F: FnMut(ExtractedPage) -> Result<()>,
-    P: FnMut(usize, usize),
 {
     if !path.is_file() {
         return Err(anyhow!("PDF file does not exist or is not a file: {}", path.display()));
@@ -163,8 +150,7 @@ where
     let mut page_summaries = Vec::with_capacity(page_map.len());
     let mut document_warnings = Vec::new();
 
-    let total_pages = page_map.len();
-    for (page_index, (page_number, page_id)) in page_map.into_iter().enumerate() {
+    for (page_number, page_id) in page_map {
         let mut page_warnings = Vec::new();
 
         let extracted_text = match document.extract_text_with_limit(
@@ -321,7 +307,6 @@ where
             );
         }
         page_summaries.push(summary);
-        on_progress(page_index + 1, total_pages);
     }
 
     let document_kind = classify_document(&page_summaries);

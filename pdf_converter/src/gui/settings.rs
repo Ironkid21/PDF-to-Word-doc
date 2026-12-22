@@ -37,12 +37,12 @@ pub fn show(
         .show(ctx, |ui| {
             ui.set_min_width(560.0);
             ui.heading("Local resources");
-            ui.label("Choose software resources that already exist on this computer. The application will not download or install them automatically.");
+            ui.label("The portable package loads its bundled PDFium and Tesseract runtimes automatically. You can override either path with a compatible local installation.");
             ui.add_space(12.0);
 
             ui.separator();
             ui.heading("PDF rendering engine");
-            ui.label("PDFium is used to render scanned and image-containing PDF pages for OCR.");
+            ui.label("PDFium renders scanned and image-containing PDF pages for OCR. The Windows package includes a compatible runtime.");
             ui.add_enabled_ui(!pdfium_loaded, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("PDFium DLL");
@@ -76,7 +76,7 @@ pub fn show(
             ui.add_space(14.0);
             ui.separator();
             ui.heading("OCR engine");
-            ui.label("Tesseract runs locally and works offline. The application will use installed language packs only.");
+            ui.label("Tesseract runs locally and works offline. The Windows package includes the English OCR model; other language models can be supplied separately.");
             ui.horizontal(|ui| {
                 ui.label("Tesseract executable");
                 ui.add(egui::TextEdit::singleline(tesseract_path).desired_width(360.0));
@@ -107,7 +107,7 @@ pub fn show(
                 let installed = engine.available_languages().iter().cloned().collect::<Vec<_>>().join(", ");
                 ui.label(format!("Installed language packs: {}", if installed.is_empty() { "none detected".into() } else { installed }));
             } else {
-                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), "Tesseract was not detected. OCR is unavailable until an existing installation is selected.");
+                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), "Tesseract was not detected. Check that the portable tesseract folder is beside the application, or select an existing installation.");
             }
 
             ui.add_space(8.0);

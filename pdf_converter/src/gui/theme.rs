@@ -1,46 +1,17 @@
 use eframe::egui;
-
-/// Scale-inspired cool dark palette, adapted for a dense Windows desktop tool.
-pub const BG: egui::Color32 = egui::Color32::from_rgb(4, 4, 12);
-pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(12, 14, 25);
-pub const RAISED: egui::Color32 = egui::Color32::from_rgb(20, 23, 39);
-pub const VIOLET: egui::Color32 = egui::Color32::from_rgb(63, 63, 191);
-pub const CYAN: egui::Color32 = egui::Color32::from_rgb(163, 220, 236);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(146, 157, 174);
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(48, 58, 78);
-pub const SUCCESS: egui::Color32 = egui::Color32::from_rgb(121, 205, 184);
-
 pub fn apply(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = BG;
-    visuals.faint_bg_color = SURFACE;
-    visuals.widgets.noninteractive.bg_fill = SURFACE;
-    visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(226, 232, 240);
-    visuals.widgets.inactive.bg_fill = RAISED;
-    visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(226, 232, 240);
-    visuals.widgets.hovered.bg_fill = VIOLET;
-    visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(52, 91, 157);
-    visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-    visuals.selection.bg_fill = VIOLET;
-    visuals.selection.stroke.color = CYAN;
-    visuals.window_stroke.color = BORDER;
-    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
-    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
-    ctx.set_visuals(visuals);
-
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = egui::Color32::from_rgb(11, 11, 12);
+    v.window_fill = egui::Color32::from_rgb(17, 19, 23);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(9, 62, 120);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(22, 76, 130);
+    v.selection.bg_fill = egui::Color32::from_rgb(163, 230, 53);
+    v.selection.stroke.color = egui::Color32::BLACK;
+    ctx.set_visuals(v);
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
-    style.spacing.button_padding = egui::vec2(16.0, 9.0);
-    style.spacing.window_margin = egui::Margin::same(18.0);
-    style.visuals.override_text_color = Some(egui::Color32::from_rgb(232, 237, 245));
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style.spacing.item_spacing = egui::vec2(12.0, 12.0);
+    style.visuals.override_text_color = Some(egui::Color32::from_rgb(235, 237, 240));
     ctx.set_style(style);
 }
+pub const LIME: egui::Color32 = egui::Color32::from_rgb(163, 230, 53);
+pub const BLUE: egui::Color32 = egui::Color32::from_rgb(9, 62, 120);
