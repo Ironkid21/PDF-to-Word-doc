@@ -915,13 +915,19 @@ fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<Str
     let bundled = std::env::current_exe().ok()
         .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
         .filter(|path| path.is_file());
-    let configured = settings.pdfium_library_path.as_deref().or(bundled.as_deref());
-    let Some(path) = configured else { return (None, None); };
-
-    match PdfiumRenderer::from_library_path(path) {
-        Ok(renderer) => (Some(renderer), None),
-        Err(error) => (None, Some(format!("Configured PDFium DLL could not be loaded: {error:#}"))),
+    let mut candidates = Vec::new();
+    if let Some(path) = settings.pdfium_library_path.as_ref() { candidates.push(path.clone()); }
+    if let Some(path) = bundled {
+        if !candidates.contains(&path) { candidates.push(path); }
     }
+    let mut last_error = None;
+    for path in candidates {
+        match PdfiumRenderer::from_library_path(&path) {
+            Ok(renderer) => return (Some(renderer), None),
+            Err(error) => last_error = Some(format!("PDFium DLL '{}' could not be loaded: {error:#}", path.display())),
+        }
+    }
+    (None, last_error)
 }
 
 fn resolve_tesseract(settings: &AppSettings) -> (Option<TesseractEngine>, Option<String>) {

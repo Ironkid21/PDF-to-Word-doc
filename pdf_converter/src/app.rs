@@ -81,20 +81,33 @@ impl PdfConverterApp {
         let bundled_pdfium = std::env::current_exe().ok()
             .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
             .filter(|path| path.is_file());
-        let configured_pdfium = settings.pdfium_library_path.clone().or(bundled_pdfium);
-        if settings.pdfium_library_path.is_none() { settings.pdfium_library_path = configured_pdfium.clone(); }
+        let mut pdfium_candidates = Vec::new();
+        if let Some(path) = settings.pdfium_library_path.clone() {
+            pdfium_candidates.push(path);
+        }
+        if let Some(path) = bundled_pdfium {
+            if !pdfium_candidates.contains(&path) { pdfium_candidates.push(path); }
+        }
         let mut pdfium_renderer = None;
-        if let Some(path) = configured_pdfium.as_deref() {
-            match PdfiumRenderer::from_library_path(path) {
+        let mut resolved_pdfium_path = None;
+        let mut pdfium_error = None;
+        for path in pdfium_candidates {
+            match PdfiumRenderer::from_library_path(&path) {
                 Ok(renderer) => {
                     pdfium_renderer = Some(renderer);
-                    settings_status = "Saved PDFium library loaded.".into();
+                    resolved_pdfium_path = Some(path);
+                    break;
                 }
-                Err(error) => {
-                    settings_status = format!("Saved PDFium library could not be loaded: {error:#}");
-                }
+                Err(error) => pdfium_error = Some(format!("PDFium DLL '{}' could not be loaded: {error:#}", path.display())),
             }
         }
+        if let Some(path) = resolved_pdfium_path.as_ref() {
+            settings.pdfium_library_path = Some(path.clone());
+            settings_status = format!("PDFium runtime loaded: {}", path.display());
+        } else if let Some(error) = pdfium_error {
+            settings_status = error;
+        }
+        let configured_pdfium = resolved_pdfium_path.clone().or(settings.pdfium_library_path.clone());
 
         let mut tesseract_engine = None;
         if let Some(path) = settings.tesseract_executable_path.as_deref() {
