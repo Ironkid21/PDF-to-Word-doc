@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub enum SettingsAction {
     ValidatePdfium(PathBuf),
     ValidateTesseract(Option<PathBuf>),
+    DownloadLanguagePacks(Vec<String>),
     Save,
 }
 
@@ -25,6 +26,7 @@ pub fn show(
     _libreoffice_path: &mut String,
     output_directory: &mut String,
     languages: &mut String,
+    language_download_in_progress: bool,
     status: &str,
 ) -> Option<SettingsAction> {
     let mut action = None;
@@ -114,7 +116,23 @@ pub fn show(
             ui.label("Fallback OCR language codes (comma-separated):");
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
-            ui.label("Additional OCR language downloads are not implemented in this build. Supply the required .traineddata files in the Tesseract tessdata folder; the bundled package includes English only.");
+            let requested = languages.split(',')
+                .map(str::trim)
+                .filter(|language| !language.is_empty())
+                .map(|language| language.replace('-', "_"))
+                .collect::<Vec<_>>();
+            let missing = tesseract.map(|engine| engine.missing_languages(&requested)).unwrap_or_default();
+            if !missing.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), format!("Missing OCR models: {}", missing.join(", ")));
+                if ui.add_enabled(!language_download_in_progress, egui::Button::new("Download missing language models")).clicked() {
+                    action = Some(SettingsAction::DownloadLanguagePacks(missing));
+                }
+                ui.label("Clicking the button above authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+            } else if language_download_in_progress {
+                ui.label("Downloading OCR language models…");
+            } else {
+                ui.label("All selected OCR language models are installed.");
+            }
 
             ui.add_space(14.0);
             ui.separator();
