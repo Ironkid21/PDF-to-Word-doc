@@ -49,6 +49,8 @@ jobs:
           $archive = Join-Path $runtimeRoot 'pdfium-win-x64.tgz'
           $extract = Join-Path $runtimeRoot 'pdfium'
           Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz' -OutFile $archive
+          $pdfiumHash = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          if ($pdfiumHash -ne '836A77C9053F624839C66010CDDEA7B675628A36B8831D2330178BB169D241B6') { throw "PDFium archive SHA-256 mismatch: $pdfiumHash" }
           New-Item -ItemType Directory -Path $extract -Force | Out-Null
           tar -xzf $archive -C $extract
           $dll = Get-ChildItem -Path $extract -Filter 'pdfium.dll' -Recurse | Select-Object -First 1
