@@ -5,7 +5,7 @@
 - GUI: egui + eframe.
 - PDF structure and first-pass extraction: lopdf 0.48 with sequential page parsing, selectable text extraction, inherited page boxes/rotation, image XObject metadata and bounded page-content parsing for page-resource image invocations. Simple axis-aligned repeated invocations are recorded independently in content-stream order.
 - PDF rendering: pdfium-render 0.9.7 with runtime-bound Pdfium DLL. The portable Windows package stages PDFium build 8179 to match the pdfium_8179 bindings and auto-loads it beside the executable; a configured override remains supported.
-- OCR: Tesseract 5.5.3 through a Rust-managed external process. The portable Windows package stages the runtime and English traineddata after SHA-256 verification of the upstream installer. The adapter discovers the app-local executable and explicit tessdata directory before checking system installs. Additional language packs remain user-supplied.
+- OCR: Tesseract 5.5.3 through a Rust-managed external process. The portable Windows package stages the runtime and English traineddata after SHA-256 verification of the upstream installer. The adapter discovers the app-local executable and explicit tessdata directory before checking system installs. Additional language packs can be downloaded from a pinned tessdata_fast revision through an explicit Settings permission action and are stored under the current user's AppData folder.
 - Shared intermediate model: page-oriented document model with text spans/styles, source provenance, page geometry, image inventory, tables, columns, reading-order fields and OCR boxes.
 - Layout storage: one JSON page model at a time in a temporary disk-backed workspace.
 - Word generation: in-repository streaming OOXML writer builds editable DOCX package parts with zip::ZipWriter. It emits document XML directly to the temporary ZIP file and loads one page model at a time. Color_Table emits sentence rows incrementally through a callback rather than retaining a page-wide sentence collection; the current page's styled character scan remains page-scoped. Color_Source emits page sections, text runs, modelled tables and supported embedded JPEG images. Axis-aligned page-resource image invocations become separate page-relative Word drawings; repeated instances reuse one JPEG media part. Unique JPEG payloads are spooled to a temporary disk workspace and streamed into the final ZIP after document XML, avoiding document-wide image-byte retention in RAM. This is not legacy DOC export.
@@ -49,7 +49,7 @@
 
 - [x] Emit page-by-page extraction and OCR activity progress events so long-running PDFs do not appear idle during pre-export work.
 - [x] Bundle a pinned PDFium runtime and Tesseract 5.5.3 with English traineddata in the Windows CI package.
-- [ ] Add explicit user-consent flow for obtaining additional OCR language models.
+- [x] Add explicit user-consent flow for obtaining additional OCR language models; downloads are opt-in, pinned to a fixed tessdata_fast revision and installed per-user.
 
 - [x] Launch conversion through a supervised `--worker` child process.
 - [x] Forward JSON Lines worker events to the existing GUI event receiver.
@@ -66,6 +66,7 @@
 - [x] Accept and process LAN submissions sequentially through the host worker.
 - [x] Retain converted outputs on the host before attempting client delivery.
 - [x] Deliver results over the active client connection and support authenticated reconnect/download by job ID.
+- [ ] Add byte-level download progress, cancellation and retry/resume for optional OCR language model downloads.
 - [x] Rate-limit repeated failed pairing attempts from the same peer with a 60-second temporary lockout after five failed attempts.
 - [x] Add authenticated Noise PSK transport encryption with tamper/replay protection and protocol version bump.
 - [x] Retain verified LAN inputs durably, reconcile pre-worker uploads at host startup, and resume interrupted host jobs from SQLite checkpoints.

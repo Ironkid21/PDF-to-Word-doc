@@ -19,7 +19,7 @@ Implemented foundation and engine components:
 - Conservative position-aware PDF text extraction for supported horizontal text operators, using lopdf's font encodings/ToUnicode maps and retaining line-origin anchors plus font height in PDF user space. The positioned text is accepted only when its decoded content matches the standard extractor; otherwise the established text-only fallback is retained.
 - First-pass layout reconstruction for positioned selectable text: groups nearby lines into editable paragraph blocks and detects recurring, clearly separated left-edge groups as columns. The pass uses only known line anchors/font heights and does not fabricate glyph widths or table geometry. Single-flow pages retain no synthetic column metadata; column regions are emitted only when multiple columns are detected.
 - PDFium renderer that loads the compatible DLL bundled beside the portable Windows executable (or a user-selected DLL), rasterizes selected pages one at a time and runs fully offline.
-- Tesseract adapter that prefers the portable runtime bundled with the Windows package, explicitly locates its tessdata directory, inventories language packs and returns OCR text and word boxes from TSV output. The package includes the English model.
+- Tesseract adapter that prefers the portable runtime bundled with the Windows package, explicitly locates its tessdata directory, inventories language packs and returns OCR text and word boxes from TSV output. The package includes English; missing selected models can be downloaded only after the user clicks the explicit Settings consent button.
 - Candidate-page OCR pipeline that targets image-based, mixed and uncertain pages while skipping pages confidently identified as digital-text-only.
 - Shared page-oriented document-layout model for text spans/styles, provenance, geometry, image inventory, tables, columns, reading-order fields and OCR bounds.
 - Temporary disk-backed page-layout spool that reloads one page at a time for OCR enrichment.
@@ -51,7 +51,7 @@ Both selected conversion methods currently generate final editable **.docx** fil
 - Rotated/skewed PDF text matrices, unsupported CMaps, vertical writing, mixed-font line positioning and fonts without usable width metrics still use conservative editable-paragraph fallbacks. Exact glyph placement and visual reproduction in Word/LibreOffice remain subject to manual review.
 - Complex reading-order layouts such as spanning headings, sidebars and mixed column flows remain heuristic. Irregular tables, merged cells, precise borders/row sizing, vector graphics, headers/footers, backgrounds and watermarks are not fully reconstructed.
 - Rotated, sheared, mirrored or otherwise unsupported image transforms and non-JPEG image decoding are not implemented; unsupported placements use conservative fallback paths where possible.
-- The UI flow for installing missing OCR language packs is not implemented. English is bundled; additional language models still need to be provided locally. No language model is downloaded automatically.
+- Optional OCR model downloads require an internet connection and Windows curl.exe. They are never automatic; the user must explicitly request each download from Settings. Normal conversion remains offline.
 - ZIP resume rebuilds extracted members from the original archive and verifies member order, names and SHA-256 before restoring checkpoints. Worker process recovery allows up to two automatic restarts; interrupted LAN-host jobs can be resumed from Job History.
 - The worker still needs real acceptance testing on Windows using PDFium and Tesseract with representative digital, scanned and mixed PDFs. CI tests validate compilation and unit behaviour, not actual Word rendering or round trips. Visual alignment requires opening representative DOCX output in a compatible Word viewer.
 
@@ -60,7 +60,7 @@ Both selected conversion methods currently generate final editable **.docx** fil
 - Windows 10/11 (64-bit)
 - Rust stable toolchain (Rust 1.85 or later) and Visual Studio Build Tools with the C++ workload to build from source.
 - The portable Windows release package includes a pinned compatible PDFium DLL and Tesseract 5.5.3 with the English OCR model. No separate PDFium, Tesseract or office-suite installation is required to run that package.
-- Additional OCR language models are not bundled in the current package; those models must be supplied locally.
+- Additional OCR language models are not bundled in the current package. The Settings page can download selected models from a pinned Tesseract tessdata_fast revision after explicit user consent.
 
 The Windows package is assembled by CI from pinned upstream runtime versions. Native DOCX generation and the bundled English OCR path are offline after the package has been downloaded.
 
