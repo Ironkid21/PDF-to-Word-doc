@@ -22,7 +22,7 @@ Record the application build/commit, Windows version, input PDF, selected output
 | ID | Input / scenario | Expected result | Status |
 |---|---|---|---|
 | A01 | Digital PDF with selectable text | Text is editable; source wording and reading order are retained as far as supported. | Not run |
-| A02 | Scanned PDF with installed PDFium and Tesseract | OCR output is editable; pages without usable OCR show a visible warning/placeholder. | Not run |
+| A02 | Scanned PDF using bundled PDFium and Tesseract | OCR output is editable; pages without usable OCR show a visible warning/placeholder. | Not run |
 | A03 | Mixed PDF with native text and scanned pages | Native text and OCR content are interleaved using geometry where available; duplicate suppression requires text similarity and spatial overlap for partial matches. | Automated heuristic regression; visual check pending |
 | A04 | One JPEG XObject with a simple axis-aligned transform on an unrotated page | Word Conversion embeds the original JPEG bytes and places the image at the source page-relative rectangle. | Automated regression; visual check pending |
 | A05 | Rotated page, rotated/sheared/mirrored image transform, or repeated image invocation | Conversion completes using the documented inline fallback and reports the unsupported placement. | Automated transform coverage; visual check pending |
@@ -31,14 +31,14 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A08 | Multi-column PDF | Text remains editable and detected column transitions are represented conservatively. | Automated synthetic layout coverage; visual check pending |
 | A09 | PDF containing tables | Simple OCR tables with at least three consistently aligned rows and columns produce editable Word table cells; irregular tables are not guessed. | Automated synthetic OCR-table coverage; real-document check pending |
 | A10 | Bilingual Table output | Sentence rows are editable and retain source wording. Image embedding is not part of this output method. | Not run |
-| A11 | Legacy .doc export with LibreOffice configured | Export produces a real OLE-based .doc file and the output opens in a compatible office application. | Not run |
+| A11 | Native binary .doc export | Blocked: a genuine offline MS-DOC writer is not implemented. The application must not use LibreOffice or rename DOCX/RTF as .doc. | Not implemented |
 | A12 | 30-file submission / ZIP input / duplicate PDFs | Intake limits, ZIP-as-one-item handling and duplicate detection behave as specified. | Not run |
 | A13 | Long PDF on an 8 GB Windows machine | Page-at-a-time processing remains usable without unbounded memory growth. | Not run |
 | A14 | Cancel a queued job and restart the app | Cancellation/history state is accurate; current limitations around in-progress operations are documented. | Not run |
 | A15 | Multilingual OCR with multiple selected language models | Unicode scripts are recorded; sufficiently long, reliable lines are labelled only when the inferred language belongs to the selected OCR model set. Short or ambiguous lines remain unlabelled. | Automated script/language regression coverage; real-document check pending |
 | A16 | OCR paragraph reconstruction | Nearby lines with aligned geometry are grouped into editable paragraphs; large vertical gaps remain separate paragraphs. | Automated synthetic layout coverage; visual check pending |
 | A17 | Dense PDF with repeated and unique JPEG images | DOCX generation embeds each unique JPEG media asset once, preserves each supported image invocation as a separate drawing, and spools image payloads to disk instead of retaining all image bytes in RAM. | Automated package/placement regression; 8 GB memory check pending |
-| A18 | Genuine legacy DOC export | With an existing compatible LibreOffice installation, export creates a binary Word 97–2003 file, does not overwrite existing output, and the resulting document opens and round-trips in Word/LibreOffice. | Automated exporter/header checks; real Windows round-trip pending |
+| A18 | Genuine legacy DOC export | After a native offline MS-DOC writer is implemented, verify OLE/Word stream structure, no-overwrite behaviour, and independent Word-compatible open/save round-trip. | Blocked by missing writer |
 | A19 | Dense single-page text and image output | Color_Table emits sentence rows incrementally; Color_Source spools unique JPEG payloads to disk. Peak memory remains bounded by the current page and its styled-character scan rather than all document pages and image bytes. | Automated streaming-path coverage; 8 GB memory profile pending |
 
 | A20 | LAN host discovery on two Windows PCs in the same Private LAN | Client discovers the host and displays the correct host address and TCP port. | Not run |

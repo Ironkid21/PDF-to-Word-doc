@@ -9,7 +9,7 @@ One shared conversion engine serves Standalone and LAN modes. The GUI, orchestra
 3. **Intake:** file/folder selection, bounded recursive archive extraction, hashing and PDF validation.
 4. **Shared conversion engine:** PDF parsing, page classification, text/image extraction, rendering, OCR, language detection, layout analysis, reading order, table and colour analysis.
 5. **Document model:** page-oriented, disk-backed intermediate representation containing supported geometry, text spans/styles, glyph positions, images, tables, columns, OCR bounds and provenance.
-6. **Conversion:** Color_Table and Color_Source DOCX generators plus LibreOffice-backed legacy DOC export.
+6. **Conversion:** Color_Table and Color_Source native streaming DOCX generators. Genuine binary Word 97–2003 DOC generation remains an unimplemented requirement; LibreOffice is not used or required.
 7. **Execution adapters:** standalone GUI submission and LAN host/client networking.
 8. **Worker process:** the GUI starts the same executable with --worker, sends a serialized WorkerProcessRequest over stdin, reads JSON Lines WorkerEvent messages from stdout, and sends cooperative cancellation over stdin. The supervisor enforces a 12-hour runtime ceiling and a 10-second cancellation grace period before terminating an unresponsive child.
 9. **Storage:** SQLite job metadata/history and filesystem input, temporary, checkpoint and output storage.
@@ -32,7 +32,7 @@ The supervisor must not blindly replay an entire job after a crash: a child may 
 SQLite stores job metadata, statuses, selected methods, per-file events and output references. It does not store PDF contents, OCR text or archive passwords. Filesystem storage holds source files, extracted content, temporary artifacts, checkpoints and generated documents. History deletion removes metadata only; it does not delete generated output files.
 
 ## Resource constraints
-The application targets Windows x64 systems with 8 GB RAM. PDF pages are parsed/rendered sequentially, page models are stored in a temporary disk-backed workspace, OCR raster images are handled one at a time, and unique JPEG payloads are spooled to disk during DOCX generation. These design choices reduce document-wide memory retention but do not establish an 8 GB peak-memory guarantee. Dense pages, native libraries and LibreOffice can still cause transient memory spikes; representative profiling is required.
+The application targets Windows x64 systems with 8 GB RAM. PDF pages are parsed/rendered sequentially, page models are stored in a temporary disk-backed workspace, OCR raster images are handled one at a time, and unique JPEG payloads are spooled to disk during DOCX generation. These design choices reduce document-wide memory retention but do not establish an 8 GB peak-memory guarantee. Dense pages and native libraries can still cause transient memory spikes; representative profiling is required.
 
 ## Validation boundary
-Automated Rust CI verifies compilation, unit tests, release compilation and packaging. It cannot establish visual fidelity in Microsoft Word, real .doc round-trip compatibility, clean-machine installation, two-PC LAN behaviour, firewall configuration or 8 GB memory performance. Those require the Windows acceptance matrix in ACCEPTANCE_TEST_PLAN.md.
+Automated Rust CI verifies compilation, unit tests, release compilation and packaging. It cannot establish visual fidelity in Microsoft Word, future native .doc round-trip compatibility, clean-machine installation, two-PC LAN behaviour, firewall configuration or 8 GB memory performance. Those require the Windows acceptance matrix in ACCEPTANCE_TEST_PLAN.md.
