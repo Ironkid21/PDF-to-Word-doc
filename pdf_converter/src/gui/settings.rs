@@ -113,7 +113,7 @@ pub fn show(
             }
 
             ui.add_space(8.0);
-            ui.label("Fallback OCR language codes (comma-separated):");
+            ui.label("Fallback OCR language codes (comma-separated; examples: eng, fra, deu, ara, chi_sim, tam):");
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
             let requested = languages.split(',')
@@ -121,7 +121,9 @@ pub fn show(
                 .filter(|language| !language.is_empty())
                  .map(|language| language.replace('-', "_").to_ascii_lowercase())
                 .collect::<Vec<_>>();
-            if let Some(engine) = tesseract {
+            if requested.is_empty() {
+                ui.label("Enter at least one Tesseract language code.");
+            } else if let Some(engine) = tesseract {
                 let missing = engine.missing_languages(&requested);
                 if !missing.is_empty() {
                     ui.colored_label(egui::Color32::from_rgb(235, 180, 90), format!("Missing OCR models: {}", missing.join(", ")));
