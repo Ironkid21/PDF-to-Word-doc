@@ -261,10 +261,16 @@ impl TesseractEngine {
     /// user's AppData directory. Conversion remains fully offline unless the
     /// user invokes this method from the Settings permission button.
     pub fn download_language_models(&self, requested: &[String]) -> Result<PathBuf> {
-        if requested.is_empty() {
+        let mut unique_requested = Vec::new();
+        for language in requested {
+            if !unique_requested.contains(language) {
+                unique_requested.push(language.clone());
+            }
+        }
+        if unique_requested.is_empty() {
             return Err(anyhow!("Select at least one OCR language before downloading models."));
         }
-        for language in requested {
+        for language in &unique_requested {
             if !is_valid_language_code(language) {
                 return Err(anyhow!("Invalid Tesseract language code '{language}'. Use codes such as eng, fra, deu or chi_sim."));
             }
@@ -281,7 +287,7 @@ impl TesseractEngine {
             .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tessdata")));
         let configured_tessdata = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from);
         let mut preserve = BTreeSet::from(["eng".to_string()]);
-        preserve.extend(requested.iter().cloned());
+        preserve.extend(unique_requested.iter().cloned());
         let mut installed_by_this_download = BTreeSet::new();
         for language in preserve {
             let destination = target.join(format!("{language}.traineddata"));
@@ -309,7 +315,7 @@ impl TesseractEngine {
 
         const TESSDATA_FAST_REVISION: &str = "87416418657359cb625c412a48b6e1d6d41c29bd";
         const MAX_MODEL_BYTES: u64 = 100 * 1024 * 1024;
-        for language in requested {
+        for language in &unique_requested {
             let destination = target.join(format!("{language}.traineddata"));
             if installed_languages.contains(language) {
                 continue;
@@ -356,7 +362,7 @@ impl TesseractEngine {
                 return Err(anyhow!("Tesseract could not validate the downloaded OCR models; the new files were removed so you can retry: {error:#}"));
             }
         };
-        let still_missing = validated.missing_languages(requested);
+        let still_missing = validated.missing_languages(&unique_requested);
         if !still_missing.is_empty() {
             for language in &still_missing {
                 let _ = fs::remove_file(target.join(format!("{language}.traineddata")));
