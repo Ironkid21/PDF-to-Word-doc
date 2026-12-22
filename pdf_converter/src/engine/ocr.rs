@@ -259,6 +259,7 @@ impl TesseractEngine {
         let configured_tessdata = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from);
         let mut preserve = BTreeSet::from(["eng".to_string()]);
         preserve.extend(requested.iter().cloned());
+        let mut installed_by_this_download = BTreeSet::new();
         for language in preserve {
             let destination = target.join(format!("{language}.traineddata"));
             if destination.is_file() && fs::metadata(&destination).map(|m| m.len() > 1024).unwrap_or(false) {
@@ -271,6 +272,7 @@ impl TesseractEngine {
                     fs::copy(&candidate, &destination).with_context(|| {
                         format!("Could not copy existing OCR model '{}' into the user model folder", candidate.display())
                     })?;
+                    installed_by_this_download.insert(language.clone());
                     copied = true;
                     break;
                 }
@@ -311,12 +313,13 @@ impl TesseractEngine {
             if destination.exists() { fs::remove_file(&destination)?; }
             fs::rename(&temporary, &destination)
                 .with_context(|| format!("Could not install the '{language}' OCR model into '{}'", target.display()))?;
+            installed_by_this_download.insert(language.clone());
         }
 
         let validated = match Self::from_executable(&self.executable) {
             Ok(engine) => engine,
             Err(error) => {
-                for language in requested {
+                for language in &installed_by_this_download {
                     let _ = fs::remove_file(target.join(format!("{language}.traineddata")));
                 }
                 return Err(anyhow!("Tesseract could not validate the downloaded OCR models; the new files were removed so you can retry: {error:#}"));
