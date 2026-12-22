@@ -900,11 +900,7 @@ fn run_worker(
 }
 
 fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<String>) {
-    let bundled = std::env::current_exe().ok()
-        .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
-        .filter(|path| path.is_file());
-    let configured = settings.pdfium_library_path.as_deref().or(bundled.as_deref());
-    let Some(path) = configured else {
+    let Some(path) = settings.pdfium_library_path.as_deref() else {
         return (None, None);
     };
 
