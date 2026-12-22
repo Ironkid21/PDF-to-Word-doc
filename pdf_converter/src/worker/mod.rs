@@ -40,6 +40,10 @@ pub enum WorkerEvent {
         total_units: usize,
         message: String,
     },
+    ActivityProgress {
+        progress: f32,
+        message: String,
+    },
     OutputCreated {
         input_name: String,
         method: ConversionMethod,
@@ -556,10 +560,9 @@ fn run_worker(
             format!("Inspecting PDF and extracting page data: {}", item.display_name),
         );
         let store = match PageLayoutStore::from_pdf_with_progress(&item.path, |page, total| {
-            send_status_progress(
+            send_activity_progress(
                 &sender,
-                completed_units,
-                total_units,
+                (completed_units as f32 + 0.15 * page as f32 / total.max(1) as f32) / total_units as f32,
                 format!("Extracting page {page} of {total}: {}", item.display_name),
             );
         }) {
@@ -672,10 +675,9 @@ fn run_worker(
                 &settings.ocr_languages,
                 PdfRenderOptions::default(),
                 |page, total| {
-                    send_status_progress(
+                    send_activity_progress(
                         &sender,
-                        completed_units,
-                        total_units,
+                        (completed_units as f32 + 0.15 + 0.25 * page as f32 / total.max(1) as f32) / total_units as f32,
                         format!("OCR page {page} of {total}: {}", item.display_name),
                     );
                 },
@@ -990,6 +992,13 @@ fn send_status_progress(
     let _ = sender.send(WorkerEvent::Progress {
         completed_units,
         total_units,
+        message,
+    });
+}
+
+fn send_activity_progress(sender: &mpsc::Sender<WorkerEvent>, progress: f32, message: String) {
+    let _ = sender.send(WorkerEvent::ActivityProgress {
+        progress: progress.clamp(0.0, 1.0),
         message,
     });
 }

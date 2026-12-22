@@ -520,6 +520,10 @@ impl PdfConverterApp {
                     };
                     self.status = message;
                 }
+                WorkerEvent::ActivityProgress { progress, message } => {
+                    self.worker_progress = self.worker_progress.max(progress.clamp(0.0, 1.0));
+                    self.status = message;
+                }
                 WorkerEvent::OutputCreated {
                     input_name,
                     method,

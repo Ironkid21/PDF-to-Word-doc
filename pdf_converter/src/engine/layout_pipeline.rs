@@ -12,7 +12,7 @@ use crate::engine::{
     ocr_pipeline::{
         recognize_candidate_pages_resilient, OcrPageOutcome, PdfOcrSummary,
     },
-    pdf_reader::{inspect_pdf_with_progress, PdfInspectionSummary},
+    pdf_reader::{inspect_pdf, PdfInspectionSummary},
     pdf_renderer::{PdfRenderOptions, PdfiumRenderer},
 };
 use anyhow::{bail, Context, Result};
@@ -33,14 +33,6 @@ pub struct PageLayoutStore {
 impl PageLayoutStore {
     /// Parses a PDF and immediately spools each page model to disk.
     pub fn from_pdf(pdf_path: &Path) -> Result<Self> {
-        Self::from_pdf_with_progress(pdf_path, |_, _| {})
-    }
-
-    /// Parses and spools pages while reporting completed extraction work.
-    pub fn from_pdf_with_progress<P>(pdf_path: &Path, mut on_progress: P) -> Result<Self>
-    where
-        P: FnMut(usize, usize),
-    {
         let workspace = tempfile::Builder::new()
             .prefix("pdf-converter-layout-")
             .tempdir()
@@ -48,13 +40,13 @@ impl PageLayoutStore {
         let workspace_path = workspace.path().to_path_buf();
         let mut page_numbers = Vec::new();
 
-        let inspection = inspect_pdf_with_progress(pdf_path, |extracted_page| {
+        let inspection = inspect_pdf(pdf_path, |extracted_page| {
             let page_number = extracted_page.page_number;
             let model = PageLayoutModel::from_extracted_page(extracted_page);
             write_page_model(&workspace_path, &model)?;
             page_numbers.push(page_number);
             Ok(())
-        }, |completed, total| on_progress(completed, total))?;
+        })?;
 
         let document = DocumentLayoutModel::from_inspection(&inspection);
 
@@ -132,36 +124,6 @@ impl PageLayoutStore {
         requested_languages: &[String],
         render_options: PdfRenderOptions,
     ) -> Result<PdfOcrSummary> {
-        self.run_ocr_with_progress(
-            renderer, tesseract, pdf_path, pdf_password, requested_languages,
-            render_options, |_, _| {},
-        )
-    }
-
-    /// Runs OCR sequentially and reports each candidate page as it finishes.
-    pub fn run_ocr_with_progress<P>(
-        &self,
-        renderer: &PdfiumRenderer,
-        tesseract: &TesseractEngine,
-        pdf_path: &Path,
-        pdf_password: Option<&str>,
-        requested_languages: &[String],
-        render_options: PdfRenderOptions,
-        mut on_progress: P,
-    ) -> Result<PdfOcrSummary>
-    where
-        P: FnMut(usize, usize),
-    {
-        let total = self.inspection.pages.iter().filter(|page| {
-            matches!(
-                page.content_kind,
-                crate::engine::pdf_reader::PageContentKind::ImageBasedCandidate
-                    | crate::engine::pdf_reader::PageContentKind::MixedContent
-                    | crate::engine::pdf_reader::PageContentKind::NoExtractableText
-                    | crate::engine::pdf_reader::PageContentKind::Uncertain
-            )
-        }).count();
-        let mut completed = 0usize;
         recognize_candidate_pages_resilient(
             renderer,
             tesseract,
@@ -170,30 +132,25 @@ impl PageLayoutStore {
             &self.inspection,
             requested_languages,
             render_options,
-            |outcome| {
-                let result = match outcome {
-                    OcrPageOutcome::Completed(page) => {
-                        let mut model = self.load_page(page.page_number)?;
-                        model.append_ocr_result(
-                            &page.result,
-                            page.raster_width_px,
-                            page.raster_height_px,
-                        );
-                        self.save_page(&model)
-                    }
-                    OcrPageOutcome::Failed(failure) => {
-                        let mut model = self.load_page(failure.page_number)?;
-                        model.add_ocr_failure_placeholder(&format!(
-                            "{:?}: {}",
-                            failure.stage,
-                            failure.reason
-                        ));
-                        self.save_page(&model)
-                    }
-                };
-                completed += 1;
-                on_progress(completed, total);
-                result
+            |outcome| match outcome {
+                OcrPageOutcome::Completed(page) => {
+                    let mut model = self.load_page(page.page_number)?;
+                    model.append_ocr_result(
+                        &page.result,
+                        page.raster_width_px,
+                        page.raster_height_px,
+                    );
+                    self.save_page(&model)
+                }
+                OcrPageOutcome::Failed(failure) => {
+                    let mut model = self.load_page(failure.page_number)?;
+                    model.add_ocr_failure_placeholder(&format!(
+                        "{:?}: {}",
+                        failure.stage,
+                        failure.reason
+                    ));
+                    self.save_page(&model)
+                }
             },
         )
     }
