@@ -114,7 +114,7 @@ pub fn show(
             ui.label("Fallback OCR language codes (comma-separated):");
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
-            ui.label("Downloading or installing additional language packs will require your explicit permission.");
+            ui.label("Additional OCR language downloads are not implemented in this build. Supply the required .traineddata files in the Tesseract tessdata folder; the bundled package includes English only.");
 
             ui.add_space(14.0);
             ui.separator();
