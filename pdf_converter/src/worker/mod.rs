@@ -4,7 +4,7 @@
 //! references are persisted to SQLite; file contents and passwords are not.
 
 use crate::{
-    conversion::output_pipeline::{generate_word_document, suggested_word_path},
+    conversion::output_pipeline::{generate_word_document_with_progress, suggested_word_path},
     core::models::{AppMode, ConversionMethod, JobItem},
     engine::{
         layout_pipeline::PageLayoutStore,
@@ -772,7 +772,13 @@ fn run_worker(
                     *method,
                 );
 
-                match generate_word_document(&store, *method, &output_path) {
+                send_status_progress(&sender, completed_units, total_units,
+                    format!("Writing {} .docx pages for {}", method.label(), item.display_name));
+                match generate_word_document_with_progress(&store, *method, &output_path, |page, total| {
+                    send_activity_progress(&sender,
+                        (completed_units as f32 + 0.4 + 0.5 * page as f32 / total.max(1) as f32) / total_units as f32,
+                        format!("Writing {} .docx page {page} of {total}: {}", method.label(), item.display_name));
+                }) {
                     Ok(report) => {
                         conversion_result = Some(Ok(report));
                         break;
