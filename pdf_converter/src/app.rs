@@ -70,7 +70,7 @@ pub struct PdfConverterApp {
 
 impl PdfConverterApp {
     pub fn new() -> Self {
-        let (settings, mut settings_status) = match AppSettings::load() {
+        let (mut settings, mut settings_status) = match AppSettings::load() {
             Ok(settings) => (settings, "Settings loaded.".to_string()),
             Err(error) => (
                 AppSettings::default(),
@@ -82,6 +82,9 @@ impl PdfConverterApp {
             .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
             .filter(|path| path.is_file());
         let configured_pdfium = settings.pdfium_library_path.clone().or(bundled_pdfium);
+        if settings.pdfium_library_path.is_none() {
+            settings.pdfium_library_path = configured_pdfium.clone();
+        }
         let mut pdfium_renderer = None;
         if let Some(path) = configured_pdfium.as_deref() {
             match PdfiumRenderer::from_library_path(path) {
