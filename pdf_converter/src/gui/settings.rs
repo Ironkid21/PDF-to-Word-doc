@@ -78,7 +78,7 @@ pub fn show(
             ui.add_space(14.0);
             ui.separator();
             ui.heading("OCR engine");
-            ui.label("Tesseract runs locally and works offline. The Windows package includes the English OCR model; other language models can be supplied separately.");
+            ui.label("Tesseract runs locally and works offline. The Windows package includes English; additional models can be downloaded from this page with your permission.");
             ui.horizontal(|ui| {
                 ui.label("Tesseract executable");
                 ui.add(egui::TextEdit::singleline(tesseract_path).desired_width(360.0));
