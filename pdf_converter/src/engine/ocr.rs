@@ -174,6 +174,8 @@ impl TesseractEngine {
 
         let tessdata_directory = user_tessdata_directory()
             .filter(|directory| directory_has_traineddata(directory))
+            .or_else(|| std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from)
+                .filter(|directory| directory.is_dir()))
             .or_else(|| executable.parent()
                 .map(|parent| parent.join("tessdata"))
                 .filter(|directory| directory.is_dir()));

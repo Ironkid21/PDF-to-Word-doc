@@ -127,7 +127,7 @@ pub fn show(
                 if language_download_in_progress {
                     ui.label("Downloading selected OCR models…");
                 } else if ui.button("Download missing language models").clicked() {
-                    action = Some(SettingsAction::DownloadLanguagePacks(missing));
+                    action = Some(SettingsAction::DownloadLanguagePacks(requested));
                     ui.label("This click authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
                 } else {
                     ui.label("Clicking the button authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
