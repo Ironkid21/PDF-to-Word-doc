@@ -4,8 +4,8 @@
 
 - GUI: egui + eframe.
 - PDF structure and first-pass extraction: lopdf 0.48 with sequential page parsing, selectable text extraction, inherited page boxes/rotation, image XObject metadata and bounded page-content parsing for page-resource image invocations. Simple axis-aligned repeated invocations are recorded independently in content-stream order.
-- PDF rendering: pdfium-render 0.9.7 with runtime-bound Pdfium DLL. The wrapper renders selected pages one at a time; the user must supply a compatible native library.
-- OCR: Tesseract through a Rust-managed external process. Existing installations and installed language packs are detected. The resilient page OCR pipeline reports individual page failures and continues; missing language resources remain user-action errors.
+- PDF rendering: pdfium-render 0.9.7 with runtime-bound Pdfium DLL. The portable Windows package stages PDFium build 8179 to match the pdfium_8179 bindings and auto-loads it beside the executable; a configured override remains supported.
+- OCR: Tesseract 5.5.3 through a Rust-managed external process. The portable Windows package stages the runtime and English traineddata after SHA-256 verification of the upstream installer. The adapter discovers the app-local executable and explicit tessdata directory before checking system installs. Additional language packs remain user-supplied.
 - Shared intermediate model: page-oriented document model with text spans/styles, source provenance, page geometry, image inventory, tables, columns, reading-order fields and OCR boxes.
 - Layout storage: one JSON page model at a time in a temporary disk-backed workspace.
 - Word generation: in-repository streaming OOXML writer builds editable DOCX package parts with zip::ZipWriter. It emits document XML directly to the temporary ZIP file and loads one page model at a time. Color_Table emits sentence rows incrementally through a callback rather than retaining a page-wide sentence collection; the current page's styled character scan remains page-scoped. Color_Source emits page sections, text runs, modelled tables and supported embedded JPEG images. Axis-aligned page-resource image invocations become separate page-relative Word drawings; repeated instances reuse one JPEG media part. Unique JPEG payloads are spooled to a temporary disk workspace and streamed into the final ZIP after document XML, avoiding document-wide image-byte retention in RAM. This is not legacy DOC export.
@@ -46,6 +46,10 @@
 8. Validation, performance, security and Windows packaging.
 
 ## Worker process integration
+
+- [x] Emit page-by-page extraction and OCR activity progress events so long-running PDFs do not appear idle during pre-export work.
+- [x] Bundle a pinned PDFium runtime and Tesseract 5.5.3 with English traineddata in the Windows CI package.
+- [ ] Add explicit user-consent flow for obtaining additional OCR language models.
 
 - [x] Launch conversion through a supervised `--worker` child process.
 - [x] Forward JSON Lines worker events to the existing GUI event receiver.
