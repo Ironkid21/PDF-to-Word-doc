@@ -105,6 +105,11 @@ impl PdfConverterApp {
                 }
             }
         }
+        if tesseract_engine.as_ref().is_some_and(|engine| {
+            !engine.missing_languages(&settings.ocr_languages).is_empty()
+        }) {
+            tesseract_engine = None;
+        }
         if tesseract_engine.is_none() {
             if let Ok(Some(engine)) = TesseractEngine::discover() {
                 tesseract_engine = Some(engine);

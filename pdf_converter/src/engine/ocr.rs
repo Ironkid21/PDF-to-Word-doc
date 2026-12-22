@@ -1,9 +1,8 @@
-//! Offline OCR adapter for an already-installed Tesseract executable.
+//! Offline OCR adapter for a portable or already-installed Tesseract executable.
 //!
-//! This module never downloads or installs Tesseract or language packs. It
-//! detects an existing installation, checks its installed traineddata files,
-//! and returns a structured missing-language error for the UI to handle with
-//! an explicit user-permission step.
+//! The Windows release package includes Tesseract and the English traineddata.
+//! Additional language models remain local user-supplied resources; this module
+//! never downloads or installs language packs.
 
 use anyhow::{anyhow, Context, Result};
 use std::{

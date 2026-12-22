@@ -8,7 +8,7 @@ This repository is under active development. It is **not yet a completed PDF-to-
 
 Implemented foundation and engine components:
 
-- Rust desktop window using egui + eframe, with a five-stage wizard and dark theme.
+- Rust desktop window using egui + eframe, with a four-step conversion wizard and a Scale-inspired cool dark theme.
 - Standalone/LAN mode selection UI.
 - File selection, drag-and-drop, recursive folder selection and one-ZIP submission validation.
 - Submission-item accounting: each selected PDF, folder or ZIP counts as one item toward the 30-item limit; only one ZIP is accepted per submission.
@@ -80,7 +80,7 @@ Both Word generators produce final editable DOCX outputs and stream the OOXML pa
 
 ## Project decisions
 
-See docs/PRODUCT_REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/TECHNICAL_ROADMAP.md, docs/KNOWN_LIMITATIONS.md and docs/ACCEPTANCE_TEST_PLAN.md.
+See DESIGN.md for the visual system, plus docs/PRODUCT_REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/TECHNICAL_ROADMAP.md, docs/KNOWN_LIMITATIONS.md and docs/ACCEPTANCE_TEST_PLAN.md.
 
 ## Publish to GitHub
 
