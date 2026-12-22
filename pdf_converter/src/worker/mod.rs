@@ -919,20 +919,32 @@ fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<Str
 }
 
 fn resolve_tesseract(settings: &AppSettings) -> (Option<TesseractEngine>, Option<String>) {
-    if let Some(path) = settings.tesseract_executable_path.as_deref() {
-        return match TesseractEngine::from_executable(path) {
-            Ok(engine) => (Some(engine), None),
-            Err(error) => (
-                None,
-                Some(format!("Configured Tesseract executable could not be loaded: {error:#}")),
-            ),
-        };
+    let configured = settings.tesseract_executable_path.as_deref()
+        .and_then(|path| TesseractEngine::from_executable(path).ok());
+    if let Some(engine) = configured.as_ref() {
+        if engine.missing_languages(&settings.ocr_languages).is_empty() {
+            return (configured, None);
+        }
+    }
+
+    // A previous settings file may point at a system Tesseract that lacks the
+    // selected models. Prefer the app-local portable runtime before giving up.
+    let bundled_path = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tesseract.exe")));
+    if let Some(path) = bundled_path.filter(|path| path.is_file()) {
+        if let Ok(engine) = TesseractEngine::from_executable(&path) {
+            if engine.missing_languages(&settings.ocr_languages).is_empty() {
+                return (Some(engine), None);
+            }
+        }
     }
 
     match TesseractEngine::discover() {
         Ok(Some(engine)) => (Some(engine), None),
-        Ok(None) => (None, None),
-        Err(error) => (None, Some(format!("Tesseract discovery failed: {error:#}"))),
+        Ok(None) => configured.map(|engine| (Some(engine), None))
+            .unwrap_or((None, None)),
+        Err(error) => configured.map(|engine| (Some(engine), None))
+            .unwrap_or((None, Some(format!("Tesseract discovery failed: {error:#}")))),
     }
 }
 
