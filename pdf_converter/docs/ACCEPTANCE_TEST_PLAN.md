@@ -51,6 +51,11 @@ Record the application build/commit, Windows version, input PDF, selected output
 | A27 | Worker cancellation and timeout | Worker receives cooperative cancellation and is forcibly terminated after the configured grace period if unresponsive. | Automated supervisor coverage; native OCR cancellation check pending |
 | A28 | Unexpected worker-process crash | Kill the worker during a multi-file job; verify no completed checkpoint is repeated, the supervisor restarts no more than twice, and the remaining work resumes from SQLite. | Unit policy coverage; Windows crash-injection test pending |
 | A29 | LAN host restart during upload/processing | Restart the host after a complete upload and during conversion; verify durable input reconciliation, interrupted-job resume from Job History, and reconnect/download after results are retained. | Durable storage/reconciliation implementation; two-PC Windows test pending |
+| A30 | Clean Windows 10/11 x64 machine without office/OCR software installed | Portable package launches, loads its bundled PDFium and Tesseract runtimes, and performs English OCR without installing LibreOffice, Microsoft Word, PDFium or Tesseract separately. | Not run |
+| A31 | Missing multilingual OCR model with internet available | Settings identifies the missing selected model; only after the user clicks Download does the app fetch the pinned model into AppData, validate it with Tesseract and use it offline on the next conversion. | Not run |
+| A32 | Missing multilingual OCR model without internet | The app reports the download failure clearly, does not block digital-text conversion, and continues to support already-installed models. | Not run |
+| A33 | Long digital/scanned PDF progress | Progress and status update page by page during extraction, OCR and DOCX writing; the percentage never moves backwards when status-only events arrive. | Automated callback tests; Windows end-to-end check pending |
+| A34 | New Run and output-format clarity | New Run always opens Add Files; Method, Processing and Results clearly identify editable .docx output and do not imply that native .doc is available. | Not run |
 
 ## Visual review criteria
 
