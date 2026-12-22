@@ -70,11 +70,13 @@ jobs:
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/chromium/pdfium/main/LICENSE' -OutFile (Join-Path $licenseDir 'PDFium-Upstream-LICENSE.txt')
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/DanBloomberg/leptonica/4af068b56a9674da915debea4ed7e1b9885b17e8/leptonica-license.txt' -OutFile (Join-Path $licenseDir 'Leptonica-LICENSE.txt')
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata/main/LICENSE' -OutFile (Join-Path $licenseDir 'Tesseract-English-Model-LICENSE.txt')
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/LICENSE' -OutFile (Join-Path $licenseDir 'Tesseract-Fast-Model-LICENSE.txt')
           @'
           PDFium source: https://pdfium.googlesource.com/pdfium/ (BSD-style upstream license; see PDFium-Upstream-LICENSE.txt).
           PDFium binary distribution: https://github.com/bblanchon/pdfium-binaries (build 8179; see its included distribution license).
           Tesseract OCR: https://github.com/tesseract-ocr/tesseract (version 5.5.3; Apache-2.0).
           English traineddata: https://github.com/tesseract-ocr/tessdata (Apache-2.0).
+          Optional language models: https://github.com/tesseract-ocr/tessdata_fast (Apache-2.0; pinned revision 87416418657359cb625c412a48b6e1d6d41c29bd).
           Leptonica: https://github.com/DanBloomberg/leptonica (BSD-2-Clause).
           The Tesseract installer may include additional third-party runtime libraries; consult the corresponding upstream license files included in the Tesseract installation folder.
           '@ | Set-Content -Path (Join-Path $licenseDir 'THIRD-PARTY-NOTICES.txt') -Encoding UTF8
