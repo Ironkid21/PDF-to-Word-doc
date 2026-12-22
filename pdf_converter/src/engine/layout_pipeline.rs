@@ -12,7 +12,7 @@ use crate::engine::{
     ocr_pipeline::{
         recognize_candidate_pages_resilient, OcrPageOutcome, PdfOcrSummary,
     },
-    pdf_reader::{inspect_pdf, PdfInspectionSummary},
+    pdf_reader::{inspect_pdf_with_progress, PdfInspectionSummary},
     pdf_renderer::{PdfRenderOptions, PdfiumRenderer},
 };
 use anyhow::{bail, Context, Result};
@@ -33,6 +33,14 @@ pub struct PageLayoutStore {
 impl PageLayoutStore {
     /// Parses a PDF and immediately spools each page model to disk.
     pub fn from_pdf(pdf_path: &Path) -> Result<Self> {
+        Self::from_pdf_with_progress(pdf_path, |_, _| {})
+    }
+
+    /// Parses and spools pages while reporting completed extraction work.
+    pub fn from_pdf_with_progress<P>(pdf_path: &Path, mut on_progress: P) -> Result<Self>
+    where
+        P: FnMut(usize, usize),
+    {
         let workspace = tempfile::Builder::new()
             .prefix("pdf-converter-layout-")
             .tempdir()
@@ -40,13 +48,13 @@ impl PageLayoutStore {
         let workspace_path = workspace.path().to_path_buf();
         let mut page_numbers = Vec::new();
 
-        let inspection = inspect_pdf(pdf_path, |extracted_page| {
+        let inspection = inspect_pdf_with_progress(pdf_path, |extracted_page| {
             let page_number = extracted_page.page_number;
             let model = PageLayoutModel::from_extracted_page(extracted_page);
             write_page_model(&workspace_path, &model)?;
             page_numbers.push(page_number);
             Ok(())
-        })?;
+        }, |completed, total| on_progress(completed, total))?;
 
         let document = DocumentLayoutModel::from_inspection(&inspection);
 

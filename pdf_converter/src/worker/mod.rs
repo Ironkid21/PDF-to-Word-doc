@@ -549,7 +549,20 @@ fn run_worker(
 
         let failures_before_file = failed_operations;
 
-        let store = match PageLayoutStore::from_pdf(&item.path) {
+        send_status_progress(
+            &sender,
+            completed_units,
+            total_units,
+            format!("Inspecting PDF and extracting page data: {}", item.display_name),
+        );
+        let store = match PageLayoutStore::from_pdf_with_progress(&item.path, |page, total| {
+            send_status_progress(
+                &sender,
+                completed_units,
+                total_units,
+                format!("Extracting page {page} of {total}: {}", item.display_name),
+            );
+        }) {
             Ok(store) => store,
             Err(error) => {
                 failed_operations += methods.len();
