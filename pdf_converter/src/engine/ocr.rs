@@ -172,36 +172,59 @@ impl TesseractEngine {
         let version = combined.lines().next().unwrap_or("Tesseract (version unknown)")
             .trim().to_string();
 
-        let tessdata_directory = user_tessdata_directory()
-            .filter(|directory| directory_has_traineddata(directory))
-            .or_else(|| std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from)
-                .filter(|directory| directory.is_dir()))
-            .or_else(|| executable.parent()
-                .map(|parent| parent.join("tessdata"))
-                .filter(|directory| directory.is_dir()));
-        let mut language_command = Command::new(&executable);
-        language_command.arg("--list-langs");
-        if let Some(directory) = tessdata_directory.as_ref() {
-            language_command.arg("--tessdata-dir").arg(directory);
+        let mut candidates = Vec::new();
+        if let Some(directory) = user_tessdata_directory()
+            .filter(|directory| directory_has_traineddata(directory)) {
+            candidates.push(directory);
         }
-        let languages_output = language_command
-            .output()
-            .with_context(|| {
-                format!("Could not list languages from Tesseract at {}", executable.display())
-            })?;
-
-        if !languages_output.status.success() {
-            return Err(anyhow!(
-                "Tesseract language inventory failed: {}",
-                String::from_utf8_lossy(&languages_output.stderr).trim()
-            ));
+        if let Some(directory) = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from)
+            .filter(|directory| directory.is_dir()) {
+            if !candidates.contains(&directory) { candidates.push(directory); }
+        }
+        if let Some(directory) = executable.parent()
+            .map(|parent| parent.join("tessdata"))
+            .filter(|directory| directory.is_dir()) {
+            if !candidates.contains(&directory) { candidates.push(directory); }
         }
 
-        let mut language_text = String::from_utf8_lossy(&languages_output.stdout).to_string();
-        language_text.push('\n');
-        language_text.push_str(&String::from_utf8_lossy(&languages_output.stderr));
+        let mut tessdata_directory = None;
+        let mut available_languages = BTreeSet::new();
+        for directory in candidates {
+            let output = Command::new(&executable)
+                .arg("--list-langs")
+                .arg("--tessdata-dir")
+                .arg(&directory)
+                .output();
+            if let Ok(output) = output {
+                if output.status.success() {
+                    let mut language_text = String::from_utf8_lossy(&output.stdout).to_string();
+                    language_text.push('\n');
+                    language_text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    let languages = parse_language_list(&language_text);
+                    if !languages.is_empty() {
+                        tessdata_directory = Some(directory);
+                        available_languages = languages;
+                        break;
+                    }
+                }
+            }
+        }
 
-        let available_languages = parse_language_list(&language_text);
+        // Let Tesseract use its normal environment/install lookup if none of
+        // the explicit directories supplied a loadable model. A valid
+        // executable with no models remains discoverable so Settings can
+        // offer the opt-in per-user model download.
+        if available_languages.is_empty() {
+            if let Ok(output) = Command::new(&executable).arg("--list-langs").output() {
+                if output.status.success() {
+                    let mut language_text = String::from_utf8_lossy(&output.stdout).to_string();
+                    language_text.push('\n');
+                    language_text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    available_languages = parse_language_list(&language_text);
+                }
+            }
+        }
+
         Ok(Some(Self {
             executable,
             version,
