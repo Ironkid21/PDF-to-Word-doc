@@ -119,10 +119,20 @@ impl PdfConverterApp {
                 }
             }
         }
-        if tesseract_engine.as_ref().is_some_and(|engine| {
+        let needs_ocr_fallback = tesseract_engine.as_ref().map_or(true, |engine| {
             !engine.missing_languages(&settings.ocr_languages).is_empty()
-        }) {
-            tesseract_engine = None;
+        });
+        if needs_ocr_fallback {
+            let bundled_tesseract = std::env::current_exe().ok()
+                .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tesseract.exe")))
+                .filter(|path| path.is_file());
+            if let Some(path) = bundled_tesseract {
+                if let Ok(engine) = TesseractEngine::from_executable(&path) {
+                    if engine.missing_languages(&settings.ocr_languages).is_empty() {
+                        tesseract_engine = Some(engine);
+                    }
+                }
+            }
         }
         if tesseract_engine.is_none() {
             if let Ok(Some(engine)) = TesseractEngine::discover() {
