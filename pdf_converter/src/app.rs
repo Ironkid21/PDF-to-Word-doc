@@ -751,7 +751,7 @@ impl PdfConverterApp {
         }
     }
 
-    fn apply_settings_action(&mut self, action: SettingsAction) {
+    fn apply_settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
         match action {
             SettingsAction::ValidatePdfium(path) => {
                 if self.pdfium_renderer.is_some() {
@@ -803,6 +803,7 @@ impl PdfConverterApp {
                     .map(|engine| engine.executable().to_path_buf())
                     .or_else(|| self.settings.tesseract_executable_path.clone());
                 let (sender, receiver) = mpsc::channel();
+                let repaint_context = ctx.clone();
                 self.language_download_receiver = Some(receiver);
                 self.settings_status = format!("Downloading OCR models: {}. This may take a few minutes.", languages.join(", "));
                 thread::spawn(move || {
@@ -817,6 +818,7 @@ impl PdfConverterApp {
                         Ok((directory, languages))
                     })().map_err(|error| format!("{error:#}"));
                     let _ = sender.send(result);
+                    repaint_context.request_repaint();
                 });
             }
             SettingsAction::Save => self.save_settings(),
@@ -891,7 +893,7 @@ impl PdfConverterApp {
         );
 
         if let Some(action) = action {
-            self.apply_settings_action(action);
+            self.apply_settings_action(action, ctx);
         }
     }
 
