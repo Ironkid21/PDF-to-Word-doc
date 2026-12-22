@@ -48,6 +48,11 @@ jobs:
           if ($install.ExitCode -ne 0 -or -not (Test-Path (Join-Path $installedTesseractDir 'tesseract.exe'))) { throw "Tesseract staging failed (exit code $($install.ExitCode))." }
           Copy-Item $installedTesseractDir $tesseractDir -Recurse
           if (-not (Test-Path (Join-Path $tesseractDir 'tessdata/eng.traineddata'))) { throw 'English OCR traineddata is missing from the Tesseract package.' }
+          $tesseractExe = Join-Path $tesseractDir 'tesseract.exe'
+          $tesseractVersion = & $tesseractExe --version 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "The staged Tesseract executable failed its version check: $tesseractVersion" }
+          $tesseractLanguages = @(& $tesseractExe --list-langs --tessdata-dir (Join-Path $tesseractDir 'tessdata') 2>&1)
+          if ($LASTEXITCODE -ne 0 -or $tesseractLanguages -notcontains 'eng') { throw "The staged Tesseract runtime cannot load the English model: $($tesseractLanguages -join '; ')" }
           $archive = Join-Path $runtimeRoot 'pdfium-win-x64.tgz'
           $extract = Join-Path $runtimeRoot 'pdfium'
           Invoke-WebRequest -Uri 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8179/pdfium-win-x64.tgz' -OutFile $archive
