@@ -77,10 +77,9 @@ pub enum OcrError {
 }
 
 impl TesseractEngine {
-    /// Finds a Tesseract installation without downloading or installing one.
+    /// Finds the portable runtime beside the application first, then machine installs.
     ///
-    /// Search order: TESSERACT_EXE, the conventional per-user Windows install
-    /// folder, Program Files locations, then the executable on PATH.
+    /// TESSERACT_EXE remains an explicit override; no executable or model is downloaded.
     pub fn discover() -> Result<Option<Self>> {
         let mut candidates = Vec::<PathBuf>::new();
 
