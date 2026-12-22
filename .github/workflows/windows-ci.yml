@@ -49,9 +49,10 @@ jobs:
           Optional external components:
           - PDFium DLL for page rendering and OCR input.
           - Tesseract with the required language data for OCR.
-          - LibreOffice for legacy .doc export.
+          - No office suite is required for native .docx generation.
 
-          The application does not bundle, install or download these components.
+          Native binary .doc export is not yet implemented. Do not rename .docx files to .doc.
+          The application does not bundle, install or download optional components.
           See README.md for setup details and current limitations.
           '@ | Set-Content -Path (Join-Path $packageDir 'PACKAGE-README.txt') -Encoding UTF8
           Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath (Join-Path $env:RUNNER_TEMP 'PDF-to-Word-Windows-x64.zip') -Force
