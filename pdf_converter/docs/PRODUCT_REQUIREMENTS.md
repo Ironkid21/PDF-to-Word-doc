@@ -1,7 +1,7 @@
 # Product Requirements (baseline)
 
 ## Purpose
-Windows-only, Rust desktop application converting digital, scanned and mixed PDFs into editable legacy Word `.doc` files. No translation, paraphrasing or silent content rewriting.
+Windows-only, Rust desktop application converting digital, scanned and mixed PDFs into editable Word documents (`.docx`, with genuine offline legacy `.doc` output as a required capability). No translation, paraphrasing or silent content rewriting.
 
 ## Modes
 - Standalone: local processing, offline capable.
@@ -11,7 +11,7 @@ Windows-only, Rust desktop application converting digital, scanned and mixed PDF
 - Color_Table: new editable table; one complete sentence per row; retain standalone numbers and original text colours; OCR text from images is inserted in reading order; do not recreate images.
 - Color_Source: reconstruct original layout, page geometry, tables, images, colours, fonts and formatting as closely as possible while keeping content editable wherever practical.
 - Both: two separate documents in separate method folders.
-- Final output must be genuine `.doc` unless the client requests another format.
+- Final output must support editable `.docx` and genuine binary Word 97–2003 `.doc` formats, generated offline without requiring Microsoft Word or LibreOffice. A `.doc` file must be a valid MS-DOC Compound File Binary document, never a renamed DOCX/RTF file.
 
 ## Wizard
 1. Welcome / mode selection.
