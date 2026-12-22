@@ -303,12 +303,20 @@ impl TesseractEngine {
             if copied { continue; }
         }
 
+        let installed_languages = Self::from_executable(&self.executable)
+            .map(|engine| engine.available_languages)
+            .unwrap_or_default();
+
         const TESSDATA_FAST_REVISION: &str = "87416418657359cb625c412a48b6e1d6d41c29bd";
         const MAX_MODEL_BYTES: u64 = 100 * 1024 * 1024;
         for language in requested {
             let destination = target.join(format!("{language}.traineddata"));
-            if destination.is_file() && fs::metadata(&destination).map(|m| m.len() > 1024).unwrap_or(false) {
+            if installed_languages.contains(language) {
                 continue;
+            }
+            // A previous interrupted or corrupt download must not block retry.
+            if destination.exists() {
+                fs::remove_file(&destination)?;
             }
             let temporary = target.join(format!(".{language}.{}.download", uuid::Uuid::new_v4()));
             let url = format!(
