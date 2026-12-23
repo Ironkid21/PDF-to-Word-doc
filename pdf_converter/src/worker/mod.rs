@@ -811,6 +811,18 @@ fn run_worker(
             match conversion_result.expect("conversion loop always records a result") {
                 Ok(report) => {
                     outputs_created += 1;
+                    let mut notes = report.docx_report.page_warnings.clone();
+                    if *method == ConversionMethod::WordConversion && report.docx_report.image_assets_not_embedded > 0 {
+                        notes.push(format!("{} image(s) could not be embedded and are missing from the output.", report.docx_report.image_assets_not_embedded));
+                    }
+                    if report.docx_report.invalid_xml_characters_replaced > 0 {
+                        notes.push(format!("{} character(s) not allowed in Word files were replaced.", report.docx_report.invalid_xml_characters_replaced));
+                    }
+                    if !notes.is_empty() {
+                        let message = format!("{}: {}", method.label(), notes.join(" | "));
+                        let _ = sender.send(WorkerEvent::Warning { input_name: item.display_name.clone(), message: message.clone() });
+                        record_history_event(&sender, &mut history, &job_id, Some(one_based_file_index), "warning", Some(*method), &message);
+                    }
                     let final_path = report.output_path;
                     if let Some(store) = history.as_mut() {
                         if let Err(error) = store.record_completed_method_output(

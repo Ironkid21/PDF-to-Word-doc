@@ -9,7 +9,7 @@
 //! .doc output is a separate, not-yet-implemented format requirement.
 
 use crate::engine::{
-    document_model::{GlyphPosition, PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},
+    document_model::{GlyphPosition, PageLayoutModel, TableElement, TextBlock, TextBlockKind, TextSpan, TextStyle},
     layout_pipeline::PageLayoutStore,
 };
 use anyhow::{anyhow, Context, Result};
@@ -57,6 +57,7 @@ pub struct DocxGenerationReport {
     pub merged_table_cells_not_reconstructed: usize,
     pub invalid_xml_characters_replaced: usize,
     pub warning_count: usize,
+    pub page_warnings: Vec<String>,
 }
 
 impl DocxGenerationReport {
@@ -108,14 +109,16 @@ where
             report.image_assets_not_embedded += page.images.len();
             report.warning_count += page.warnings.len();
 
-            let page_spans = page_spans_for_sentence_table(&page);
-            super::sentence_splitter::for_each_styled_sentence(&page_spans, |sentence| {
-                write_table_row(writer, &sentence, &mut report)?;
-                report.sentence_row_count += 1;
-                report.paragraph_count += 1;
-                any_sentence = true;
-                Ok::<(), anyhow::Error>(())
-            })?;
+            collect_page_warnings(&mut report, &page);
+            for segment in page_segments_for_sentence_table(&page) {
+                super::sentence_splitter::for_each_styled_sentence(&segment, |sentence| {
+                    write_table_row(writer, &sentence, &mut report)?;
+                    report.sentence_row_count += 1;
+                    report.paragraph_count += 1;
+                    any_sentence = true;
+                    Ok::<(), anyhow::Error>(())
+                })?;
+            }
             completed_pages += 1;
             on_progress(completed_pages, total_pages);
             Ok(())
@@ -307,6 +310,7 @@ where
                 }
             }
             report.warning_count += page.warnings.len();
+            collect_page_warnings(&mut report, &page);
 
             let is_last_page = page_index + 1 == page_numbers.len();
             if is_last_page {
@@ -390,24 +394,64 @@ fn write_anchored_jpeg<W: Write>(
     Ok(())
 }
 
-fn page_spans_for_sentence_table(page: &PageLayoutModel) -> Vec<TextSpan> {
+/// Text runs that sentences must not cross: each reconstructed paragraph and
+/// table cell. Unreconstructed lines are still joined so that a wrapped
+/// sentence stays in one row.
+fn page_segments_for_sentence_table(page: &PageLayoutModel) -> Vec<Vec<TextSpan>> {
     let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
     blocks.sort_by_key(|block| block.reading_order);
+    let mut tables = page.tables.iter().collect::<Vec<_>>();
+    tables.sort_by_key(|table| table.reading_order);
+    let mut tables = tables.into_iter().peekable();
 
-    let mut page_spans = Vec::new();
+    fn flush(current: &mut Vec<TextSpan>, segments: &mut Vec<Vec<TextSpan>>) {
+        if !current.is_empty() {
+            segments.push(std::mem::take(current));
+        }
+    }
+    fn push_table(table: &TableElement, segments: &mut Vec<Vec<TextSpan>>) {
+        let mut cells = table.cells.iter().collect::<Vec<_>>();
+        cells.sort_by_key(|cell| (cell.row, cell.column));
+        segments.extend(cells.into_iter().filter(|cell| !cell.text.is_empty()).map(|cell| cell.text.clone()));
+    }
+
+    let mut segments = Vec::new();
+    let mut current: Vec<TextSpan> = Vec::new();
     for block in blocks {
+        while let Some(table) = tables.next_if(|table| table.reading_order <= block.reading_order) {
+            flush(&mut current, &mut segments);
+            push_table(table, &mut segments);
+        }
         if block.spans.is_empty() {
             continue;
         }
-        if !page_spans.is_empty() {
-            page_spans.push(TextSpan {
-                text: " ".to_string(),
-                style: TextStyle::default(),
-            });
+        let is_paragraph = block.kind == TextBlockKind::Paragraph;
+        if is_paragraph {
+            flush(&mut current, &mut segments);
         }
-        page_spans.extend(block.spans.iter().cloned());
+        if !current.is_empty() {
+            current.push(TextSpan { text: " ".to_string(), style: TextStyle::default() });
+        }
+        current.extend(block.spans.iter().cloned());
+        if is_paragraph {
+            flush(&mut current, &mut segments);
+        }
     }
-    page_spans
+    flush(&mut current, &mut segments);
+    for table in tables {
+        push_table(table, &mut segments);
+    }
+    segments
+}
+
+/// Keeps a bounded list of page warnings so the worker can show them.
+fn collect_page_warnings(report: &mut DocxGenerationReport, page: &PageLayoutModel) {
+    for warning in &page.warnings {
+        if report.page_warnings.len() >= 20 {
+            break;
+        }
+        report.page_warnings.push(format!("Page {}: {warning}", page.page_number));
+    }
 }
 
 fn write_streaming_package<F>(output_path: &Path, write_document: F) -> Result<()>
@@ -599,10 +643,23 @@ fn write_glyph_positioned_lines<W: Write>(
         let indent = ((first_x - page_left).max(0.0) * 20.0).round().clamp(0.0, 31680.0) as u32;
         let before_twips = (before * 20.0).round().clamp(0.0, 31680.0) as u32;
         writer.write_all(b"<w:p><w:pPr>")?;
-        if line_glyphs.len() > 1 {
+        let style = &source_styles[line_index];
+        // Keep adjacent glyphs in one run so words stay searchable and
+        // editable; tab only across a measurable horizontal gap.
+        let gap_limit = f64::from(style.font_size_points.unwrap_or(10.0)) * 0.15;
+        let mut segments: Vec<(f64, String)> = Vec::new();
+        let mut previous_end = f64::NEG_INFINITY;
+        for glyph in &line_glyphs {
+            match segments.last_mut() {
+                Some((_, text)) if glyph.x - previous_end <= gap_limit => text.push_str(&glyph.text),
+                _ => segments.push((glyph.x, glyph.text.clone())),
+            }
+            previous_end = glyph.x + glyph.advance_x;
+        }
+        if segments.len() > 1 {
             writer.write_all(b"<w:tabs>")?;
-            for glyph in line_glyphs.iter().skip(1) {
-                let position = ((glyph.x - page_left).max(0.0) * 20.0)
+            for (x, _) in segments.iter().skip(1) {
+                let position = ((x - page_left).max(0.0) * 20.0)
                     .round().clamp(1.0, 31680.0) as u32;
                 write!(writer, "<w:tab w:val=\"left\" w:pos=\"{position}\"/>")?;
             }
@@ -616,12 +673,11 @@ fn write_glyph_positioned_lines<W: Write>(
         }
         writer.write_all(b"</w:pPr>")?;
 
-        let style = &source_styles[line_index];
-        for (glyph_index, glyph) in line_glyphs.iter().enumerate() {
-            if glyph_index > 0 {
+        for (segment_index, (_, text)) in segments.into_iter().enumerate() {
+            if segment_index > 0 {
                 writer.write_all(b"<w:r><w:tab/></w:r>")?;
             }
-            write_run(writer, &TextSpan { text: glyph.text.clone(), style: style.clone() }, report)?;
+            write_run(writer, &TextSpan { text, style: style.clone() }, report)?;
         }
         writer.write_all(b"</w:p>")?;
     }
@@ -1366,6 +1422,50 @@ mod tests {
         assert!(xml.contains("<w:tab w:val=\"left\" w:pos=\"1760\"/>"));
         assert!(xml.contains("<w:t xml:space=\"preserve\">A</w:t>"));
         assert!(xml.contains("<w:t xml:space=\"preserve\">D</w:t>"));
+    }
+
+    #[test]
+    fn touching_glyphs_stay_in_one_editable_word() {
+        let block = TextBlock {
+            block_id: 1, kind: TextBlockKind::Paragraph, origin: crate::engine::document_model::TextOrigin::PdfTextLayer,
+            spans: vec![TextSpan { text: "Word".into(), style: TextStyle::default() }],
+            bounds: None, reading_order: 0, column_index: None, confidence: None,
+        };
+        let glyphs = "Word".chars().enumerate().map(|(index, character)| GlyphPosition {
+            source_line_index: 0, glyph_index: index as u32, text: character.to_string(),
+            x: 72.0 + 6.0 * index as f64, y: 720.0, advance_x: 6.0,
+        }).collect::<Vec<_>>();
+        let mut xml = Vec::new();
+        assert!(write_glyph_positioned_lines(
+            &mut xml, &block, &glyphs.iter().collect::<Vec<_>>(), Some(0.0), Some(792.0),
+            &mut None, &mut DocxGenerationReport::default(),
+        ).unwrap());
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.contains(">Word</w:t>"));
+        assert!(!xml.contains("<w:tab"));
+    }
+
+    #[test]
+    fn sentence_table_segments_keep_table_cells_and_paragraph_boundaries() {
+        let mut page = PageLayoutModel::from_extracted_page(crate::engine::pdf_reader::ExtractedPage {
+            page_number: 1, content_kind: crate::engine::pdf_reader::PageContentKind::DigitalText,
+            extracted_text: Some("Heading".into()), positioned_text: None,
+            geometry: crate::engine::pdf_reader::PageGeometry { media_box: None, crop_box: None, rotation_degrees: Some(0) },
+            images: Vec::new(), warnings: Vec::new(),
+        });
+        page.text_blocks[0].kind = TextBlockKind::Paragraph;
+        page.tables.push(TableElement {
+            table_id: 9, bounds: None, row_count: 1, column_count: 1, reading_order: 1,
+            cells: vec![crate::engine::document_model::TableCell {
+                row: 0, column: 0, row_span: 1, column_span: 1,
+                text: vec![TextSpan { text: "42".into(), style: TextStyle::default() }],
+                bounds: None, background: None, vertical_alignment: None,
+            }],
+        });
+        let text = page_segments_for_sentence_table(&page).iter()
+            .map(|segment| segment.iter().map(|span| span.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert_eq!(text, vec!["Heading", "42"]);
     }
 
     #[test]

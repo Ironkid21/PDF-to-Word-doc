@@ -585,6 +585,7 @@ impl PageLayoutModel {
         }
 
         self.rebuild_ocr_spatial_reading_order();
+        self.reconstruct_ocr_paragraphs();
         if let Some((mut table, _)) = inferred_table {
             let table_top = table.bounds
                 .filter(|bounds| bounds.coordinate_space == CoordinateSpace::PdfPoints)
@@ -600,7 +601,6 @@ impl PageLayoutModel {
             table.reading_order = u32::try_from(insertion_order).unwrap_or(u32::MAX);
             self.tables.push(table);
         }
-        self.reconstruct_ocr_paragraphs();
 
         if summary.duplicate_lines_suppressed > 0 {
             self.warnings.push(format!(
