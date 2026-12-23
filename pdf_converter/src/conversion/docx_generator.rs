@@ -5,8 +5,8 @@
 //! It loads one PageLayoutModel at a time from PageLayoutStore and does not
 //! build a document-wide DOCX object tree in memory.
 //!
-//! A DOCX is an intermediate editable OOXML document, not a legacy .doc file.
-//! The .doc exporter is a separate conversion stage.
+//! DOCX is the currently supported final Word format. Native binary Word 97–2003
+//! .doc output is a separate, not-yet-implemented format requirement.
 
 use crate::engine::{
     document_model::{GlyphPosition, PageLayoutModel, TableElement, TextBlock, TextSpan, TextStyle},
@@ -78,6 +78,17 @@ pub fn generate_bilingual_table_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
+    generate_bilingual_table_docx_with_progress(store, output_path, |_, _| {})
+}
+
+pub fn generate_bilingual_table_docx_with_progress<F>(
+    store: &PageLayoutStore,
+    output_path: &Path,
+    mut on_progress: F,
+) -> Result<DocxGenerationReport>
+where
+    F: FnMut(usize, usize),
+{
     ensure_docx_path(output_path)?;
 
     let mut report = DocxGenerationReport {
@@ -85,11 +96,13 @@ pub fn generate_bilingual_table_docx(
         ..DocxGenerationReport::default()
     };
 
+    let total_pages = report.page_count;
     write_streaming_package(output_path, |writer| {
         writer.write_all(DOCUMENT_XML_START)?;
 
         write_table_start(writer)?;
         let mut any_sentence = false;
+        let mut completed_pages = 0usize;
 
         store.for_each_page(|page| {
             report.image_assets_not_embedded += page.images.len();
@@ -103,6 +116,8 @@ pub fn generate_bilingual_table_docx(
                 any_sentence = true;
                 Ok::<(), anyhow::Error>(())
             })?;
+            completed_pages += 1;
+            on_progress(completed_pages, total_pages);
             Ok(())
         })?;
 
@@ -140,6 +155,17 @@ pub fn generate_word_conversion_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
+    generate_word_conversion_docx_with_progress(store, output_path, |_, _| {})
+}
+
+pub fn generate_word_conversion_docx_with_progress<F>(
+    store: &PageLayoutStore,
+    output_path: &Path,
+    mut on_progress: F,
+) -> Result<DocxGenerationReport>
+where
+    F: FnMut(usize, usize),
+{
     ensure_docx_path(output_path)?;
 
     let mut report = DocxGenerationReport {
@@ -297,6 +323,7 @@ pub fn generate_word_conversion_docx(
                 write_paragraph(writer, &[], &mut report)?;
                 report.paragraph_count += 1;
             }
+            on_progress(page_index + 1, page_numbers.len());
         }
 
         if page_numbers.is_empty() {
@@ -1041,11 +1068,25 @@ pub fn generate_and_validate_bilingual_table_docx(
     generate_bilingual_table_docx(store, output_path)
 }
 
+pub fn generate_and_validate_bilingual_table_docx_with_progress<F>(
+    store: &PageLayoutStore, output_path: &Path, on_progress: F,
+) -> Result<DocxGenerationReport>
+where F: FnMut(usize, usize) {
+    generate_bilingual_table_docx_with_progress(store, output_path, on_progress)
+}
+
 pub fn generate_and_validate_word_conversion_docx(
     store: &PageLayoutStore,
     output_path: &Path,
 ) -> Result<DocxGenerationReport> {
     generate_word_conversion_docx(store, output_path)
+}
+
+pub fn generate_and_validate_word_conversion_docx_with_progress<F>(
+    store: &PageLayoutStore, output_path: &Path, on_progress: F,
+) -> Result<DocxGenerationReport>
+where F: FnMut(usize, usize) {
+    generate_word_conversion_docx_with_progress(store, output_path, on_progress)
 }
 
 #[cfg(test)]
@@ -1453,5 +1494,33 @@ mod tests {
         assert_eq!(word_locale_code("eng"), None);
         assert_eq!(word_locale_code("en_GB"), Some("en-GB".into()));
         assert_eq!(word_locale_code("fr-FR"), Some("fr-FR".into()));
+    }
+
+    #[test]
+    fn bilingual_writer_reports_page_level_progress() {
+        let input = make_store_pdf("Progress test sentence.");
+        let store = PageLayoutStore::from_pdf(&input).unwrap();
+        let output = output_path("bilingual-progress");
+        let mut last = None;
+        generate_bilingual_table_docx_with_progress(&store, &output, |completed, total| {
+            last = Some((completed, total));
+        }).unwrap();
+        assert_eq!(last, Some((1, 1)));
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
+    }
+
+    #[test]
+    fn word_conversion_writer_reports_page_level_progress() {
+        let input = make_store_pdf("Progress test sentence.");
+        let store = PageLayoutStore::from_pdf(&input).unwrap();
+        let output = output_path("word-progress");
+        let mut last = None;
+        generate_word_conversion_docx_with_progress(&store, &output, |completed, total| {
+            last = Some((completed, total));
+        }).unwrap();
+        assert_eq!(last, Some((1, 1)));
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 }

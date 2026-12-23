@@ -1,13 +1,13 @@
-//! Offline OCR adapter for an already-installed Tesseract executable.
+//! Offline OCR adapter for a portable or already-installed Tesseract executable.
 //!
-//! This module never downloads or installs Tesseract or language packs. It
-//! detects an existing installation, checks its installed traineddata files,
-//! and returns a structured missing-language error for the UI to handle with
-//! an explicit user-permission step.
+//! The Windows release package includes Tesseract and the English traineddata.
+//! Additional models can be downloaded only through the explicit Settings
+//! permission action; normal discovery and conversion remain offline.
 
 use anyhow::{anyhow, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -23,6 +23,7 @@ pub struct TesseractEngine {
     executable: PathBuf,
     version: String,
     available_languages: BTreeSet<String>,
+    tessdata_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,15 +78,22 @@ pub enum OcrError {
 }
 
 impl TesseractEngine {
-    /// Finds a Tesseract installation without downloading or installing one.
+    /// Finds the portable runtime beside the application first, then machine installs.
     ///
-    /// Search order: TESSERACT_EXE, the conventional per-user Windows install
-    /// folder, Program Files locations, then the executable on PATH.
+    /// TESSERACT_EXE remains an explicit override. Discovery itself never downloads models.
     pub fn discover() -> Result<Option<Self>> {
         let mut candidates = Vec::<PathBuf>::new();
 
         if let Some(path) = std::env::var_os("TESSERACT_EXE") {
             candidates.push(PathBuf::from(path));
+        }
+
+        // Prefer the application-local portable runtime over machine-wide installs.
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                candidates.push(directory.join("tesseract").join("tesseract.exe"));
+                candidates.push(directory.join("ocr").join("tesseract.exe"));
+            }
         }
 
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -113,7 +121,6 @@ impl TesseractEngine {
             );
         }
 
-        // Command::new resolves this name through PATH on Windows.
         candidates.push(PathBuf::from("tesseract"));
 
         let mut visited = HashSet::new();
@@ -165,29 +172,64 @@ impl TesseractEngine {
         let version = combined.lines().next().unwrap_or("Tesseract (version unknown)")
             .trim().to_string();
 
-        let languages_output = Command::new(&executable)
-            .arg("--list-langs")
-            .output()
-            .with_context(|| {
-                format!("Could not list languages from Tesseract at {}", executable.display())
-            })?;
-
-        if !languages_output.status.success() {
-            return Err(anyhow!(
-                "Tesseract language inventory failed: {}",
-                String::from_utf8_lossy(&languages_output.stderr).trim()
-            ));
+        let mut candidates = Vec::new();
+        if let Some(directory) = user_tessdata_directory()
+            .filter(|directory| directory_has_traineddata(directory)) {
+            candidates.push(directory);
+        }
+        if let Some(directory) = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from)
+            .filter(|directory| directory.is_dir()) {
+            if !candidates.contains(&directory) { candidates.push(directory); }
+        }
+        if let Some(directory) = executable.parent()
+            .map(|parent| parent.join("tessdata"))
+            .filter(|directory| directory.is_dir()) {
+            if !candidates.contains(&directory) { candidates.push(directory); }
         }
 
-        let mut language_text = String::from_utf8_lossy(&languages_output.stdout).to_string();
-        language_text.push('\n');
-        language_text.push_str(&String::from_utf8_lossy(&languages_output.stderr));
+        let mut tessdata_directory = None;
+        let mut available_languages = BTreeSet::new();
+        for directory in candidates {
+            let output = Command::new(&executable)
+                .arg("--list-langs")
+                .arg("--tessdata-dir")
+                .arg(&directory)
+                .output();
+            if let Ok(output) = output {
+                if output.status.success() {
+                    let mut language_text = String::from_utf8_lossy(&output.stdout).to_string();
+                    language_text.push('\n');
+                    language_text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    let languages = parse_language_list(&language_text);
+                    if !languages.is_empty() {
+                        tessdata_directory = Some(directory);
+                        available_languages = languages;
+                        break;
+                    }
+                }
+            }
+        }
 
-        let available_languages = parse_language_list(&language_text);
+        // Let Tesseract use its normal environment/install lookup if none of
+        // the explicit directories supplied a loadable model. A valid
+        // executable with no models remains discoverable so Settings can
+        // offer the opt-in per-user model download.
+        if available_languages.is_empty() {
+            if let Ok(output) = Command::new(&executable).arg("--list-langs").output() {
+                if output.status.success() {
+                    let mut language_text = String::from_utf8_lossy(&output.stdout).to_string();
+                    language_text.push('\n');
+                    language_text.push_str(&String::from_utf8_lossy(&output.stderr));
+                    available_languages = parse_language_list(&language_text);
+                }
+            }
+        }
+
         Ok(Some(Self {
             executable,
             version,
             available_languages,
+            tessdata_directory,
         }))
     }
 
@@ -209,6 +251,129 @@ impl TesseractEngine {
             .filter(|language| !self.available_languages.contains(language.as_str()))
             .cloned()
             .collect()
+    }
+
+    pub fn tessdata_directory(&self) -> Option<&Path> {
+        self.tessdata_directory.as_deref()
+    }
+
+    /// Downloads only explicitly requested missing models into the current
+    /// user's AppData directory. Conversion remains fully offline unless the
+    /// user invokes this method from the Settings permission button.
+    pub fn download_language_models(&self, requested: &[String]) -> Result<PathBuf> {
+        let mut unique_requested = Vec::new();
+        for language in requested {
+            if !unique_requested.contains(language) {
+                unique_requested.push(language.clone());
+            }
+        }
+        if unique_requested.is_empty() {
+            return Err(anyhow!("Select at least one OCR language before downloading models."));
+        }
+        for language in &unique_requested {
+            if !is_valid_language_code(language) {
+                return Err(anyhow!("Invalid Tesseract language code '{language}'. Use codes such as eng, fra, deu or chi_sim."));
+            }
+        }
+
+        let target = user_tessdata_directory()
+            .ok_or_else(|| anyhow!("Windows LOCALAPPDATA is unavailable; cannot create a per-user OCR model folder."))?;
+        fs::create_dir_all(&target)
+            .with_context(|| format!("Could not create OCR model directory '{}'", target.display()))?;
+
+        // Keep the bundled English model and any already-installed selected
+        // models available after Tesseract switches to the per-user directory.
+        let bundled = std::env::current_exe().ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tessdata")));
+        let configured_tessdata = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from);
+        let mut preserve = BTreeSet::from(["eng".to_string()]);
+        preserve.extend(unique_requested.iter().cloned());
+        let mut installed_by_this_download = BTreeSet::new();
+        for language in preserve {
+            let destination = target.join(format!("{language}.traineddata"));
+            if destination.is_file() && fs::metadata(&destination).map(|m| m.len() > 1024).unwrap_or(false) {
+                continue;
+            }
+            let mut copied = false;
+            for source in [self.tessdata_directory.as_deref(), configured_tessdata.as_deref(), bundled.as_deref()].into_iter().flatten() {
+                let candidate = source.join(format!("{language}.traineddata"));
+                if candidate.is_file() && candidate != destination {
+                    fs::copy(&candidate, &destination).with_context(|| {
+                        format!("Could not copy existing OCR model '{}' into the user model folder", candidate.display())
+                    })?;
+                    installed_by_this_download.insert(language.clone());
+                    copied = true;
+                    break;
+                }
+            }
+            if copied { continue; }
+        }
+
+        let installed_languages = Self::from_executable(&self.executable)
+            .map(|engine| engine.available_languages)
+            .unwrap_or_default();
+
+        const TESSDATA_FAST_REVISION: &str = "87416418657359cb625c412a48b6e1d6d41c29bd";
+        const MAX_MODEL_BYTES: u64 = 100 * 1024 * 1024;
+        for language in &unique_requested {
+            let destination = target.join(format!("{language}.traineddata"));
+            if installed_languages.contains(language) {
+                continue;
+            }
+            // A previous interrupted or corrupt download must not block retry.
+            if destination.exists() {
+                fs::remove_file(&destination)?;
+            }
+            let temporary = target.join(format!(".{language}.{}.download", uuid::Uuid::new_v4()));
+            let url = format!(
+                "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{TESSDATA_FAST_REVISION}/{language}.traineddata"
+            );
+            let output = Command::new("curl.exe")
+                .args(["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "300", "--max-filesize", "100000000", "--retry", "2", "--retry-delay", "1", "--output"])
+                .arg(&temporary)
+                .arg(&url)
+                .output()
+                .with_context(|| "Could not start curl.exe to download the OCR language model. Windows curl is required for optional model downloads.")?;
+            if !output.status.success() {
+                let _ = fs::remove_file(&temporary);
+                return Err(anyhow!(
+                    "Could not download the '{language}' OCR model from the official Tesseract tessdata_fast repository: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let size = fs::metadata(&temporary)
+                .with_context(|| format!("Downloaded '{language}' OCR model is missing"))?.len();
+            if !(1024..=MAX_MODEL_BYTES).contains(&size) {
+                let _ = fs::remove_file(&temporary);
+                return Err(anyhow!("Downloaded '{language}' OCR model has an invalid size ({size} bytes)."));
+            }
+            if destination.exists() { fs::remove_file(&destination)?; }
+            fs::rename(&temporary, &destination)
+                .with_context(|| format!("Could not install the '{language}' OCR model into '{}'", target.display()))?;
+            installed_by_this_download.insert(language.clone());
+        }
+
+        let validated = match Self::from_executable(&self.executable) {
+            Ok(engine) => engine,
+            Err(error) => {
+                for language in &installed_by_this_download {
+                    let _ = fs::remove_file(target.join(format!("{language}.traineddata")));
+                }
+                return Err(anyhow!("Tesseract could not validate the downloaded OCR models; the new files were removed so you can retry: {error:#}"));
+            }
+        };
+        let still_missing = validated.missing_languages(&unique_requested);
+        if !still_missing.is_empty() {
+            for language in &still_missing {
+                let _ = fs::remove_file(target.join(format!("{language}.traineddata")));
+            }
+            return Err(anyhow!(
+                "Tesseract could not load the downloaded model(s): {}. The incomplete files were removed so you can retry.",
+                still_missing.join(", ")
+            ));
+        }
+
+        Ok(target)
     }
 
     /// Runs Tesseract on one already-rendered page image and returns word boxes
@@ -246,9 +411,12 @@ impl TesseractEngine {
         let stdout_capture = stdout_file.try_clone()?;
         let stderr_capture = stderr_file.try_clone()?;
 
-        let mut child = Command::new(&self.executable)
-            .arg(image_path)
-            .arg("-")
+        let mut command = Command::new(&self.executable);
+        command.arg(image_path).arg("-");
+        if let Some(directory) = self.tessdata_directory.as_ref() {
+            command.arg("--tessdata-dir").arg(directory);
+        }
+        let mut child = command
             .arg("-l")
             .arg(&language_argument)
             .arg("--oem")
@@ -310,6 +478,20 @@ fn wait_for_child(
             })
         }
     }
+}
+
+fn user_tessdata_directory() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))?;
+    Some(PathBuf::from(base).join("PDF-to-Word").join("Tesseract").join("tessdata"))
+}
+
+fn directory_has_traineddata(directory: &Path) -> bool {
+    fs::read_dir(directory).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.path().extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("traineddata"))
+        })
+    })
 }
 
 fn parse_language_list(output: &str) -> BTreeSet<String> {
@@ -605,5 +787,31 @@ mod tests {
         assert!(languages.contains("eng"));
         assert!(languages.contains("chi_sim"));
         assert!(languages.contains("osd"));
+    }
+}
+
+#[cfg(test)]
+mod language_download_tests {
+    use super::*;
+
+    #[test]
+    fn language_model_download_rejects_path_traversal_codes_before_network_access() {
+        let engine = TesseractEngine {
+            executable: PathBuf::from("tesseract.exe"),
+            version: "test".to_string(),
+            available_languages: BTreeSet::new(),
+            tessdata_directory: None,
+        };
+        let error = engine.download_language_models(&["../eng".to_string()]).unwrap_err();
+        assert!(error.to_string().contains("Invalid Tesseract language code"));
+    }
+
+    #[test]
+    fn tesseract_language_codes_accept_multilingual_underscore_codes() {
+        assert!(is_valid_language_code("eng"));
+        assert!(is_valid_language_code("chi_sim"));
+        assert!(is_valid_language_code("srp_latn"));
+        assert!(!is_valid_language_code("../eng"));
+        assert!(!is_valid_language_code("chi/sim"));
     }
 }

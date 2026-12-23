@@ -26,12 +26,18 @@ pub fn show(
     });
 
     ui.add_space(12.0);
-    ui.heading("Generated Word documents");
+    ui.horizontal(|ui| {
+        ui.heading("Generated Word documents");
+        ui.label(egui::RichText::new(".DOCX").strong().color(crate::gui::theme::CYAN));
+    });
     if output_paths.is_empty() {
         ui.label("No Word documents were generated.");
     } else {
         for path in output_paths {
-            ui.label(egui::RichText::new(path.display().to_string()).monospace());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(".DOCX").strong().color(crate::gui::theme::CYAN));
+                ui.label(egui::RichText::new(path.display().to_string()).monospace());
+            });
         }
     }
 

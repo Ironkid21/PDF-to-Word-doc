@@ -4,7 +4,7 @@
 //! references are persisted to SQLite; file contents and passwords are not.
 
 use crate::{
-    conversion::output_pipeline::{generate_word_document, suggested_word_path},
+    conversion::output_pipeline::{generate_word_document_with_progress, suggested_word_path},
     core::models::{AppMode, ConversionMethod, JobItem},
     engine::{
         layout_pipeline::PageLayoutStore,
@@ -40,6 +40,7 @@ pub enum WorkerEvent {
         total_units: usize,
         message: String,
     },
+    ActivityProgress { progress: f32, message: String },
     OutputCreated {
         input_name: String,
         method: ConversionMethod,
@@ -549,7 +550,13 @@ fn run_worker(
 
         let failures_before_file = failed_operations;
 
-        let store = match PageLayoutStore::from_pdf(&item.path) {
+        send_status_progress(&sender, completed_units, total_units,
+            format!("Inspecting PDF and extracting page data: {}", item.display_name));
+        let store = match PageLayoutStore::from_pdf_with_progress(&item.path, |page, total| {
+            send_activity_progress(&sender,
+                (completed_units as f32 + 0.15 * page as f32 / total.max(1) as f32) / total_units as f32,
+                format!("Extracting page {page} of {total}: {}", item.display_name));
+        }) {
             Ok(store) => store,
             Err(error) => {
                 failed_operations += methods.len();
@@ -585,7 +592,7 @@ fn run_worker(
             let Some(renderer) = renderer.as_ref() else {
                 failed_operations += methods.len();
                 let message = renderer_error.clone().unwrap_or_else(|| {
-                    "This PDF contains pages that need OCR, but no compatible PDFium DLL is configured in Settings.".to_string()
+                    "This PDF contains pages that need OCR, but no compatible bundled or configured PDFium DLL could be loaded.".to_string()
                 });
                 send_file_error(
                     &sender,
@@ -616,7 +623,7 @@ fn run_worker(
             let Some(tesseract) = tesseract.as_ref() else {
                 failed_operations += methods.len();
                 let message = tesseract_error.clone().unwrap_or_else(|| {
-                    "This PDF contains pages that need OCR, but Tesseract is not configured or detected.".to_string()
+                    "This PDF contains pages that need OCR, but no usable bundled or configured Tesseract runtime was detected.".to_string()
                 });
                 send_file_error(
                     &sender,
@@ -651,13 +658,12 @@ fn run_worker(
                 format!("Running OCR on candidate pages in {}", item.display_name),
             );
 
-            match store.run_ocr(
-                renderer,
-                tesseract,
-                &item.path,
-                None,
-                &settings.ocr_languages,
+            match store.run_ocr_with_progress(
+                renderer, tesseract, &item.path, None, &settings.ocr_languages,
                 PdfRenderOptions::default(),
+                |page, total| send_activity_progress(&sender,
+                    (completed_units as f32 + 0.15 + 0.25 * page as f32 / total.max(1) as f32) / total_units as f32,
+                    format!("OCR page {page} of {total}: {}", item.display_name)),
             ) {
                 Ok(summary) => {
                     if summary.ocr_failed_page_count > 0 {
@@ -766,7 +772,13 @@ fn run_worker(
                     *method,
                 );
 
-                match generate_word_document(&store, *method, &output_path) {
+                send_status_progress(&sender, completed_units, total_units,
+                    format!("Writing {} .docx pages for {}", method.label(), item.display_name));
+                match generate_word_document_with_progress(&store, *method, &output_path, |page, total| {
+                    send_activity_progress(&sender,
+                        (completed_units as f32 + 0.4 + 0.5 * page as f32 / total.max(1) as f32) / total_units as f32,
+                        format!("Writing {} .docx page {page} of {total}: {}", method.label(), item.display_name));
+                }) {
                     Ok(report) => {
                         conversion_result = Some(Ok(report));
                         break;
@@ -900,31 +912,51 @@ fn run_worker(
 }
 
 fn resolve_pdfium(settings: &AppSettings) -> (Option<PdfiumRenderer>, Option<String>) {
-    let Some(path) = settings.pdfium_library_path.as_deref() else {
-        return (None, None);
-    };
-
-    match PdfiumRenderer::from_library_path(path) {
-        Ok(renderer) => (Some(renderer), None),
-        Err(error) => (None, Some(format!("Configured PDFium DLL could not be loaded: {error:#}"))),
+    let bundled = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
+        .filter(|path| path.is_file());
+    let mut candidates = Vec::new();
+    if let Some(path) = settings.pdfium_library_path.as_ref() { candidates.push(path.clone()); }
+    if let Some(path) = bundled {
+        if !candidates.contains(&path) { candidates.push(path); }
     }
+    let mut last_error = None;
+    for path in candidates {
+        match PdfiumRenderer::from_library_path(&path) {
+            Ok(renderer) => return (Some(renderer), None),
+            Err(error) => last_error = Some(format!("PDFium DLL '{}' could not be loaded: {error:#}", path.display())),
+        }
+    }
+    (None, last_error)
 }
 
 fn resolve_tesseract(settings: &AppSettings) -> (Option<TesseractEngine>, Option<String>) {
-    if let Some(path) = settings.tesseract_executable_path.as_deref() {
-        return match TesseractEngine::from_executable(path) {
-            Ok(engine) => (Some(engine), None),
-            Err(error) => (
-                None,
-                Some(format!("Configured Tesseract executable could not be loaded: {error:#}")),
-            ),
-        };
+    let configured = settings.tesseract_executable_path.as_deref()
+        .and_then(|path| TesseractEngine::from_executable(path).ok());
+    if let Some(engine) = configured.as_ref() {
+        if engine.missing_languages(&settings.ocr_languages).is_empty() {
+            return (configured, None);
+        }
+    }
+
+    // A previous settings file may point at a system Tesseract that lacks the
+    // selected models. Prefer the app-local portable runtime before giving up.
+    let bundled_path = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tesseract.exe")));
+    if let Some(path) = bundled_path.filter(|path| path.is_file()) {
+        if let Ok(engine) = TesseractEngine::from_executable(&path) {
+            if engine.missing_languages(&settings.ocr_languages).is_empty() {
+                return (Some(engine), None);
+            }
+        }
     }
 
     match TesseractEngine::discover() {
         Ok(Some(engine)) => (Some(engine), None),
-        Ok(None) => (None, None),
-        Err(error) => (None, Some(format!("Tesseract discovery failed: {error:#}"))),
+        Ok(None) => configured.map(|engine| (Some(engine), None))
+            .unwrap_or((None, None)),
+        Err(error) => configured.map(|engine| (Some(engine), None))
+            .unwrap_or((None, Some(format!("Tesseract discovery failed: {error:#}")))),
     }
 }
 
@@ -971,6 +1003,10 @@ fn send_status_progress(
         total_units,
         message,
     });
+}
+
+fn send_activity_progress(sender: &mpsc::Sender<WorkerEvent>, progress: f32, message: String) {
+    let _ = sender.send(WorkerEvent::ActivityProgress { progress: progress.clamp(0.0, 1.0), message });
 }
 
 /// Creates the job-specific folder for one selected conversion method.

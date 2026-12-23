@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub enum SettingsAction {
     ValidatePdfium(PathBuf),
     ValidateTesseract(Option<PathBuf>),
+    DownloadLanguagePacks(Vec<String>),
     Save,
 }
 
@@ -25,6 +26,7 @@ pub fn show(
     _libreoffice_path: &mut String,
     output_directory: &mut String,
     languages: &mut String,
+    language_download_in_progress: bool,
     status: &str,
 ) -> Option<SettingsAction> {
     let mut action = None;
@@ -37,12 +39,12 @@ pub fn show(
         .show(ctx, |ui| {
             ui.set_min_width(560.0);
             ui.heading("Local resources");
-            ui.label("Choose software resources that already exist on this computer. The application will not download or install them automatically.");
+            ui.label("The portable package loads its bundled PDFium and Tesseract runtimes automatically. You can override either path with a compatible local installation.");
             ui.add_space(12.0);
 
             ui.separator();
             ui.heading("PDF rendering engine");
-            ui.label("PDFium is used to render scanned and image-containing PDF pages for OCR.");
+            ui.label("PDFium renders scanned and image-containing PDF pages for OCR. The Windows package includes a compatible runtime.");
             ui.add_enabled_ui(!pdfium_loaded, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("PDFium DLL");
@@ -76,7 +78,7 @@ pub fn show(
             ui.add_space(14.0);
             ui.separator();
             ui.heading("OCR engine");
-            ui.label("Tesseract runs locally and works offline. The application will use installed language packs only.");
+            ui.label("Tesseract runs locally and works offline. The Windows package includes English; additional models can be downloaded from this page with your permission.");
             ui.horizontal(|ui| {
                 ui.label("Tesseract executable");
                 ui.add(egui::TextEdit::singleline(tesseract_path).desired_width(360.0));
@@ -107,14 +109,42 @@ pub fn show(
                 let installed = engine.available_languages().iter().cloned().collect::<Vec<_>>().join(", ");
                 ui.label(format!("Installed language packs: {}", if installed.is_empty() { "none detected".into() } else { installed }));
             } else {
-                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), "Tesseract was not detected. OCR is unavailable until an existing installation is selected.");
+                ui.colored_label(egui::Color32::from_rgb(235, 180, 90), "Tesseract was not detected. Check that the portable tesseract folder is beside the application, or select an existing installation.");
             }
 
             ui.add_space(8.0);
-            ui.label("Fallback OCR language codes (comma-separated):");
+            ui.label("Fallback OCR language codes (comma-separated; examples: eng, fra, deu, ara, chi_sim, tam):");
             ui.add(egui::TextEdit::singleline(languages).desired_width(f32::INFINITY));
             ui.label("The initial English fallback uses the eng model. Automatic page-level language detection is not connected yet.");
-            ui.label("Downloading or installing additional language packs will require your explicit permission.");
+            let mut requested = languages.split(',')
+                .map(str::trim)
+                .filter(|language| !language.is_empty())
+                .map(|language| language.replace('-', "_").to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            let mut seen_languages = std::collections::HashSet::new();
+            requested.retain(|language| seen_languages.insert(language.clone()));
+            if requested.is_empty() {
+                ui.label("Enter at least one Tesseract language code.");
+            } else if let Some(engine) = tesseract {
+                let missing = engine.missing_languages(&requested);
+                if !missing.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(235, 180, 90), format!("Missing OCR models: {}", missing.join(", ")));
+                    if language_download_in_progress {
+                        ui.label("Downloading selected OCR models…");
+                    } else if ui.button("Download missing language models").clicked() {
+                        action = Some(SettingsAction::DownloadLanguagePacks(requested));
+                        ui.label("This click authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+                    } else {
+                        ui.label("Clicking the button authorizes a one-time download from the official Tesseract tessdata_fast repository. Models are saved under your Windows user profile; OCR then works offline.");
+                    }
+                } else {
+                    ui.label("All selected OCR language models are installed.");
+                }
+            } else if language_download_in_progress {
+                ui.label("Downloading OCR language models…");
+            } else {
+                ui.label("Detect a Tesseract runtime before downloading language models.");
+            }
 
             ui.add_space(14.0);
             ui.separator();

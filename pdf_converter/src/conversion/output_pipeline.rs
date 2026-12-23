@@ -1,13 +1,23 @@
 //! Native offline Word DOCX output pipeline.
 //! Both methods write editable OOXML directly without an external office app.
-use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx, generate_and_validate_word_conversion_docx, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
+use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx_with_progress, generate_and_validate_word_conversion_docx_with_progress, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct WordGenerationReport { pub method: ConversionMethod, pub output_path: PathBuf, pub docx_report: DocxGenerationReport }
 pub fn generate_word_document(store: &PageLayoutStore, method: ConversionMethod, output_docx: &Path) -> Result<WordGenerationReport> {
+    generate_word_document_with_progress(store, method, output_docx, |_, _| {})
+}
+
+pub fn generate_word_document_with_progress<F>(
+    store: &PageLayoutStore, method: ConversionMethod, output_docx: &Path, on_progress: F,
+) -> Result<WordGenerationReport>
+where F: FnMut(usize, usize) {
     validate_output_path(output_docx)?;
-    let docx_report = match method { ConversionMethod::BilingualTable => generate_and_validate_bilingual_table_docx(store, output_docx)?, ConversionMethod::WordConversion => generate_and_validate_word_conversion_docx(store, output_docx)? };
+    let docx_report = match method {
+        ConversionMethod::BilingualTable => generate_and_validate_bilingual_table_docx_with_progress(store, output_docx, on_progress)?,
+        ConversionMethod::WordConversion => generate_and_validate_word_conversion_docx_with_progress(store, output_docx, on_progress)?,
+    };
     Ok(WordGenerationReport { method, output_path: output_docx.to_path_buf(), docx_report })
 }
 fn validate_output_path(path: &Path) -> Result<()> {

@@ -50,6 +50,7 @@ pub struct PdfConverterApp {
     settings_libreoffice_path: String,
     settings_output_directory: String,
     settings_languages: String,
+    language_download_receiver: Option<Receiver<Result<(PathBuf, Vec<String>), String>>>,
     pdfium_renderer: Option<PdfiumRenderer>,
     tesseract_engine: Option<TesseractEngine>,
     legacy_doc_exporter: Option<LegacyDocExporter>,
@@ -70,7 +71,7 @@ pub struct PdfConverterApp {
 
 impl PdfConverterApp {
     pub fn new() -> Self {
-        let (settings, mut settings_status) = match AppSettings::load() {
+        let (mut settings, mut settings_status) = match AppSettings::load() {
             Ok(settings) => (settings, "Settings loaded.".to_string()),
             Err(error) => (
                 AppSettings::default(),
@@ -78,18 +79,36 @@ impl PdfConverterApp {
             ),
         };
 
+        let bundled_pdfium = std::env::current_exe().ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("pdfium.dll")))
+            .filter(|path| path.is_file());
+        let mut pdfium_candidates = Vec::new();
+        if let Some(path) = settings.pdfium_library_path.clone() {
+            pdfium_candidates.push(path);
+        }
+        if let Some(path) = bundled_pdfium {
+            if !pdfium_candidates.contains(&path) { pdfium_candidates.push(path); }
+        }
         let mut pdfium_renderer = None;
-        if let Some(path) = settings.pdfium_library_path.as_deref() {
-            match PdfiumRenderer::from_library_path(path) {
+        let mut resolved_pdfium_path = None;
+        let mut pdfium_error = None;
+        for path in pdfium_candidates {
+            match PdfiumRenderer::from_library_path(&path) {
                 Ok(renderer) => {
                     pdfium_renderer = Some(renderer);
-                    settings_status = "Saved PDFium library loaded.".into();
+                    resolved_pdfium_path = Some(path);
+                    break;
                 }
-                Err(error) => {
-                    settings_status = format!("Saved PDFium library could not be loaded: {error:#}");
-                }
+                Err(error) => pdfium_error = Some(format!("PDFium DLL '{}' could not be loaded: {error:#}", path.display())),
             }
         }
+        if let Some(path) = resolved_pdfium_path.as_ref() {
+            settings.pdfium_library_path = Some(path.clone());
+            settings_status = format!("PDFium runtime loaded: {}", path.display());
+        } else if let Some(error) = pdfium_error {
+            settings_status = error;
+        }
+        let configured_pdfium = resolved_pdfium_path.clone().or(settings.pdfium_library_path.clone());
 
         let mut tesseract_engine = None;
         if let Some(path) = settings.tesseract_executable_path.as_deref() {
@@ -100,16 +119,29 @@ impl PdfConverterApp {
                 }
             }
         }
+        let needs_ocr_fallback = tesseract_engine.as_ref().map_or(true, |engine| {
+            !engine.missing_languages(&settings.ocr_languages).is_empty()
+        });
+        if needs_ocr_fallback {
+            let bundled_tesseract = std::env::current_exe().ok()
+                .and_then(|path| path.parent().map(|directory| directory.join("tesseract").join("tesseract.exe")))
+                .filter(|path| path.is_file());
+            if let Some(path) = bundled_tesseract {
+                if let Ok(engine) = TesseractEngine::from_executable(&path) {
+                    if engine.missing_languages(&settings.ocr_languages).is_empty() {
+                        tesseract_engine = Some(engine);
+                    }
+                }
+            }
+        }
         if tesseract_engine.is_none() {
             if let Ok(Some(engine)) = TesseractEngine::discover() {
                 tesseract_engine = Some(engine);
             }
         }
 
-        let settings_pdfium_path = settings.pdfium_library_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+        let settings_pdfium_path = configured_pdfium.as_ref()
+            .map(|path| path.display().to_string()).unwrap_or_default();
         let settings_tesseract_path = tesseract_engine
             .as_ref()
             .map(|engine| engine.executable().display().to_string())
@@ -162,8 +194,8 @@ impl PdfConverterApp {
             };
 
         Self {
-            stage: Stage::Welcome,
-            mode: None,
+            stage: Stage::Files,
+            mode: Some(AppMode::Standalone),
             lan_role: gui::lan_setup::LanRole::Client,
             lan_host_address: String::new(),
             lan_pairing_code: Zeroizing::new(String::new()),
@@ -193,6 +225,7 @@ impl PdfConverterApp {
             settings_libreoffice_path,
             settings_output_directory,
             settings_languages,
+            language_download_receiver: None,
             pdfium_renderer,
             tesseract_engine,
             legacy_doc_exporter,
@@ -356,6 +389,10 @@ impl PdfConverterApp {
     }
 
     fn start_job(&mut self) {
+        if self.language_download_receiver.is_some() {
+            self.status = "Wait for the OCR language download to finish before starting conversion.".into();
+            return;
+        }
         if self.selected_items.is_empty() {
             self.status = "Select at least one PDF, folder or ZIP archive.".into();
             return;
@@ -513,11 +550,16 @@ impl PdfConverterApp {
                     total_units,
                     message,
                 } => {
-                    self.worker_progress = if total_units == 0 {
+                    let completed_progress = if total_units == 0 {
                         0.0
                     } else {
                         (completed_units as f32 / total_units as f32).clamp(0.0, 1.0)
                     };
+                    self.worker_progress = self.worker_progress.max(completed_progress);
+                    self.status = message;
+                }
+                WorkerEvent::ActivityProgress { progress, message } => {
+                    self.worker_progress = self.worker_progress.max(progress.clamp(0.0, 1.0));
                     self.status = message;
                 }
                 WorkerEvent::OutputCreated {
@@ -653,7 +695,8 @@ impl PdfConverterApp {
         self.worker_failure_count = 0;
         self.mode = None;
         self.status = "Ready for a new run.".into();
-        self.stage = Stage::Welcome;
+        self.stage = Stage::Files;
+        self.mode = Some(AppMode::Standalone);
     }
 
     fn save_settings(&mut self) {
@@ -672,14 +715,9 @@ impl PdfConverterApp {
         let languages = self.settings_languages
             .split(',')
             .map(str::trim)
-            .filter(|language| {
-                !language.is_empty()
-                    && language.len() <= 16
-                    && language.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
-                    })
-            })
-            .map(str::to_string)
+            .filter(|language| !language.is_empty())
+             .map(|language| language.replace('-', "_").to_ascii_lowercase())
+            .filter(|language| language.len() <= 16 && language.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
             .collect::<Vec<_>>();
 
         self.settings.output_directory = output_path;
@@ -713,7 +751,7 @@ impl PdfConverterApp {
         }
     }
 
-    fn apply_settings_action(&mut self, action: SettingsAction) {
+    fn apply_settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
         match action {
             SettingsAction::ValidatePdfium(path) => {
                 if self.pdfium_renderer.is_some() {
@@ -756,7 +794,80 @@ impl PdfConverterApp {
                     }
                 }
             }
+            SettingsAction::DownloadLanguagePacks(languages) => {
+                if self.language_download_receiver.is_some() {
+                    self.settings_status = "An OCR language download is already running.".into();
+                    return;
+                }
+                let executable = self.tesseract_engine.as_ref()
+                    .map(|engine| engine.executable().to_path_buf())
+                    .or_else(|| self.settings.tesseract_executable_path.clone());
+                let (sender, receiver) = mpsc::channel();
+                let repaint_context = ctx.clone();
+                self.language_download_receiver = Some(receiver);
+                self.settings_status = format!("Downloading OCR models: {}. This may take a few minutes.", languages.join(", "));
+                thread::spawn(move || {
+                    let result = (|| -> anyhow::Result<(PathBuf, Vec<String>)> {
+                        let engine = if let Some(path) = executable {
+                            TesseractEngine::from_executable(&path)?
+                        } else {
+                            TesseractEngine::discover()?
+                                .ok_or_else(|| anyhow::anyhow!("Tesseract was not found."))?
+                        };
+                        let directory = engine.download_language_models(&languages)?;
+                        Ok((directory, languages))
+                    })().map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(result);
+                    repaint_context.request_repaint();
+                });
+            }
             SettingsAction::Save => self.save_settings(),
+        }
+    }
+
+    fn poll_language_download(&mut self) {
+        let completed = match self.language_download_receiver.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("The OCR language download worker stopped unexpectedly.".into())),
+            },
+            None => None,
+        };
+        let Some(result) = completed else { return; };
+        self.language_download_receiver = None;
+        match result {
+            Ok((directory, languages)) => {
+                self.settings.ocr_languages = languages.clone();
+                self.settings_languages = languages.join(", ");
+                let executable = self.tesseract_engine.as_ref()
+                    .map(|engine| engine.executable().to_path_buf())
+                    .or_else(|| self.settings.tesseract_executable_path.clone());
+                let engine_result = if let Some(path) = executable {
+                    TesseractEngine::from_executable(&path)
+                } else {
+                    TesseractEngine::discover()
+                        .and_then(|engine| engine.ok_or_else(|| anyhow::anyhow!("Tesseract was not found after model download.")))
+                };
+                match engine_result {
+                    Ok(engine) => {
+                        let missing = engine.missing_languages(&languages);
+                        if !missing.is_empty() {
+                            self.settings_status = format!("Downloaded model files, but Tesseract still cannot load: {}", missing.join(", "));
+                            return;
+                        }
+                        self.settings_tesseract_path = engine.executable().display().to_string();
+                        self.settings.tesseract_executable_path = Some(engine.executable().to_path_buf());
+                        self.tesseract_engine = Some(engine);
+                        self.save_settings();
+                        self.settings_status = format!("Installed OCR models: {}. Saved under {}.", languages.join(", "), directory.display());
+                    }
+                    Err(error) => {
+                        self.settings_status = format!("Models were downloaded to {}, but Tesseract could not reload them: {error:#}", directory.display());
+                    }
+                }
+            }
+            Err(error) => self.settings_status = format!("OCR language download failed: {error}"),
         }
     }
 
@@ -777,11 +888,12 @@ impl PdfConverterApp {
             &mut self.settings_libreoffice_path,
             &mut self.settings_output_directory,
             &mut self.settings_languages,
+            self.language_download_receiver.is_some(),
             &self.settings_status,
         );
 
         if let Some(action) = action {
-            self.apply_settings_action(action);
+            self.apply_settings_action(action, ctx);
         }
     }
 
@@ -1060,12 +1172,15 @@ impl eframe::App for PdfConverterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
         self.poll_lan();
+        self.poll_language_download();
         gui::theme::apply(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("PDF CONVERTER");
+                ui.heading(egui::RichText::new("PDF / WORD").size(19.0).strong().color(gui::theme::CYAN));
+                ui.label(egui::RichText::new("DOCUMENT WORKSPACE").small().color(gui::theme::MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("LAN MODE").clicked() { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
                     if ui.button("Job History").clicked() {
                         self.history_open = true;
                         self.refresh_job_history();
