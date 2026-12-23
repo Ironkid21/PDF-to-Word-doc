@@ -55,15 +55,27 @@ where
 
     let mut sentence_start = 0usize;
     for index in 0..characters.len() {
-        if characters[index].character != '.' || !is_sentence_full_stop(&characters, index) {
+        let is_boundary = match characters[index].character {
+            '.' => is_sentence_full_stop(&characters, index),
+            '?' | '!' | '؟' | '۔' | '।' | '॥' => is_spaced_terminator(&characters, index),
+            '。' | '！' | '？' => !characters.get(index + 1)
+                .is_some_and(|next| matches!(next.character, '。' | '！' | '？')),
+            _ => false,
+        };
+        if !is_boundary || index < sentence_start {
             continue;
         }
 
-        let sentence = build_spans(&characters[sentence_start..=index]);
+        // Closing quotes and brackets belong to the sentence they close.
+        let mut end = index;
+        while characters.get(end + 1).is_some_and(|next| is_closer(next.character)) {
+            end += 1;
+        }
+        let sentence = build_spans(&characters[sentence_start..=end]);
         if !spans_are_whitespace_only(&sentence) {
             on_sentence(sentence)?;
         }
-        sentence_start = index + 1;
+        sentence_start = end + 1;
 
         // Keep whitespace outside the previous sentence attached to the next
         // sentence. This avoids leading spaces on table rows.
@@ -82,6 +94,26 @@ where
     }
 
     Ok(())
+}
+
+fn is_closer(character: char) -> bool {
+    matches!(character, '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '»' | '」' | '』' | '）')
+}
+
+/// Terminators that need following whitespace, and must not be followed by a
+/// lowercase word (as in `"Why?" he asked`).
+fn is_spaced_terminator(characters: &[StyledChar], index: usize) -> bool {
+    let mut after = index + 1;
+    while characters.get(after).is_some_and(|value| is_closer(value.character)) {
+        after += 1;
+    }
+    if characters.get(after).is_some_and(|value| !value.character.is_whitespace()) {
+        return false;
+    }
+    while characters.get(after).is_some_and(|value| value.character.is_whitespace()) {
+        after += 1;
+    }
+    !characters.get(after).is_some_and(|value| value.character.is_lowercase())
 }
 
 fn is_sentence_full_stop(characters: &[StyledChar], index: usize) -> bool {
@@ -130,7 +162,7 @@ fn is_sentence_full_stop(characters: &[StyledChar], index: usize) -> bool {
         // next sentence (or when they are the final token in the text).
         let can_end_sentence = matches!(
             abbreviation.as_str(),
-            "u.s" | "u.k" | "u.n" | "e.g" | "i.e" | "etc"
+            "a.m" | "p.m" | "u.s" | "u.k" | "u.n" | "e.g" | "i.e" | "etc"
         );
         let next_word_starts_sentence = next_word >= characters.len()
             || characters
@@ -191,6 +223,8 @@ fn is_abbreviation(token: &str) -> bool {
             | "u.s"
             | "u.k"
             | "u.n"
+            | "a.m"
+            | "p.m"
             | "no"
             | "fig"
             | "approx"
@@ -290,6 +324,17 @@ mod tests {
         });
         assert_eq!(result, Err("simulated output failure"));
         assert_eq!(emitted, 1);
+    }
+
+    #[test]
+    fn splits_other_terminators_and_keeps_closing_quotes() {
+        let sentences = split_styled_spans_into_sentences(&plain(
+            "Ready? Yes! He said \"Go.\" \"Why?\" he asked at 3 p.m. today. 你好。再见！",
+        ));
+        assert_eq!(
+            sentence_text(&sentences),
+            vec!["Ready?", "Yes!", "He said \"Go.\"", "\"Why?\" he asked at 3 p.m. today.", "你好。", "再见！"]
+        );
     }
 
     #[test]
