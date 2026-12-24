@@ -101,8 +101,7 @@ pub fn run_worker_process() -> Result<()> {
         .spawn(move || run_worker(request.job_id, request.mode, request.items,
             request.methods, request.settings, request.resume, sender, cancel_requested))
         .context("Could not start conversion inside worker process")?;
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
+    let mut output = io::stdout();
     while let Ok(event) = receiver.recv() {
         serde_json::to_writer(&mut output, &event).context("Could not serialize worker event")?;
         output.write_all(b"\n").context("Could not write worker event")?;
