@@ -171,7 +171,7 @@ pub fn show(
                 if ui.button("Save settings").clicked() {
                     action = Some(SettingsAction::Save);
                 }
-                ui.label(egui::RichText::new(status).small().color(egui::Color32::LIGHT_GRAY));
+                ui.label(egui::RichText::new(status).small().color(super::theme::MUTED));
             });
         });
 

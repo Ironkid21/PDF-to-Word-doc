@@ -1175,28 +1175,32 @@ impl eframe::App for PdfConverterApp {
         self.poll_language_download();
         gui::theme::apply(ctx);
 
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("PDF / WORD").size(19.0).strong().color(gui::theme::CYAN));
-                ui.label(egui::RichText::new("DOCUMENT WORKSPACE").small().color(gui::theme::MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("LAN MODE").clicked() { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
-                    if ui.button("Job History").clicked() {
-                        self.history_open = true;
-                        self.refresh_job_history();
-                    }
-                    if ui.button("Settings").clicked() {
-                        self.settings_open = true;
-                    }
-                    ui.label("RUST · OFFLINE FIRST");
-                });
-            });
-            ui.add_space(8.0);
-            gui::navigation::progress(ui, self.stage);
+        let sidebar = egui::Frame::new().fill(gui::theme::NAVY).inner_margin(egui::Margin::same(14));
+        egui::SidePanel::left("navigation").exact_width(190.0).resizable(false).frame(sidebar).show(ctx, |ui| {
+            let white = egui::Color32::WHITE;
+            ui.label(egui::RichText::new("[ LOGO ]").color(white));
+            ui.label(egui::RichText::new("PDF to Word").size(18.0).strong().color(white));
+            ui.add_space(20.0);
+            let item = |ui: &mut egui::Ui, text: &str, active: bool| {
+                let fill = if active { gui::theme::ACCENT } else { gui::theme::NAVY };
+                let button = egui::Button::new(egui::RichText::new(text).color(white)).fill(fill);
+                ui.add_sized([ui.available_width(), 42.0], button).clicked()
+            };
+            let lan = self.stage == Stage::LanSetup;
+            if item(ui, "Convert", !lan) {
+                if lan { self.stage = Stage::Files; } else if self.stage == Stage::Results { self.start_new_run(); }
+            }
+            if item(ui, "Job History", self.history_open) {
+                self.history_open = true;
+                self.refresh_job_history();
+            }
+            if item(ui, "LAN mode", lan) { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
+            if item(ui, "Settings", self.settings_open) { self.settings_open = true; }
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(20.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            gui::navigation::progress(ui, self.stage);
             let mut next_stage = None;
 
             match self.stage {
@@ -1224,13 +1228,9 @@ impl eframe::App for PdfConverterApp {
                         gui::lan_setup::LanSetupAction::None => {}
                     }
                 }
-                Stage::Files => {
-                    if gui::file_selection::show(ui, &mut self.selected_items, &mut self.status) {
-                        next_stage = Some(Stage::Methods);
-                    }
-                }
-                Stage::Methods => {
-                    if gui::conversion_selection::show(ui, &mut self.methods) {
+                Stage::Files | Stage::Methods => {
+                    gui::file_selection::show(ui, &mut self.selected_items, &mut self.status);
+                    if gui::conversion_selection::show(ui, &mut self.methods, !self.selected_items.is_empty()) {
                         self.start_job();
                     }
                 }
@@ -1276,15 +1276,16 @@ impl eframe::App for PdfConverterApp {
                 if !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results)
                     && !(self.stage == Stage::LanSetup && self.lan_host_running)
                     && self.password_request.is_none()
-                    && ui.button("← Back").clicked()
+                    && ui.button("Back").clicked()
                 {
                     self.go_back();
                 }
                 ui.label(
                     egui::RichText::new(&self.status)
                         .small()
-                        .color(egui::Color32::LIGHT_GRAY),
+                        .color(gui::theme::MUTED),
                 );
+            });
             });
         });
 
@@ -1295,7 +1296,7 @@ impl eframe::App for PdfConverterApp {
         let dropped: Vec<_> = ctx.input(|input| {
             input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect()
         });
-        if !dropped.is_empty() && matches!(self.stage, Stage::Files) {
+        if !dropped.is_empty() && matches!(self.stage, Stage::Files | Stage::Methods) {
             for path in dropped {
                 if let Err(error) =
                     crate::intake::selection::add_path(&mut self.selected_items, &path)

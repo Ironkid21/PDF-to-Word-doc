@@ -1,15 +1,31 @@
+use super::theme;
 use crate::core::models::ConversionMethod;
 use eframe::egui;
-pub fn show(ui: &mut egui::Ui, methods: &mut Vec<ConversionMethod>) -> bool {
-    ui.heading(egui::RichText::new("Choose conversion method").size(30.0)); ui.label("Select one method or both. Both creates separate Word documents in separate folders."); ui.add_space(10.0);
-    ui.label(egui::RichText::new("FINAL OUTPUT FORMAT  ·  .DOCX").strong().color(crate::gui::theme::CYAN));
-    ui.label(egui::RichText::new("Editable Word documents are generated offline. Genuine legacy .doc output is not available in this build.").small().color(crate::gui::theme::MUTED));
-    ui.add_space(18.0);
-    for (method, title, desc) in [(ConversionMethod::BilingualTable, "Bilingual Table", "Extract text sentence by sentence into an editable table."), (ConversionMethod::WordConversion, "Word Conversion", "Reconstruct the original PDF layout in an editable Word document.")] {
-        let mut selected = methods.contains(&method);
-        ui.group(|ui| { ui.horizontal(|ui| { if ui.checkbox(&mut selected, title).changed() { if selected { methods.push(method); } else { methods.retain(|m| *m != method); } } }); ui.label(desc); });
-        ui.add_space(8.0);
+
+/// Output cards plus the Convert button. Returns true when Convert is pressed.
+pub fn show(ui: &mut egui::Ui, methods: &mut Vec<ConversionMethod>, has_files: bool) -> bool {
+    ui.add_space(8.0);
+    ui.heading(egui::RichText::new("Choose output").size(20.0).strong());
+    for (method, title, description) in [
+        (ConversionMethod::WordConversion, "Color_Source", "Keeps the source layout"),
+        (ConversionMethod::BilingualTable, "Color_Table", "Sentence table for translation"),
+    ] {
+        let selected = methods.contains(&method);
+        let mark = if selected { "\u{2714}  " } else { "" };
+        let stroke = if selected { theme::ACCENT } else { theme::BORDER };
+        let card = egui::Button::new(format!("{mark}{title}\n{description}"))
+            .fill(theme::SURFACE)
+            .stroke(egui::Stroke::new(2.0, stroke));
+        if ui.add_sized([ui.available_width(), 60.0], card).clicked() {
+            if selected {
+                methods.retain(|value| *value != method);
+            } else {
+                methods.push(method);
+            }
+        }
     }
-    ui.add_space(20.0); if ui.add_enabled(!methods.is_empty(), egui::Button::new("Process  →")).clicked() { return true; }
-    false
+    ui.label(egui::RichText::new("Creates editable .docx files. Legacy .doc is not available yet.").small().color(theme::MUTED));
+    let label = egui::RichText::new("Convert").strong().color(egui::Color32::WHITE);
+    let button = egui::Button::new(label).fill(theme::ACCENT).min_size(egui::vec2(160.0, 44.0));
+    ui.add_enabled(has_files && !methods.is_empty(), button).clicked()
 }

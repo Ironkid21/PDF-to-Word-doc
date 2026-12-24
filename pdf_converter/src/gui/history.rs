@@ -148,6 +148,6 @@ fn status_color(status: &str) -> egui::Color32 {
         "Completed" => egui::Color32::from_rgb(130, 210, 120),
         "CompletedWithErrors" | "Interrupted" => egui::Color32::from_rgb(230, 180, 80),
         "Failed" => egui::Color32::from_rgb(235, 100, 90),
-        _ => egui::Color32::LIGHT_BLUE,
+        _ => super::theme::ACCENT,
     }
 }

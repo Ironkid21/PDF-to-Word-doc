@@ -32,7 +32,7 @@ pub fn show(
                 ui.label(
                     egui::RichText::new(method.label())
                         .small()
-                        .color(egui::Color32::LIGHT_BLUE),
+                        .color(super::theme::ACCENT),
                 );
             }
         });
