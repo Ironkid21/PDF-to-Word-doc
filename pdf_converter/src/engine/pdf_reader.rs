@@ -175,6 +175,16 @@ where
             }
         };
 
+        // A broken text layer extracts as gibberish, so read the page with OCR.
+        let extracted_text = if has_undecodable_font(&document, page_id) {
+            page_warnings.push(format!(
+                "Page {page_number} has a font whose text cannot be decoded; its text layer was ignored and the page is read with OCR."
+            ));
+            None
+        } else {
+            extracted_text
+        };
+
         let geometry = inspect_page_geometry(&document, page_id, &mut page_warnings);
         let image_invocations = inspect_image_invocations(
             &document,
@@ -596,6 +606,20 @@ fn transform_unit_square(matrix: [f64; 6]) -> Option<[f64; 4]> {
     Some([left, bottom, right, top])
 }
 
+/// Identity-encoded composite fonts carry glyph numbers, not characters. They
+/// are only readable through a usable ToUnicode map.
+fn has_undecodable_font(document: &Document, page_id: lopdf::ObjectId) -> bool {
+    let Ok(fonts) = document.get_page_fonts(page_id) else {
+        return false;
+    };
+    fonts.values().any(|font| {
+        let name = |key: &[u8]| font.get(key).and_then(lopdf::Object::as_name).ok();
+        name(b"Subtype") == Some(b"Type0".as_slice())
+            && matches!(name(b"Encoding"), Some(value) if value == b"Identity-H" || value == b"Identity-V")
+            && !matches!(font.get_font_encoding(document), Ok(lopdf::Encoding::UnicodeMapEncoding(_)))
+    })
+}
+
 fn classify_page(text: Option<&str>, image_count: usize) -> PageContentKind {
     match text {
         None => PageContentKind::Uncertain,
@@ -935,6 +959,20 @@ mod tests {
 
         assert_eq!(summary.document_kind, DocumentContentKind::Mixed);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn identity_font_without_unicode_map_is_not_trusted() {
+        use lopdf::{dictionary, Object};
+        let mut document = Document::with_version("1.5");
+        let font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "NoMap", "Encoding" => "Identity-H",
+        });
+        let page = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font) } },
+        });
+        assert!(has_undecodable_font(&document, page));
     }
 
     #[test]

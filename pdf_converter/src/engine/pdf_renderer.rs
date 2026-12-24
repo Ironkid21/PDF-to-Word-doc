@@ -18,20 +18,19 @@ use std::{
 
 #[derive(Debug, Clone, Copy)]
 pub struct PdfRenderOptions {
-    /// Target width while preserving the source page aspect ratio.
-    pub target_width_px: i32,
+    /// Resolution wanted for OCR. Small print needs about 300 DPI.
+    pub target_dpi: u32,
     /// Upper bound for rendered width and height.
     pub maximum_width_px: i32,
     pub maximum_height_px: i32,
 }
 
+/// Bounds one temporary raster (about 100 MB as RGBA).
+const MAX_RENDER_PIXELS: f64 = 24_000_000.0;
+
 impl Default for PdfRenderOptions {
     fn default() -> Self {
-        Self {
-            target_width_px: 2200,
-            maximum_width_px: 2400,
-            maximum_height_px: 3200,
-        }
+        Self { target_dpi: 300, maximum_width_px: 6000, maximum_height_px: 6000 }
     }
 }
 
@@ -39,8 +38,8 @@ impl PdfRenderOptions {
     fn validate(self) -> Result<Self> {
         // These bounds constrain the temporary raster image, not the size of
         // the source PDF. They help keep peak memory predictable on 8 GB PCs.
-        if !(400..=6000).contains(&self.target_width_px) {
-            return Err(anyhow!("PDF render target width must be between 400 and 6000 pixels."));
+        if !(72..=600).contains(&self.target_dpi) {
+            return Err(anyhow!("PDF render resolution must be between 72 and 600 DPI."));
         }
         if !(400..=6000).contains(&self.maximum_width_px) {
             return Err(anyhow!("PDF maximum render width must be between 400 and 6000 pixels."));
@@ -49,6 +48,27 @@ impl PdfRenderOptions {
             return Err(anyhow!("PDF maximum render height must be between 400 and 6000 pixels."));
         }
         Ok(self)
+    }
+
+    /// Pixel width for one page: the target DPI, reduced only as far as the
+    /// size limits require. Tall and wide pages keep as much detail as fits.
+    fn render_width(&self, width_points: f32, height_points: f32) -> i32 {
+        let width = f64::from(width_points).max(1.0);
+        let height = f64::from(height_points).max(1.0);
+        let scale = (f64::from(self.target_dpi) / 72.0)
+            .min(f64::from(self.maximum_width_px) / width)
+            .min(f64::from(self.maximum_height_px) / height)
+            .min((MAX_RENDER_PIXELS / (width * height)).sqrt());
+        ((width * scale).floor() as i32).max(1)
+    }
+
+    fn config_for(&self, width_points: f32, height_points: f32) -> PdfRenderConfig {
+        PdfRenderConfig::new()
+            .set_target_width(self.render_width(width_points, height_points))
+            .set_maximum_width(self.maximum_width_px)
+            .set_maximum_height(self.maximum_height_px)
+            .render_annotations(true)
+            .render_form_data(true)
     }
 }
 
@@ -171,13 +191,6 @@ impl PdfiumRenderer {
             .tempdir()
             .context("Could not create the temporary PDF render workspace")?;
 
-        let render_config = PdfRenderConfig::new()
-            .set_target_width(options.target_width_px)
-            .set_maximum_width(options.maximum_width_px)
-            .set_maximum_height(options.maximum_height_px)
-            .render_annotations(true)
-            .render_form_data(true);
-
         let mut selected_page_count = 0usize;
         let mut rendered_page_count = 0usize;
 
@@ -195,7 +208,7 @@ impl PdfiumRenderer {
                 .join(format!("page_{page_number:08}.png"));
 
             let image = page
-                .render_with_config(&render_config)
+                .render_with_config(&options.config_for(page.width().value, page.height().value))
                 .with_context(|| format!("Could not render PDF page {page_number}"))?
                 .as_image()
                 .with_context(|| format!("Could not convert PDF page {page_number} to an image"))?;
@@ -273,13 +286,6 @@ impl PdfiumRenderer {
             .tempdir()
             .context("Could not create the temporary PDF render workspace")?;
 
-        let render_config = PdfRenderConfig::new()
-            .set_target_width(options.target_width_px)
-            .set_maximum_width(options.maximum_width_px)
-            .set_maximum_height(options.maximum_height_px)
-            .render_annotations(true)
-            .render_form_data(true);
-
         let mut selected_page_count = 0usize;
         let mut rendered_page_count = 0usize;
         let mut failed_page_count = 0usize;
@@ -297,7 +303,7 @@ impl PdfiumRenderer {
                 .join(format!("page_{page_number:08}.png"));
 
             let render_result = page
-                .render_with_config(&render_config)
+                .render_with_config(&options.config_for(page.width().value, page.height().value))
                 .with_context(|| format!("Could not render PDF page {page_number}"))
                 .and_then(|render| {
                     render
@@ -369,15 +375,24 @@ mod tests {
     #[test]
     fn default_render_resolution_is_bounded_for_desktop_memory() {
         let options = PdfRenderOptions::default().validate().unwrap();
-        assert_eq!(options.target_width_px, 2200);
-        assert!(options.maximum_width_px <= 2400);
-        assert!(options.maximum_height_px <= 3200);
+        assert_eq!(options.target_dpi, 300);
+        assert!(options.maximum_width_px <= 6000);
+        assert!(options.maximum_height_px <= 6000);
+    }
+
+    #[test]
+    fn tall_and_wide_pages_keep_readable_resolution() {
+        let options = PdfRenderOptions::default();
+        assert_eq!(options.render_width(595.0, 842.0), 2479);
+        // A tall leaflet was previously squeezed to about 920 pixels wide.
+        assert!(options.render_width(828.0, 2880.0) >= 1700);
+        assert!(options.render_width(2352.0, 575.0) >= 5900);
     }
 
     #[test]
     fn rejects_extreme_render_dimensions() {
         let options = PdfRenderOptions {
-            target_width_px: 20_000,
+            target_dpi: 20_000,
             maximum_width_px: 20_000,
             maximum_height_px: 20_000,
         };
