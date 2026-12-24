@@ -2,17 +2,26 @@ use super::{super::app::Stage, theme};
 use eframe::egui;
 
 pub fn progress(ui: &mut egui::Ui, stage: Stage) {
-    let steps = [("01", "FILES AND OUTPUT", Stage::Files), ("02", "PROCESS", Stage::Processing), ("03", "RESULTS", Stage::Results)];
-    ui.add_space(8.0);
+    let current = match stage {
+        Stage::Files => 0,
+        Stage::Methods => 1,
+        Stage::Processing | Stage::Results => 2,
+        Stage::Welcome | Stage::LanSetup => usize::MAX,
+    };
     ui.horizontal(|ui| {
-        for (index, (number, label, target)) in steps.iter().enumerate() {
-            let active = *target == stage || (stage == Stage::Methods && *target == Stage::Files);
-            let complete = matches!((stage, *target), (Stage::Processing, Stage::Files) | (Stage::Results, Stage::Files | Stage::Processing));
-            let color = if active { theme::ACCENT } else if complete { theme::SUCCESS } else { theme::MUTED };
-            ui.label(egui::RichText::new(format!("{number}  {label}")).size(11.0).strong().color(color));
-            if index != steps.len()-1 { ui.label(egui::RichText::new("›").color(theme::BORDER)); }
+        for (index, label) in ["Add files", "Select", "Export"].iter().enumerate() {
+            let active = index == current;
+            let number = if active { theme::ACCENT } else { theme::MUTED };
+            ui.label(theme::caps(&format!("0{}", index + 1), 11.0, number).strong());
+            let text = ui.label(theme::caps(label, 11.0, if active { theme::TEXT } else { theme::MUTED }));
+            if active {
+                let y = text.rect.bottom() + 8.0;
+                ui.painter().hline(text.rect.left() - 34.0..=text.rect.right(), y, egui::Stroke::new(1.5, theme::ACCENT));
+            }
+            if index < 2 {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 12.0), egui::Sense::hover());
+                ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, theme::BORDER));
+            }
         }
     });
-    ui.add_space(8.0);
-    ui.separator();
 }

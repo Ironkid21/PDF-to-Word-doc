@@ -1,49 +1,67 @@
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
-/// Light work area with a navy sidebar and teal accent.
-pub const BG: egui::Color32 = egui::Color32::from_rgb(243, 244, 246);
-pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
-pub const RAISED: egui::Color32 = egui::Color32::from_rgb(232, 235, 240);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(15, 118, 110);
-pub const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(204, 235, 231);
-pub const NAVY: egui::Color32 = egui::Color32::from_rgb(15, 30, 54);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(17, 24, 39);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(75, 85, 99);
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(212, 216, 222);
-pub const SUCCESS: egui::Color32 = egui::Color32::from_rgb(20, 83, 45);
+/// Black work area with a yellow accent, matching the Split TM desktop app.
+pub const BG: Color32 = Color32::from_rgb(0, 0, 0);
+pub const SURFACE: Color32 = Color32::from_rgb(11, 11, 11);
+pub const RAISED: Color32 = Color32::from_rgb(20, 20, 20);
+pub const ACCENT: Color32 = Color32::from_rgb(246, 229, 44);
+pub const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
+pub const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
+pub const BORDER: Color32 = Color32::from_rgb(56, 56, 56);
+pub const SUCCESS: Color32 = Color32::from_rgb(121, 205, 184);
+
+/// Loads the bundled Overpass font (SIL Open Font License). Call once at start.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "overpass".into(),
+        egui::FontData::from_static(include_bytes!("../../assets/fonts/Overpass-Regular.ttf")).into(),
+    );
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "overpass".into());
+    ctx.set_fonts(fonts);
+}
+
+/// Letter-spaced capitals used for labels and buttons.
+pub fn caps(text: &str, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text.to_uppercase()).size(size).extra_letter_spacing(size * 0.12).color(color)
+}
+
+/// The one yellow call-to-action on a screen.
+pub fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(caps(text, 13.0, BG).strong()).fill(ACCENT).min_size(egui::vec2(132.0, 42.0))
+}
 
 pub fn apply(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
+    let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = SURFACE;
     visuals.extreme_bg_color = BG;
     visuals.faint_bg_color = SURFACE;
+    visuals.window_stroke.color = BORDER;
+    visuals.selection.bg_fill = Color32::from_rgb(72, 66, 10);
+    visuals.selection.stroke.color = ACCENT;
     visuals.widgets.noninteractive.bg_fill = SURFACE;
-    visuals.widgets.noninteractive.fg_stroke.color = TEXT;
-    for (widget, fill) in [
-        (&mut visuals.widgets.inactive, RAISED),
-        (&mut visuals.widgets.hovered, ACCENT_SOFT),
-        (&mut visuals.widgets.active, ACCENT_SOFT),
+    visuals.widgets.noninteractive.bg_stroke.color = BORDER;
+    for (widget, fill, outline) in [
+        (&mut visuals.widgets.noninteractive, SURFACE, BORDER),
+        (&mut visuals.widgets.inactive, RAISED, BORDER),
+        (&mut visuals.widgets.hovered, RAISED, ACCENT),
+        (&mut visuals.widgets.active, RAISED, ACCENT),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0, outline);
         widget.fg_stroke.color = TEXT;
+        widget.corner_radius = CornerRadius::same(2);
     }
-    visuals.selection.bg_fill = ACCENT_SOFT;
-    visuals.selection.stroke.color = ACCENT;
-    visuals.window_stroke.color = BORDER;
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(12.0, 10.0);
     style.spacing.button_padding = egui::vec2(16.0, 9.0);
     style.spacing.window_margin = egui::Margin::same(18);
-    style.visuals.override_text_color = Some(TEXT);
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(25.0));
+    style.visuals.override_text_color = None;
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
     style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
     style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
