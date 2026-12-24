@@ -30,7 +30,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PDF Converter")
-            .with_inner_size([1100.0, 760.0])
+            .with_inner_size([1260.0, 780.0])
             .with_min_inner_size([820.0, 600.0]),
         ..Default::default()
     };
@@ -38,6 +38,7 @@ fn main() -> eframe::Result<()> {
         "PDF Converter",
         options,
         Box::new(|cc| {
+            gui::theme::install_fonts(&cc.egui_ctx);
             gui::theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::PdfConverterApp::new()))
         }),

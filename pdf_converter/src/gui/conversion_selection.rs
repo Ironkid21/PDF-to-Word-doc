@@ -5,7 +5,7 @@ use eframe::egui;
 /// Output cards plus the Convert button. Returns true when Convert is pressed.
 pub fn show(ui: &mut egui::Ui, methods: &mut Vec<ConversionMethod>, has_files: bool) -> bool {
     ui.add_space(8.0);
-    ui.heading(egui::RichText::new("Choose output").size(20.0).strong());
+    ui.label(theme::caps("Select output", 20.0, theme::TEXT));
     for (method, title, description) in [
         (ConversionMethod::WordConversion, "Color_Source", "Keeps the source layout"),
         (ConversionMethod::BilingualTable, "Color_Table", "Sentence table for translation"),
@@ -25,7 +25,5 @@ pub fn show(ui: &mut egui::Ui, methods: &mut Vec<ConversionMethod>, has_files: b
         }
     }
     ui.label(egui::RichText::new("Creates editable .docx files. Legacy .doc is not available yet.").small().color(theme::MUTED));
-    let label = egui::RichText::new("Convert").strong().color(egui::Color32::WHITE);
-    let button = egui::Button::new(label).fill(theme::ACCENT).min_size(egui::vec2(160.0, 44.0));
-    ui.add_enabled(has_files && !methods.is_empty(), button).clicked()
+    ui.add_enabled(has_files && !methods.is_empty(), theme::primary("Convert")).clicked()
 }

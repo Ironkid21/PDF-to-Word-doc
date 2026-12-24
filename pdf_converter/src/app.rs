@@ -1175,32 +1175,62 @@ impl eframe::App for PdfConverterApp {
         self.poll_language_download();
         gui::theme::apply(ctx);
 
-        let sidebar = egui::Frame::new().fill(gui::theme::NAVY).inner_margin(egui::Margin::same(14));
-        egui::SidePanel::left("navigation").exact_width(190.0).resizable(false).frame(sidebar).show(ctx, |ui| {
-            let white = egui::Color32::WHITE;
-            ui.label(egui::RichText::new("[ LOGO ]").color(white));
-            ui.label(egui::RichText::new("PDF to Word").size(18.0).strong().color(white));
-            ui.add_space(20.0);
-            let item = |ui: &mut egui::Ui, text: &str, active: bool| {
-                let fill = if active { gui::theme::ACCENT } else { gui::theme::NAVY };
-                let button = egui::Button::new(egui::RichText::new(text).color(white)).fill(fill);
-                ui.add_sized([ui.available_width(), 42.0], button).clicked()
-            };
-            let lan = self.stage == Stage::LanSetup;
-            if item(ui, "Convert", !lan) {
-                if lan { self.stage = Stage::Files; } else if self.stage == Stage::Results { self.start_new_run(); }
+        let bar = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::symmetric(24, 12));
+        egui::TopBottomPanel::top("header").frame(bar).show(ctx, |ui| {
+            let row = ui.horizontal(|ui| {
+                let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                let line = egui::Stroke::new(1.5, gui::theme::TEXT);
+                for offset in [0.0, 7.0] {
+                    let square = egui::Rect::from_min_size(mark.min + egui::vec2(offset, offset), egui::vec2(18.0, 18.0));
+                    ui.painter().rect_stroke(square, 0.0, line, egui::StrokeKind::Inside);
+                }
+                ui.label(gui::theme::caps("PDF to Word", 14.0, gui::theme::TEXT).extra_letter_spacing(4.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(concat!("V", env!("CARGO_PKG_VERSION"))).small().color(gui::theme::MUTED));
+                    let item = |ui: &mut egui::Ui, text: &str| {
+                        let label = gui::theme::caps(text, 11.0, gui::theme::MUTED);
+                        ui.add(egui::Button::new(label).frame(false)).clicked()
+                    };
+                    if item(ui, "Settings") { self.settings_open = true; }
+                    if item(ui, "History") {
+                        self.history_open = true;
+                        self.refresh_job_history();
+                    }
+                    if item(ui, "LAN mode") { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
+                });
+            }).response.rect;
+            // Steps sit in the middle of the bar, or below it in narrow windows.
+            let steps_width = 410.0;
+            if row.width() >= 1100.0 {
+                let centre = egui::Rect::from_center_size(row.center(), egui::vec2(steps_width, 20.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(centre), |ui| gui::navigation::progress(ui, self.stage));
+                ui.add_space(4.0);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_space(((row.width() - steps_width) / 2.0).max(0.0));
+                    gui::navigation::progress(ui, self.stage);
+                });
+                ui.add_space(8.0);
             }
-            if item(ui, "Job History", self.history_open) {
-                self.history_open = true;
-                self.refresh_job_history();
-            }
-            if item(ui, "LAN mode", lan) { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
-            if item(ui, "Settings", self.settings_open) { self.settings_open = true; }
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let back_allowed = !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results)
+            && !(self.stage == Stage::Files && self.mode != Some(AppMode::Lan))
+            && !(self.stage == Stage::LanSetup && self.lan_host_running)
+            && self.password_request.is_none();
+        let foot = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::symmetric(24, 8));
+        egui::TopBottomPanel::bottom("footer").frame(foot).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if back_allowed && ui.button("Back").clicked() {
+                    self.go_back();
+                }
+                ui.label(egui::RichText::new(&self.status).small().color(gui::theme::MUTED));
+            });
+        });
+
+        let body = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::same(24));
+        egui::CentralPanel::default().frame(body).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            gui::navigation::progress(ui, self.stage);
             let mut next_stage = None;
 
             match self.stage {
@@ -1228,8 +1258,12 @@ impl eframe::App for PdfConverterApp {
                         gui::lan_setup::LanSetupAction::None => {}
                     }
                 }
-                Stage::Files | Stage::Methods => {
-                    gui::file_selection::show(ui, &mut self.selected_items, &mut self.status);
+                Stage::Files => {
+                    if gui::file_selection::show(ui, &mut self.selected_items, &mut self.status) {
+                        next_stage = Some(Stage::Methods);
+                    }
+                }
+                Stage::Methods => {
                     if gui::conversion_selection::show(ui, &mut self.methods, !self.selected_items.is_empty()) {
                         self.start_job();
                     }
@@ -1270,22 +1304,6 @@ impl eframe::App for PdfConverterApp {
                 self.stage = stage;
             }
 
-            ui.add_space(24.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results)
-                    && !(self.stage == Stage::LanSetup && self.lan_host_running)
-                    && self.password_request.is_none()
-                    && ui.button("Back").clicked()
-                {
-                    self.go_back();
-                }
-                ui.label(
-                    egui::RichText::new(&self.status)
-                        .small()
-                        .color(gui::theme::MUTED),
-                );
-            });
             });
         });
 
@@ -1296,7 +1314,7 @@ impl eframe::App for PdfConverterApp {
         let dropped: Vec<_> = ctx.input(|input| {
             input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect()
         });
-        if !dropped.is_empty() && matches!(self.stage, Stage::Files | Stage::Methods) {
+        if !dropped.is_empty() && matches!(self.stage, Stage::Files) {
             for path in dropped {
                 if let Err(error) =
                     crate::intake::selection::add_path(&mut self.selected_items, &path)
