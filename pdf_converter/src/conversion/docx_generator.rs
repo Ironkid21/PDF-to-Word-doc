@@ -189,6 +189,28 @@ where
 
         for (page_index, page_number) in page_numbers.iter().enumerate() {
             let page = store.load_page(*page_number)?;
+            if let Some(scan) = page.scan.as_ref() {
+                let relationship_id = format!("rIdImage{}", embedded_images.len() + 1);
+                let image_path = image_workspace.path().join(format!("image{}.jpg", embedded_images.len() + 1));
+                fs::write(&image_path, &scan.jpeg)?;
+                embedded_images.push((relationship_id.clone(), image_path));
+                report.image_assets_embedded += 1;
+                report.image_assets_positioned += 1;
+                // Word limits a page side to 22 inches; scale larger scans to fit.
+                let fit = (1584.0 / scan.width_points.max(scan.height_points)).min(1.0);
+                let (page_width, page_height) = (scan.width_points * fit, scan.height_points * fit);
+                write_anchored_jpeg(writer, &relationship_id, next_drawing_id, 0.0, 0.0, page_width, page_height)?;
+                next_drawing_id += 1;
+                for line in &scan.lines {
+                    write_framed_line(writer, line, fit, page_width)?;
+                    report.paragraph_count += 1;
+                }
+                report.warning_count += page.warnings.len();
+                collect_page_warnings(&mut report, &page);
+                write_scan_section(writer, page_width, page_height, page_index + 1 == page_numbers.len())?;
+                on_progress(page_index + 1, page_numbers.len());
+                continue;
+            }
             let mut blocks = page.text_blocks.iter().collect::<Vec<_>>();
             blocks.sort_by_key(|block| block.reading_order);
             let mut tables = page.tables.iter().collect::<Vec<_>>();
@@ -1028,6 +1050,49 @@ fn page_size_twips(page: &PageLayoutModel) -> (u32, u32, &'static str) {
     let height = (height_points * 20.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
     let orientation = if width > height { "landscape" } else { "portrait" };
     (width, height, orientation)
+}
+
+/// One editable line, placed at its position on the scanned page.
+fn write_framed_line<W: Write>(writer: &mut W, line: &crate::engine::scan_layer::ScanLine, fit: f64, page_width: f64) -> Result<()> {
+    let twips = |points: f64| (points * 20.0).round() as i64;
+    // Average advance widths, in ems, for the default Word font.
+    let ems: f64 = line.text.chars().map(|c| match c {
+        ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | 'I' | '|' | '!' | '\'' => 0.27,
+        'A'..='Z' | 'm' | 'w' => 0.66,
+        c if c.is_ascii() => 0.5,
+        _ => 0.7,
+    }).sum::<f64>().max(0.27);
+    let (x, y) = (line.x * fit, line.y * fit);
+    let (width, height) = (line.width * fit, line.height * fit);
+    // Fit the box height, and shrink when the text would be wider than it was.
+    let size = (height * 0.95).min(width / ems).clamp(3.0, 96.0);
+    let half_points = (size * 2.0).round() as i64;
+    let text: String = line.text.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
+        .collect();
+    let [red, green, blue] = line.color;
+    write!(
+        writer,
+        r#"<w:p><w:pPr><w:framePr w:w="{}" w:h="{}" w:hRule="exact" w:wrap="none" w:hAnchor="page" w:vAnchor="page" w:x="{}" w:y="{}"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#,
+        twips((width * 1.3 + 8.0).min((page_width - x).max(width))), twips((size * 1.35).max(height)), twips(x), twips((y - size * 0.15).max(0.0)),
+    )?;
+    Ok(())
+}
+
+fn write_scan_section<W: Write>(writer: &mut W, width_points: f64, height_points: f64, last: bool) -> Result<()> {
+    let width = (width_points * 20.0).round() as i64;
+    let height = (height_points * 20.0).round() as i64;
+    let orientation = if width > height { "landscape" } else { "portrait" };
+    let section = format!(
+        r#"<w:sectPr><w:pgSz w:w="{width}" w:h="{height}" w:orient="{orientation}"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>"#
+    );
+    if last {
+        writer.write_all(section.as_bytes())?;
+    } else {
+        write!(writer, "<w:p><w:pPr>{section}</w:pPr></w:p>")?;
+    }
+    Ok(())
 }
 
 fn write_page_section_properties<W: Write>(

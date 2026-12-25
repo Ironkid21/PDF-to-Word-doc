@@ -21,6 +21,8 @@ pub struct OcrProcessedPage {
     pub raster_width_px: u32,
     pub raster_height_px: u32,
     pub result: OcrPageResult,
+    /// Temporary page image, valid only while the outcome is being handled.
+    pub image_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,7 @@ where
                             raster_width_px: rendered.width_px,
                             raster_height_px: rendered.height_px,
                             result,
+                            image_path: rendered.image_path.clone(),
                         }))
                     }
                     Err(error) if is_ocr_configuration_error(&error) => {

@@ -163,6 +163,18 @@ impl PageLayoutStore {
                 let result = match outcome {
                     OcrPageOutcome::Completed(page) => {
                         let mut model = self.load_page(page.page_number)?;
+                        // Only pages without their own text are rebuilt from the picture.
+                        if model.text_blocks.iter().all(|block| block.spans.iter().all(|span| span.text.trim().is_empty())) {
+                            let box_points = model.geometry.crop_box.or(model.geometry.media_box);
+                            if let Some([left, bottom, right, top]) = box_points {
+                                let turned = matches!(model.geometry.rotation_degrees, Some(90 | 270 | -90 | -270));
+                                let width = if turned { top - bottom } else { right - left };
+                                match crate::engine::scan_layer::build(&page.image_path, &page.result.words, f64::from(width).abs()) {
+                                    Ok(layer) => model.scan = Some(layer),
+                                    Err(error) => model.warnings.push(format!("Page layout could not be preserved: {error:#}")),
+                                }
+                            }
+                        }
                         model.append_ocr_result(&page.result, page.raster_width_px, page.raster_height_px);
                         self.save_page(&model)
                     }

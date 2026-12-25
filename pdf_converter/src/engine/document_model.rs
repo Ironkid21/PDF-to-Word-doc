@@ -224,6 +224,9 @@ pub struct PageLayoutModel {
     /// PDF-point anchors into the same coordinate space as OCR boxes.
     #[serde(default)]
     pub raster_dimensions: Option<(u32, u32)>,
+    /// Picture-backed layout for scanned pages (Color_Source only).
+    #[serde(default)]
+    pub scan: Option<crate::engine::scan_layer::ScanLayer>,
     /// Writing systems observed in OCR text.
     #[serde(default)]
     pub detected_scripts: Vec<String>,
@@ -253,6 +256,7 @@ impl PageLayoutModel {
             tables: Vec::new(),
             columns: Vec::new(),
             warnings: page.warnings,
+            scan: None,
             raster_dimensions: None,
             detected_scripts: Vec::new(),
             detected_languages: Vec::new(),
