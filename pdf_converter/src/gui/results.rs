@@ -28,7 +28,7 @@ pub fn show(ui: &mut egui::Ui, files: &[FileRun], warnings: &[String], output_di
         egui::CollapsingHeader::new(format!("Warnings ({})", warnings.len())).show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (index, warning) in warnings.iter().enumerate() {
-                    let warning = warning.replace("Word Conversion", ".docx Source").replace("Bilingual Table", ".docx Table");
+                    let warning = warning.replace("Word Conversion", ".doc Source").replace("Bilingual Table", ".doc Table");
                     ui.label(format!("{}. {warning}", index + 1));
                 }
             });

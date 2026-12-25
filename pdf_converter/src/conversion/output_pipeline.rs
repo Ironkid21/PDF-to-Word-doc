@@ -1,6 +1,7 @@
 //! Native offline Word DOCX output pipeline.
 //! Both methods write editable OOXML directly without an external office app.
 use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx_with_progress, generate_and_validate_word_conversion_docx_with_progress, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
+use super::legacy_doc_exporter::LegacyDocExporter;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
@@ -14,14 +15,29 @@ pub fn generate_word_document_with_progress<F>(
 ) -> Result<WordGenerationReport>
 where F: FnMut(usize, usize) {
     validate_output_path(output_docx)?;
-    let docx_report = match method {
-        ConversionMethod::BilingualTable => generate_and_validate_bilingual_table_docx_with_progress(store, output_docx, on_progress)?,
-        ConversionMethod::WordConversion => generate_and_validate_word_conversion_docx_with_progress(store, output_docx, on_progress)?,
+    let is_doc = has_extension(output_docx, "doc");
+    // Binary .doc is produced from a temporary .docx by the bundled LibreOffice.
+    let exporter = if is_doc {
+        Some(LegacyDocExporter::discover()?.ok_or_else(|| anyhow!("The Word 97-2003 (.doc) converter (LibreOffice) was not found. Reinstall the application."))?)
+    } else {
+        None
     };
+    let workspace = tempfile::tempdir()?;
+    let docx_path = if is_doc { workspace.path().join("document.docx") } else { output_docx.to_path_buf() };
+    let docx_report = match method {
+        ConversionMethod::BilingualTable => generate_and_validate_bilingual_table_docx_with_progress(store, &docx_path, on_progress)?,
+        ConversionMethod::WordConversion => generate_and_validate_word_conversion_docx_with_progress(store, &docx_path, on_progress)?,
+    };
+    if let Some(exporter) = exporter {
+        exporter.convert_docx_to_doc(&docx_path, output_docx)?;
+    }
     Ok(WordGenerationReport { method, output_path: output_docx.to_path_buf(), docx_report })
 }
+fn has_extension(path: &Path, expected: &str) -> bool {
+    path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+}
 fn validate_output_path(path: &Path) -> Result<()> {
-    if !path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case("docx")) { return Err(anyhow!("The final Word output path must use the .docx extension.")); }
+    if !has_extension(path, "doc") && !has_extension(path, "docx") { return Err(anyhow!("The Word output path must end in .doc or .docx.")); }
     if path.exists() { return Err(anyhow!("The final DOCX output already exists and will not be overwritten: {}", path.display())); }
     Ok(())
 }
@@ -31,12 +47,12 @@ pub fn suggested_word_path(output_directory: &Path, input_display_name: &str, me
     stem = stem.trim_matches(|c| c == ' ' || c == '.').to_string(); if stem.is_empty() { stem = "converted-document".into(); }
     if matches!(stem.to_ascii_uppercase().as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9") { stem.insert_str(0, "document_"); }
     let suffix = match method { ConversionMethod::BilingualTable => "Color_Table", ConversionMethod::WordConversion => "Color_Source" };
-    output_directory.join(format!("{stem}_{suffix}.docx"))
+    output_directory.join(format!("{stem}_{suffix}.doc"))
 }
 #[cfg(test)] mod tests {
  use super::*; use uuid::Uuid;
- #[test] fn rejects_non_docx_path() { assert!(validate_output_path(Path::new("output.doc")).is_err()); }
+ #[test] fn rejects_non_word_path() { assert!(validate_output_path(Path::new("output.pdf")).is_err()); }
  #[test] fn rejects_existing_without_overwrite() { let p=std::env::temp_dir().join(format!("existing-{}.docx",Uuid::new_v4())); std::fs::write(&p,b"keep").unwrap(); assert!(validate_output_path(&p).is_err()); assert_eq!(std::fs::read(&p).unwrap(),b"keep"); std::fs::remove_file(p).unwrap(); }
  #[test] fn accepts_new_docx_path() { assert!(validate_output_path(&std::env::temp_dir().join(format!("new-{}.docx",Uuid::new_v4()))).is_ok()); }
- #[test] fn names_both_methods_as_docx() { let d=PathBuf::from("C:/PDF Output"); assert_eq!(suggested_word_path(&d,"Annual Report.final.pdf",ConversionMethod::BilingualTable),d.join("Annual Report.final_Color_Table.docx")); assert_eq!(suggested_word_path(&d,"Annual Report.final.pdf",ConversionMethod::WordConversion),d.join("Annual Report.final_Color_Source.docx")); }
+ #[test] fn names_both_methods_as_doc() { let d=PathBuf::from("C:/PDF Output"); assert_eq!(suggested_word_path(&d,"Annual Report.final.pdf",ConversionMethod::BilingualTable),d.join("Annual Report.final_Color_Table.doc")); assert_eq!(suggested_word_path(&d,"Annual Report.final.pdf",ConversionMethod::WordConversion),d.join("Annual Report.final_Color_Source.doc")); }
 }

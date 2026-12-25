@@ -51,6 +51,13 @@ impl LegacyDocExporter {
             candidates.push(PathBuf::from(path));
         }
 
+        // The copy shipped with the application wins over system installs.
+        if let Some(directory) = env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
+            let program = directory.join("libreoffice").join("program");
+            candidates.push(program.join("soffice.com"));
+            candidates.push(program.join("soffice.exe"));
+        }
+
         for variable in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
             if let Some(root) = env::var_os(variable) {
                 let root = PathBuf::from(root);
@@ -64,6 +71,7 @@ impl LegacyDocExporter {
             for directory in env::split_paths(&path_value) {
                 candidates.push(directory.join("soffice.exe"));
                 candidates.push(directory.join("soffice.com"));
+                if !cfg!(windows) { candidates.push(directory.join("soffice")); }
             }
         }
 

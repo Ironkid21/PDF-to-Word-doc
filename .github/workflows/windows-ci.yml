@@ -89,7 +89,19 @@ jobs:
             Copy-Item $_.FullName $licenseDir -Force
           }
 
-      - name: Package Windows x64 application
+      - name: Add OCR language models and the .doc converter
+        shell: pwsh
+        run: |
+          $packageDir = Join-Path $env:RUNNER_TEMP 'PDF-to-Word-Windows-x64'
+          $tessdata = Join-Path $packageDir 'tesseract/tessdata'
+          foreach ($code in @('tam','mal','hin','tel','kan','deu','fra','spa','ita','por','rus','ara','chi_sim','jpn','kor','osd')) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/$code.traineddata" -OutFile (Join-Path $tessdata "$code.traineddata")
+          }
+          choco install libreoffice-still innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the packaging tools.' }
+          Copy-Item (Join-Path $env:ProgramFiles 'LibreOffice') (Join-Path $packageDir 'libreoffice') -Recurse
+          Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile (Join-Path $env:RUNNER_TEMP 'vc_redist.x64.exe')
+
         shell: pwsh
         run: |
           $packageDir = Join-Path $env:RUNNER_TEMP 'PDF-to-Word-Windows-x64'
@@ -106,14 +118,44 @@ jobs:
 
           Bundled offline components:
           - PDFium 8179 (pdfium.dll) for page rendering and OCR input.
-          - Tesseract 5.5.3 with the English (eng) OCR model.
-          - No office suite is required for native .docx generation.
+          - Tesseract 5.5.3 with 16 OCR language models.
+          - LibreOffice (MPL 2.0) writes the Word 97-2003 .doc files.
 
-          Additional OCR language models are not bundled.
-          Native binary .doc export is not yet implemented. Do not rename .docx files to .doc.
-          See README.md for setup details and current limitations.
+                              See README.md for setup details and current limitations.
           '@ | Set-Content -Path (Join-Path $packageDir 'PACKAGE-README.txt') -Encoding UTF8
           Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath (Join-Path $env:RUNNER_TEMP 'PDF-to-Word-Windows-x64.zip') -Force
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          & $iscc.FullName "/DSource=$env:RUNNER_TEMP\PDF-to-Word-Windows-x64" "/DRedist=$env:RUNNER_TEMP\vc_redist.x64.exe" "/O$env:RUNNER_TEMP\installer" installer\pdf-to-word.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+
+      - name: Verify the installed application
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP\installer\PDF-to-Word-Setup.exe"
+          $target = "$env:RUNNER_TEMP\installed"
+          $install = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$target" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          # Remove the build machine's copy so only the installed one can be used.
+          Remove-Item (Join-Path $env:ProgramFiles 'LibreOffice') -Recurse -Force
+          $out = "$env:RUNNER_TEMP\smoke"
+          $request = @{ job_id = 'smoke'; mode = 'Standalone'; methods = @('BilingualTable','WordConversion')
+            items = @(@{ path = "$PWD\pdf_converter\tests\fixtures\smoke.pdf"; display_name = 'smoke.pdf'; sha256 = $null; source_kind = 'PDF'; archive_path = $null })
+            settings = @{ output_directory = $out; ocr_languages = @('eng','tam') } } | ConvertTo-Json -Depth 6 -Compress
+          $request | & "$target\PdfConverter.exe" --worker | Out-Host
+          $docs = @(Get-ChildItem $out -Recurse -Filter *.doc)
+          if ($docs.Count -ne 2) { throw "Expected 2 .doc files, found $($docs.Count)." }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-to-word-installer
+          path: ${{ runner.temp }}/installer/PDF-to-Word-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload Windows x64 package
         uses: actions/upload-artifact@v4

@@ -772,11 +772,11 @@ fn run_worker(
                 );
 
                 send_status_progress(&sender, completed_units, total_units,
-                    format!("Writing {} .docx pages for {}", method.label(), item.display_name));
+                    format!("Writing {} .doc pages for {}", method.label(), item.display_name));
                 match generate_word_document_with_progress(&store, *method, &output_path, |page, total| {
                     send_activity_progress(&sender,
                         (completed_units as f32 + 0.4 + 0.5 * page as f32 / total.max(1) as f32) / total_units as f32,
-                        format!("Writing {} .docx page {page} of {total}: {}", method.label(), item.display_name));
+                        format!("Writing {} .doc page {page} of {total}: {}", method.label(), item.display_name));
                 }) {
                     Ok(report) => {
                         conversion_result = Some(Ok(report));
@@ -1062,14 +1062,14 @@ fn unique_output_path(
         .and_then(|value| value.to_str())
         .unwrap_or("converted-document");
     for suffix in 2..10_000u32 {
-        let candidate = output_directory.join(format!("{stem}_{suffix}.docx"));
+        let candidate = output_directory.join(format!("{stem}_{suffix}.doc"));
         if !candidate.exists() {
             return candidate;
         }
     }
 
     output_directory.join(format!(
-        "{stem}_{}.docx",
+        "{stem}_{}.doc",
         uuid::Uuid::new_v4()
     ))
 }
