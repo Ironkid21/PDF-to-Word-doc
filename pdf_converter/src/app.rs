@@ -1327,7 +1327,7 @@ impl eframe::App for PdfConverterApp {
                     }
                 }
                 Stage::Files => gui::file_selection::show(ui, &mut self.selected_items, &mut self.status),
-                Stage::Methods => gui::conversion_selection::show(ui, &mut self.methods),
+                Stage::Methods => gui::conversion_selection::show(ui, &mut self.methods, &mut self.settings_languages),
                 Stage::Processing => gui::processing::show(ui, &self.file_runs, &self.status, self.worker_progress),
                 Stage::Results => gui::results::show(ui, &self.file_runs, &self.worker_messages, &self.settings_output_directory, &mut self.status),
             }
