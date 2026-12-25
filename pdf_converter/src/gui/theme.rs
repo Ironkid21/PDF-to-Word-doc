@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke};
 pub const BG: Color32 = Color32::from_rgb(0, 0, 0);
 pub const SURFACE: Color32 = Color32::from_rgb(11, 11, 11);
 pub const RAISED: Color32 = Color32::from_rgb(20, 20, 20);
-pub const ACCENT: Color32 = Color32::from_rgb(246, 229, 44);
+pub const ACCENT: Color32 = Color32::from_rgb(214, 175, 62);
 pub const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 pub const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
 pub const BORDER: Color32 = Color32::from_rgb(56, 56, 56);
@@ -18,6 +18,8 @@ pub fn install_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../../assets/fonts/Overpass-Regular.ttf")).into(),
     );
     fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "overpass".into());
+    fonts.font_data.insert("bold".into(), egui::FontData::from_static(include_bytes!("../../assets/fonts/Overpass-SemiBold.ttf")).into());
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), vec!["bold".into()]);
     ctx.set_fonts(fonts);
 }
 
@@ -26,7 +28,20 @@ pub fn caps(text: &str, size: f32, color: Color32) -> egui::RichText {
     egui::RichText::new(text.to_uppercase()).size(size).extra_letter_spacing(size * 0.12).color(color)
 }
 
-/// The one yellow call-to-action on a screen.
+/// A left-aligned, truncated file name in a fixed-width table cell.
+pub fn name_cell(ui: &mut egui::Ui, width: f32, name: &str) {
+    ui.allocate_ui_with_layout(egui::vec2(width, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+    });
+}
+
+/// Screen heading in the semibold face.
+pub fn heading(text: &str) -> egui::RichText {
+    caps(text, 20.0, TEXT).family(egui::FontFamily::Name("bold".into()))
+}
+
+/// The one gold call-to-action on a screen.
 pub fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(caps(text, 13.0, BG).strong()).fill(ACCENT).min_size(egui::vec2(132.0, 42.0))
 }

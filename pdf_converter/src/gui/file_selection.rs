@@ -10,18 +10,28 @@ fn add(items: &mut Vec<SubmissionItem>, status: &mut String, paths: Vec<std::pat
     }
 }
 
-fn wireframe_cube(painter: &egui::Painter, center: egui::Pos2) {
-    let at = |x: f32, y: f32| center + egui::vec2(x, y);
-    let front = [at(-48.0, -40.0), at(-17.0, -16.0), at(-17.0, 50.0), at(-48.0, 26.0)];
-    let back = [at(17.0, -52.0), at(48.0, -28.0), at(48.0, 38.0), at(17.0, 14.0)];
-    let grey = egui::Stroke::new(1.0, theme::MUTED);
-    let yellow = egui::Stroke::new(1.0, theme::ACCENT);
-    for i in 0..4 {
-        let next = (i + 1) % 4;
-        painter.line_segment([front[i], front[next]], grey);
-        painter.line_segment([back[i], back[next]], if i == 3 { grey } else { yellow });
-        painter.line_segment([front[i], back[i]], grey);
+/// Original emblem: a document inside three slowly turning gold orbits.
+fn emblem(ui: &egui::Ui, center: egui::Pos2) {
+    let painter = ui.painter();
+    let time = ui.input(|input| input.time) as f32;
+    let gold = egui::Stroke::new(1.2, theme::ACCENT);
+    let faint = egui::Stroke::new(0.8, theme::ACCENT.gamma_multiply(0.4));
+    for (index, tilt) in [0.0_f32, 1.05, 2.1].into_iter().enumerate() {
+        let (sin, cos) = (tilt + time * 0.08).sin_cos();
+        let at = |angle: f32| {
+            let (x, y) = (angle.cos() * 92.0, angle.sin() * 34.0);
+            center + egui::vec2(x * cos - y * sin, x * sin + y * cos)
+        };
+        painter.add(egui::Shape::line((0..=72).map(|i| at(i as f32 * std::f32::consts::TAU / 72.0)).collect(), faint));
+        painter.circle_filled(at(time * 0.7 + index as f32 * 2.1), 3.0, theme::ACCENT);
     }
+    let p = |x: f32, y: f32| center + egui::vec2(x, y);
+    painter.add(egui::Shape::closed_line(vec![p(-24.0, -32.0), p(10.0, -32.0), p(24.0, -18.0), p(24.0, 32.0), p(-24.0, 32.0)], gold));
+    painter.add(egui::Shape::line(vec![p(10.0, -32.0), p(10.0, -18.0), p(24.0, -18.0)], gold));
+    for y in [-6.0, 5.0, 16.0] {
+        painter.line_segment([p(-14.0, y), p(14.0, y)], gold);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
 fn drop_zone(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut String) {
@@ -30,11 +40,11 @@ fn drop_zone(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut St
     let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
     ui.painter().extend(egui::Shape::dashed_line(&corners, egui::Stroke::new(1.0, theme::BORDER), 4.0, 3.0));
     ui.vertical_centered(|ui| {
-        ui.add_space(((rect.height() - 330.0) / 2.0).max(12.0));
-        let (cube, _) = ui.allocate_exact_size(egui::vec2(110.0, 110.0), egui::Sense::hover());
-        wireframe_cube(ui.painter(), cube.center());
+        ui.add_space(((rect.height() - 400.0) / 2.0).max(12.0));
+        let (cube, _) = ui.allocate_exact_size(egui::vec2(200.0, 190.0), egui::Sense::hover());
+        emblem(ui, cube.center());
         ui.add_space(14.0);
-        ui.label(theme::caps("Drop PDF or ZIP files here", 22.0, theme::TEXT));
+        ui.label(theme::heading("Drop PDF or ZIP files here"));
         ui.add_space(14.0);
         ui.label(egui::RichText::new("ZIP packages are opened automatically. In local mode, everything is processed on this computer.").color(theme::MUTED));
         ui.add_space(14.0);
@@ -51,52 +61,46 @@ fn drop_zone(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut St
     });
 }
 
-/// Drop zone beside the input list. Returns true when Continue is pressed.
-pub fn show(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut String) -> bool {
+/// Drop zone and the table of input files; stacked in narrow windows.
+pub fn show(ui: &mut egui::Ui, items: &mut Vec<SubmissionItem>, status: &mut String) {
     let area = ui.available_rect_before_wrap();
-    let gap = 24.0;
-    let left_width = (area.width() - gap) * 0.54;
-    let left = egui::Rect::from_min_size(area.min, egui::vec2(left_width, area.height()));
-    let right = egui::Rect::from_min_max(egui::pos2(left.right() + gap, area.top()), area.max);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| drop_zone(ui, items, status));
-
-    ui.painter().rect(right, 2.0, theme::SURFACE, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
-    let mut proceed = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right.shrink(22.0)), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(theme::caps("Input files", 12.0, theme::TEXT).strong());
-            ui.label(egui::RichText::new(format!("{} / 30", items.len())).small().color(theme::MUTED));
-        });
+    let wide = area.width() >= 900.0;
+    let gap = 20.0;
+    let (first, second) = if wide {
+        let width = (area.width() - gap) * 0.45;
+        let left = egui::Rect::from_min_size(area.min, egui::vec2(width, area.height()));
+        (left, egui::Rect::from_min_max(egui::pos2(left.right() + gap, area.top()), area.max))
+    } else {
+        let top = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 410.0));
+        (top, egui::Rect::from_min_size(egui::pos2(area.left(), top.bottom() + gap), egui::vec2(area.width(), 300.0)))
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(first), |ui| drop_zone(ui, items, status));
+    ui.painter().rect(second, 2.0, theme::SURFACE, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(second.shrink(18.0)), |ui| {
+        ui.label(theme::heading(&format!("Input files  {} / 30", items.len())).size(14.0));
+        ui.separator();
         if items.is_empty() {
             ui.label(egui::RichText::new("No files added yet.").color(theme::MUTED));
+            return;
         }
         let mut remove = None;
-        egui::ScrollArea::vertical().max_height((right.height() - 160.0).max(60.0)).show(ui, |ui| {
-            for (index, item) in items.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(theme::caps(&item.kind, 10.0, theme::ACCENT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(&item.display_name).truncate());
-                        });
-                    });
-                });
-                ui.separator();
-            }
-        });
-        if let Some(index) = remove {
-            items.remove(index);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            let label = theme::caps("Continue", 13.0, theme::TEXT);
-            let button = egui::Button::new(label);
-            ui.add_enabled_ui(!items.is_empty(), |ui| {
-                proceed = ui.add_sized([132.0, 42.0], button).clicked();
+        egui::ScrollArea::vertical().max_height((second.height() - 90.0).max(60.0)).auto_shrink([false, false]).show(ui, |ui| {
+            let name_width = (ui.available_width() - 210.0).max(120.0);
+            egui::Grid::new("input-files").striped(true).spacing([16.0, 10.0]).show(ui, |ui| {
+                for title in ["#", "File name", "Type", ""] {
+                    ui.label(theme::caps(title, 11.0, theme::ACCENT));
+                }
+                ui.end_row();
+                for (index, item) in items.iter().enumerate() {
+                    ui.label((index + 1).to_string());
+                    theme::name_cell(ui, name_width, &item.display_name);
+                    ui.label(&item.kind);
+                    if ui.small_button("Remove").clicked() { remove = Some(index); }
+                    ui.end_row();
+                }
             });
         });
+        if let Some(index) = remove { items.remove(index); }
     });
-    proceed
+    ui.allocate_rect(area.union(second), egui::Sense::hover());
 }

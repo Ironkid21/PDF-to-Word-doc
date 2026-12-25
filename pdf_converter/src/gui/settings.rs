@@ -15,8 +15,7 @@ pub enum SettingsAction {
 }
 
 pub fn show(
-    ctx: &egui::Context,
-    open: &mut bool,
+    ui: &mut egui::Ui,
     settings: &AppSettings,
     pdfium_loaded: bool,
     tesseract: Option<&TesseractEngine>,
@@ -31,13 +30,8 @@ pub fn show(
 ) -> Option<SettingsAction> {
     let mut action = None;
 
-    egui::Window::new("Settings")
-        .open(open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(620.0)
-        .show(ctx, |ui| {
-            ui.set_min_width(560.0);
+    ui.label(super::theme::heading("Settings"));
+    ui.scope(|ui| {
             ui.heading("Local resources");
             ui.label("The portable package loads its bundled PDFium and Tesseract runtimes automatically. You can override either path with a compatible local installation.");
             ui.add_space(12.0);

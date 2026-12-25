@@ -60,6 +60,8 @@ pub struct PdfConverterApp {
     worker_messages: Vec<String>,
     worker_output_count: usize,
     worker_failure_count: usize,
+    file_runs: Vec<gui::processing::FileRun>,
+    current_file: usize,
 
     history_open: bool,
     history_status: String,
@@ -194,7 +196,7 @@ impl PdfConverterApp {
             };
 
         Self {
-            stage: Stage::Files,
+            stage: Stage::Welcome,
             mode: Some(AppMode::Standalone),
             lan_role: gui::lan_setup::LanRole::Client,
             lan_host_address: String::new(),
@@ -235,6 +237,8 @@ impl PdfConverterApp {
             worker_messages: Vec::new(),
             worker_output_count: 0,
             worker_failure_count: 0,
+            file_runs: Vec::new(),
+            current_file: 0,
 
             history_open: false,
             history_status,
@@ -242,6 +246,41 @@ impl PdfConverterApp {
             history_selected_job_id: None,
             history_events: Vec::new(),
             _history_session_lock: history_session_lock,
+        }
+    }
+
+    /// Primary buttons, fixed at the bottom-right of every screen.
+    fn footer_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let next = |ui: &mut egui::Ui, enabled: bool| ui.add_enabled(enabled, gui::theme::primary("Continue")).clicked();
+        match self.stage {
+            Stage::Welcome => {
+                if next(ui, self.mode.is_some()) {
+                    self.stage = if self.mode == Some(AppMode::Lan) { Stage::LanSetup } else { Stage::Files };
+                }
+            }
+            Stage::LanSetup => {
+                let client = self.lan_role == gui::lan_setup::LanRole::Client;
+                let ready = self.lan_pairing_code.trim().len() >= 8 && !self.lan_host_address.trim().is_empty();
+                if client && next(ui, ready) { self.stage = Stage::Files; }
+            }
+            Stage::Files => {
+                if next(ui, !self.selected_items.is_empty()) { self.stage = Stage::Methods; }
+            }
+            Stage::Methods => {
+                if next(ui, !self.methods.is_empty() && !self.selected_items.is_empty()) { self.start_job(); }
+            }
+            Stage::Processing => {
+                if let Some(worker) = self.worker.as_ref() {
+                    if ui.button("Cancel job").clicked() {
+                        worker.cancel();
+                        self.status = "Cancellation requested. The current step will finish first.".into();
+                    }
+                }
+            }
+            Stage::Results => {
+                if ui.add(gui::theme::primary("Start new run")).clicked() { self.start_new_run(); }
+                if ui.button("Close").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            }
         }
     }
 
@@ -365,6 +404,8 @@ impl PdfConverterApp {
                 self.lan_client_result = None;
                 match result {
                     Ok(paths) => {
+                        // The host does not report per-file times to clients.
+                        for file in &mut self.file_runs { file.outputs = self.methods.clone(); }
                         self.output_paths = paths;
                         self.worker_output_count = self.output_paths.len();
                         self.worker_failure_count = 0;
@@ -455,6 +496,7 @@ impl PdfConverterApp {
         };
         self.job_id = Some(uuid::Uuid::new_v4().to_string());
         self.lan_reconnect_job_id = self.job_id.clone().unwrap_or_default();
+        self.file_runs = self.items.iter().map(|item| gui::processing::FileRun::new(item.display_name.clone())).collect();
         self.output_paths.clear();
         self.worker_messages.clear();
         self.worker_progress = 0.0;
@@ -541,6 +583,11 @@ impl PdfConverterApp {
                     file_count,
                     input_name,
                 } => {
+                    self.file_runs.iter_mut().for_each(|file| file.stop());
+                    self.current_file = file_index.saturating_sub(1);
+                    if let Some(file) = self.file_runs.get_mut(self.current_file) {
+                        file.started = Some(std::time::Instant::now());
+                    }
                     self.status = format!(
                         "Processing file {file_index} of {file_count}: {input_name}"
                     );
@@ -567,6 +614,13 @@ impl PdfConverterApp {
                     method,
                     output_path,
                 } => {
+                    let index = match self.file_runs.get(self.current_file) {
+                        Some(file) if file.name == input_name => Some(self.current_file),
+                        _ => self.file_runs.iter().position(|file| file.name == input_name),
+                    };
+                    if let Some(file) = index.and_then(|index| self.file_runs.get_mut(index)) {
+                        file.outputs.push(method);
+                    }
                     if !self.output_paths.contains(&output_path) {
                         self.output_paths.push(output_path.clone());
                     }
@@ -590,6 +644,9 @@ impl PdfConverterApp {
                     method,
                     message,
                 } => {
+                    if let Some(name) = input_name.as_ref() {
+                        for file in self.file_runs.iter_mut().filter(|file| &file.name == name) { file.failed = true; }
+                    }
                     let prefix = match (input_name, method) {
                         (Some(name), Some(method)) => format!("{} — {}: ", name, method.label()),
                         (Some(name), None) => format!("{name}: "),
@@ -635,6 +692,7 @@ impl PdfConverterApp {
                     }
                 }
             }
+            self.file_runs.iter_mut().for_each(|file| file.stop());
             self.worker_progress = 1.0;
             self.worker = None;
             if !self.status.starts_with("Job cancelled.") {
@@ -693,10 +751,9 @@ impl PdfConverterApp {
         self.worker_messages.clear();
         self.worker_output_count = 0;
         self.worker_failure_count = 0;
-        self.mode = None;
+        self.file_runs.clear();
         self.status = "Ready for a new run.".into();
         self.stage = Stage::Files;
-        self.mode = Some(AppMode::Standalone);
     }
 
     fn save_settings(&mut self) {
@@ -871,14 +928,9 @@ impl PdfConverterApp {
         }
     }
 
-    fn show_settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-
+    fn show_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let action = gui::settings::show(
-            ctx,
-            &mut self.settings_open,
+            ui,
             &self.settings,
             self.pdfium_renderer.is_some(),
             self.tesseract_engine.as_ref(),
@@ -1031,14 +1083,9 @@ impl PdfConverterApp {
         }
     }
 
-    fn show_job_history(&mut self, ctx: &egui::Context) {
-        if !self.history_open {
-            return;
-        }
-
+    fn show_job_history(&mut self, ui: &mut egui::Ui) {
         let action = gui::history::show(
-            ctx,
-            &mut self.history_open,
+            ui,
             &self.history_entries,
             self.history_selected_job_id.as_deref(),
             &self.history_events,
@@ -1174,6 +1221,10 @@ impl eframe::App for PdfConverterApp {
         self.poll_lan();
         self.poll_language_download();
         gui::theme::apply(ctx);
+        // Worker events arrive without user input, so keep redrawing while busy.
+        if self.worker.is_some() || self.lan_client_result.is_some() || self.lan_host_running || self.language_download_receiver.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
 
         let bar = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::symmetric(24, 12));
         egui::TopBottomPanel::top("header").frame(bar).show(ctx, |ui| {
@@ -1184,19 +1235,19 @@ impl eframe::App for PdfConverterApp {
                     let square = egui::Rect::from_min_size(mark.min + egui::vec2(offset, offset), egui::vec2(18.0, 18.0));
                     ui.painter().rect_stroke(square, 0.0, line, egui::StrokeKind::Inside);
                 }
-                ui.label(gui::theme::caps("PDF to Word", 14.0, gui::theme::TEXT).extra_letter_spacing(4.0).strong());
+                ui.label(gui::theme::heading("PDF to Word").size(16.0).color(gui::theme::ACCENT).extra_letter_spacing(4.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(concat!("V", env!("CARGO_PKG_VERSION"))).small().color(gui::theme::MUTED));
                     let item = |ui: &mut egui::Ui, text: &str| {
                         let label = gui::theme::caps(text, 11.0, gui::theme::MUTED);
                         ui.add(egui::Button::new(label).frame(false)).clicked()
                     };
-                    if item(ui, "Settings") { self.settings_open = true; }
+                    if item(ui, "Settings") { self.settings_open = true; self.history_open = false; }
                     if item(ui, "History") {
                         self.history_open = true;
+                        self.settings_open = false;
                         self.refresh_job_history();
                     }
-                    if item(ui, "LAN mode") { self.stage = Stage::LanSetup; self.mode = Some(AppMode::Lan); }
                 });
             }).response.rect;
             // Steps sit in the middle of the bar, or below it in narrow windows.
@@ -1214,31 +1265,48 @@ impl eframe::App for PdfConverterApp {
             }
         });
 
-        let back_allowed = !matches!(self.stage, Stage::Welcome | Stage::Processing | Stage::Results)
-            && !(self.stage == Stage::Files && self.mode != Some(AppMode::Lan))
+        let page_open = self.settings_open || self.history_open;
+        let back_allowed = matches!(self.stage, Stage::LanSetup | Stage::Files | Stage::Methods)
             && !(self.stage == Stage::LanSetup && self.lan_host_running)
             && self.password_request.is_none();
-        let foot = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::symmetric(24, 8));
+        let foot = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::symmetric(24, 10));
         egui::TopBottomPanel::bottom("footer").frame(foot).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if back_allowed && ui.button("Back").clicked() {
-                    self.go_back();
-                }
-                ui.label(egui::RichText::new(&self.status).small().color(gui::theme::MUTED));
+                if !page_open && back_allowed && ui.button("Back").clicked() { self.go_back(); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if page_open {
+                        let label = if self.worker.is_some() { "Return to conversion" } else { "Close" };
+                        if ui.add(gui::theme::primary(label)).clicked() {
+                            self.settings_open = false;
+                            self.history_open = false;
+                        }
+                    } else {
+                        self.footer_actions(ui, ctx);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if self.stage != Stage::Processing {
+                            ui.add(egui::Label::new(egui::RichText::new(&self.status).small().color(gui::theme::MUTED)).truncate());
+                        }
+                    });
+                });
             });
         });
 
         let body = egui::Frame::new().fill(gui::theme::BG).inner_margin(egui::Margin::same(24));
         egui::CentralPanel::default().frame(body).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.settings_open {
+                self.show_settings(ui, ctx);
+                return;
+            }
+            if self.history_open {
+                self.show_job_history(ui);
+                return;
+            }
             let mut next_stage = None;
 
             match self.stage {
-                Stage::Welcome => {
-                    if gui::welcome::show(ui, &mut self.mode) {
-                        next_stage = Some(if self.mode == Some(AppMode::Lan) { Stage::LanSetup } else { Stage::Files });
-                    }
-                }
+                Stage::Welcome => gui::welcome::show(ui, &mut self.mode),
                 Stage::LanSetup => {
                     match gui::lan_setup::show(
                         ui,
@@ -1258,46 +1326,10 @@ impl eframe::App for PdfConverterApp {
                         gui::lan_setup::LanSetupAction::None => {}
                     }
                 }
-                Stage::Files => {
-                    if gui::file_selection::show(ui, &mut self.selected_items, &mut self.status) {
-                        next_stage = Some(Stage::Methods);
-                    }
-                }
-                Stage::Methods => {
-                    if gui::conversion_selection::show(ui, &mut self.methods, !self.selected_items.is_empty()) {
-                        self.start_job();
-                    }
-                }
-                Stage::Processing => {
-                    let cancel_clicked = gui::processing::show(
-                        ui,
-                        &self.items,
-                        &self.methods,
-                        &self.status,
-                        self.worker_progress,
-                        self.worker.is_some(),
-                    );
-                    if cancel_clicked {
-                        if let Some(worker) = self.worker.as_ref() {
-                            worker.cancel();
-                            self.status = "Cancellation requested. Waiting for the current safe checkpoint...".into();
-                        }
-                    }
-                }
-                Stage::Results => {
-                    if gui::results::show(
-                        ui,
-                        &self.job_id,
-                        &self.items,
-                        &self.methods,
-                        &self.output_paths,
-                        &self.worker_messages,
-                        self.worker_output_count,
-                        self.worker_failure_count,
-                    ) {
-                        self.start_new_run();
-                    }
-                }
+                Stage::Files => gui::file_selection::show(ui, &mut self.selected_items, &mut self.status),
+                Stage::Methods => gui::conversion_selection::show(ui, &mut self.methods),
+                Stage::Processing => gui::processing::show(ui, &self.file_runs, &self.status, self.worker_progress),
+                Stage::Results => gui::results::show(ui, &self.file_runs, &self.worker_messages, &self.settings_output_directory, &mut self.status),
             }
 
             if let Some(stage) = next_stage {
@@ -1307,14 +1339,12 @@ impl eframe::App for PdfConverterApp {
             });
         });
 
-        self.show_settings(ctx);
-        self.show_job_history(ctx);
         self.show_password_prompt(ctx);
 
         let dropped: Vec<_> = ctx.input(|input| {
             input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect()
         });
-        if !dropped.is_empty() && matches!(self.stage, Stage::Files) {
+        if !dropped.is_empty() && matches!(self.stage, Stage::Files) && !page_open {
             for path in dropped {
                 if let Err(error) =
                     crate::intake::selection::add_path(&mut self.selected_items, &path)

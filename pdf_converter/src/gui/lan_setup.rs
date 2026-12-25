@@ -29,28 +29,28 @@ pub fn show(
     reconnect_job_id: &mut String,
 ) -> LanSetupAction {
     let mut action = LanSetupAction::None;
-    ui.heading(egui::RichText::new("LAN workspace").size(30.0));
-    ui.label("Choose whether this computer will process jobs or submit PDFs to another computer.");
+    ui.label(super::theme::heading("LAN workspace"));
+    ui.label("1. Choose this computer's role.  2. Enter the shared pairing code.  3. Continue.");
     ui.add_space(18.0);
     ui.add_enabled_ui(!host_running, |ui| {
         ui.horizontal(|ui| {
-            if ui.selectable_label(*role == LanRole::Host, "HOST — process jobs").clicked() {
+            if ui.selectable_label(*role == LanRole::Host, "HOST — this computer converts files for others").clicked() {
                 *role = LanRole::Host;
             }
-            if ui.selectable_label(*role == LanRole::Client, "CLIENT — submit PDFs").clicked() {
+            if ui.selectable_label(*role == LanRole::Client, "CLIENT — send my PDFs to a host").clicked() {
                 *role = LanRole::Client;
             }
         });
     });
     ui.add_space(14.0);
-    ui.label("Pairing code (minimum 8 characters)");
+    ui.label("Pairing code (8 characters or more). Type the same code on the host and on every client.");
     ui.add(egui::TextEdit::singleline(pairing_code).password(true).desired_width(320.0));
     ui.add_space(10.0);
     match role {
         LanRole::Host => {
             ui.label("Keep this application running while clients submit jobs.");
             if host_running {
-                ui.colored_label(egui::Color32::LIGHT_GREEN, host_status);
+                ui.colored_label(super::theme::SUCCESS, host_status);
                 if ui.button("Stop LAN host").clicked() {
                     action = LanSetupAction::StopHost;
                 }
@@ -59,6 +59,15 @@ pub fn show(
             }
         }
         LanRole::Client => {
+            ui.label("Host address is filled in automatically when one host is found. Otherwise pick a host below or type its address.");
+            let searched = egui::Id::new("lan-auto-search");
+            if !ui.data(|data| data.get_temp::<bool>(searched).unwrap_or(false)) {
+                ui.data_mut(|data| data.insert_temp(searched, true));
+                if let Ok(found) = crate::lan::discover_hosts(Duration::from_millis(900)) {
+                    if let [only] = found.as_slice() { *host_address = format!("{}:{}", only.address, only.port); }
+                    *hosts = found;
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("Host address");
                 ui.add(egui::TextEdit::singleline(host_address).hint_text("192.168.1.20:port").desired_width(260.0));
@@ -83,12 +92,6 @@ pub fn show(
                 ).clicked() {
                     *host_address = format!("{}:{}", host.address, host.port);
                 }
-            }
-            if ui.add_enabled(
-                !host_address.trim().is_empty() && pairing_code.trim().len() >= 8,
-                egui::Button::new("Continue to files →"),
-            ).clicked() {
-                action = LanSetupAction::ContinueAsClient;
             }
             ui.add_space(14.0);
             ui.separator();

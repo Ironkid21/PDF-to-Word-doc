@@ -1,71 +1,37 @@
-use crate::core::models::{ConversionMethod, JobItem};
+use super::{conversion_selection::format_name, processing::{duration_text, FileRun}, theme};
 use eframe::egui;
-use std::path::PathBuf;
 
-pub fn show(
-    ui: &mut egui::Ui,
-    job_id: &Option<String>,
-    items: &[JobItem],
-    methods: &[ConversionMethod],
-    output_paths: &[PathBuf],
-    messages: &[String],
-    outputs_created: usize,
-    failed_operations: usize,
-) -> bool {
-    ui.heading(egui::RichText::new("Results").size(30.0));
-    ui.label(format!(
-        "Job ID: {}",
-        job_id.as_deref().unwrap_or("Not created")
-    ));
-    ui.add_space(8.0);
-
-    ui.horizontal(|ui| {
-        ui.label(format!("{} output file(s) created", outputs_created));
-        ui.label("·");
-        ui.label(format!("{} failed operation(s)", failed_operations));
-    });
-
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.heading("Generated Word documents");
-        ui.label(egui::RichText::new(".DOCX").strong().color(crate::gui::theme::ACCENT));
-    });
-    if output_paths.is_empty() {
-        ui.label("No Word documents were generated.");
-    } else {
-        for path in output_paths {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(".DOCX").strong().color(crate::gui::theme::ACCENT));
-                ui.label(egui::RichText::new(path.display().to_string()).monospace());
-            });
+pub fn show(ui: &mut egui::Ui, files: &[FileRun], warnings: &[String], output_directory: &str, status: &mut String) {
+    ui.label(theme::heading("Export"));
+    let failed = files.iter().filter(|file| file.failed).count();
+    ui.label(format!("{} file(s) processed, {failed} failed", files.len()));
+    if ui.add(theme::primary("Open output folder")).clicked() {
+        let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+        if let Err(error) = std::process::Command::new(program).arg(output_directory).spawn() {
+            *status = format!("Could not open {output_directory}: {error}");
         }
     }
-
-    if !messages.is_empty() {
-        ui.add_space(12.0);
-        ui.heading("Warnings and errors");
-        egui::ScrollArea::vertical()
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for message in messages {
-                    ui.label(message);
+    let name_width = (ui.available_width() - 380.0).max(150.0);
+    egui::Grid::new("results").striped(true).spacing([20.0, 10.0]).show(ui, |ui| {
+        for title in ["File", "Time taken", "Output format"] { ui.label(theme::caps(title, 11.0, theme::ACCENT)); }
+        ui.end_row();
+        for file in files {
+            theme::name_cell(ui, name_width, &file.name);
+            ui.label(duration_text(file.elapsed));
+            let formats = file.outputs.iter().map(|method| format_name(*method)).collect::<Vec<_>>().join(", ");
+            ui.label(if formats.is_empty() { "Not created".to_string() } else { formats });
+            ui.end_row();
+        }
+    });
+    if !warnings.is_empty() {
+        ui.add_space(16.0);
+        egui::CollapsingHeader::new(format!("Warnings ({})", warnings.len())).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (index, warning) in warnings.iter().enumerate() {
+                    let warning = warning.replace("Word Conversion", ".docx Source").replace("Bilingual Table", ".docx Table");
+                    ui.label(format!("{}. {warning}", index + 1));
                 }
             });
+        });
     }
-
-    ui.add_space(12.0);
-    ui.collapsing("Job inputs and selected methods", |ui| {
-        for item in items {
-            ui.label(&item.display_name);
-        }
-        for method in methods {
-            ui.label(method.label());
-        }
-    });
-
-    ui.add_space(20.0);
-    if ui.button("Start new run").clicked() {
-        return true;
-    }
-    false
 }
