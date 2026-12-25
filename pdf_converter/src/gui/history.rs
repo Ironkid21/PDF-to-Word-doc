@@ -10,8 +10,7 @@ pub enum HistoryAction {
 }
 
 pub fn show(
-    ctx: &egui::Context,
-    open: &mut bool,
+    ui: &mut egui::Ui,
     entries: &[JobHistoryEntry],
     selected_job_id: Option<&str>,
     events: &[JobHistoryEvent],
@@ -19,12 +18,8 @@ pub fn show(
 ) -> Option<HistoryAction> {
     let mut action = None;
 
-    egui::Window::new("Job History")
-        .open(open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([850.0, 620.0])
-        .show(ctx, |ui| {
+    ui.label(super::theme::heading("Job History"));
+    ui.scope(|ui| {
             ui.horizontal(|ui| {
                 ui.label(status);
                 if ui.button("Refresh").clicked() {
