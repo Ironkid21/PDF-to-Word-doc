@@ -28,6 +28,12 @@ use url::Url;
 const OLE_COMPOUND_FILE_SIGNATURE: [u8; 8] =
     [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
+/// Long documents get more time: one extra second per 20 KB, up to 30 minutes.
+fn export_timeout(input_docx: &Path) -> Duration {
+    let bytes = fs::metadata(input_docx).map(|value| value.len()).unwrap_or(0);
+    (LIBREOFFICE_EXPORT_TIMEOUT + Duration::from_secs(bytes / 20_480)).min(Duration::from_secs(1800))
+}
+
 #[derive(Debug, Clone)]
 pub struct LegacyDocExporter {
     executable: PathBuf,
@@ -219,7 +225,7 @@ impl LegacyDocExporter {
                 .arg("--outdir")
                 .arg(&output_dir)
                 .arg(&temporary_docx),
-            LIBREOFFICE_EXPORT_TIMEOUT,
+            export_timeout(input_docx),
             "LibreOffice DOC export",
         )
         .with_context(|| {
@@ -248,7 +254,7 @@ impl LegacyDocExporter {
                 .arg("--outdir")
                 .arg(&output_dir)
                 .arg(&temporary_docx),
-            LIBREOFFICE_EXPORT_TIMEOUT,
+            export_timeout(input_docx),
             "LibreOffice DOC export",
         )
         .with_context(|| {
@@ -336,7 +342,12 @@ fn run_command_with_timeout(
             // soffice.com starts soffice.bin; a surviving child keeps the
             // profile locked and blocks the retry and later files.
             if cfg!(windows) {
-                let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).status();
+                // Its messages must not reach the worker's JSON output.
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
             }
             let _ = child.kill();
             let _ = child.wait();
