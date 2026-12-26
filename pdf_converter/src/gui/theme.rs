@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke};
 pub const BG: Color32 = Color32::from_rgb(0, 0, 0);
 pub const SURFACE: Color32 = Color32::from_rgb(11, 11, 11);
 pub const RAISED: Color32 = Color32::from_rgb(20, 20, 20);
-pub const ACCENT: Color32 = Color32::from_rgb(214, 175, 62);
+pub const ACCENT: Color32 = Color32::from_rgb(255, 196, 37);
 pub const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 pub const MUTED: Color32 = Color32::from_rgb(150, 150, 150);
 pub const BORDER: Color32 = Color32::from_rgb(56, 56, 56);
@@ -19,7 +19,10 @@ pub fn install_fonts(ctx: &egui::Context) {
     );
     fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "overpass".into());
     fonts.font_data.insert("bold".into(), egui::FontData::from_static(include_bytes!("../../assets/fonts/Overpass-SemiBold.ttf")).into());
-    fonts.families.insert(egui::FontFamily::Name("bold".into()), vec!["bold".into()]);
+    // Icons are not in Overpass, so fall back to egui's own fonts.
+    let mut bold = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    bold.insert(0, "bold".into());
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
 }
 
@@ -34,6 +37,20 @@ pub fn name_cell(ui: &mut egui::Ui, width: f32, name: &str) {
         ui.set_min_width(width);
         ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
     });
+}
+
+/// A bordered block with a gold title, used to separate page sections.
+pub fn card<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let frame = egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(16));
+    let result = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(caps(title, 14.0, ACCENT).family(egui::FontFamily::Name("bold".into())));
+        ui.separator();
+        contents(ui)
+    }).inner;
+    ui.add_space(6.0);
+    result
 }
 
 /// Screen heading in the semibold face.
@@ -80,5 +97,7 @@ pub fn apply(ctx: &egui::Context) {
     style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
     style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    // Solid scroll bars stay visible, so long lists are obviously scrollable.
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
     ctx.set_style(style);
 }

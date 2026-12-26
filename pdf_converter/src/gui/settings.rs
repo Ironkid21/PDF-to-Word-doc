@@ -31,13 +31,13 @@ pub fn show(
     let mut action = None;
 
     ui.label(super::theme::heading("Settings"));
+    ui.label(egui::RichText::new(concat!("PDF to Word, version ", env!("CARGO_PKG_VERSION"))).color(super::theme::MUTED));
     ui.scope(|ui| {
-            ui.heading("Local resources");
-            ui.label("The portable package loads its bundled PDFium and Tesseract runtimes automatically. You can override either path with a compatible local installation.");
+super::theme::card(ui, "Local resources", |ui| {
+            ui.label("The application loads its bundled PDFium and Tesseract runtimes automatically. You can override either path with a compatible local installation.");
             ui.add_space(12.0);
-
-            ui.separator();
-            ui.heading("PDF rendering engine");
+});
+super::theme::card(ui, "PDF rendering engine", |ui| {
             ui.label("PDFium renders scanned and image-containing PDF pages for OCR. The Windows package includes a compatible runtime.");
             ui.add_enabled_ui(!pdfium_loaded, |ui| {
                 ui.horizontal(|ui| {
@@ -68,11 +68,9 @@ pub fn show(
                     ui.label("Select an existing compatible 64-bit pdfium.dll.");
                 });
             }
-
-            ui.add_space(14.0);
-            ui.separator();
-            ui.heading("OCR engine");
-            ui.label("Tesseract runs locally and works offline. The Windows package includes English; additional models can be downloaded from this page with your permission.");
+});
+super::theme::card(ui, "OCR engine", |ui| {
+            ui.label("Tesseract runs locally and works offline. The installer includes 16 language models; tick the ones you need on the Conversion screen.");
             ui.horizontal(|ui| {
                 ui.label("Tesseract executable");
                 ui.add(egui::TextEdit::singleline(tesseract_path).desired_width(360.0));
@@ -139,16 +137,12 @@ pub fn show(
             } else {
                 ui.label("Detect a Tesseract runtime before downloading language models.");
             }
-
-            ui.add_space(14.0);
-            ui.separator();
-            ui.heading("Word document output");
+});
+super::theme::card(ui, "Word document output", |ui| {
             ui.colored_label(egui::Color32::from_rgb(130, 210, 120), "Editable .docx files are generated internally. Microsoft Word and LibreOffice are not required.");
             ui.label("Native binary .doc (Word 97–2003) export is a separate compatibility feature and will not be offered until its offline writer passes document-integrity and compatibility tests.");
-
-            ui.add_space(14.0);
-            ui.separator();
-            ui.heading("Output location");
+});
+super::theme::card(ui, "Output location", |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(output_directory).desired_width(460.0));
                 if ui.button("Browse…").clicked() {
@@ -158,6 +152,7 @@ pub fn show(
                 }
             });
             ui.label(format!("Current saved output folder: {}", settings.output_directory.display()));
+});
 
             ui.add_space(14.0);
             ui.separator();

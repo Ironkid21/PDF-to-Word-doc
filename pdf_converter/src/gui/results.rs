@@ -26,12 +26,19 @@ pub fn show(ui: &mut egui::Ui, files: &[FileRun], warnings: &[String], output_di
     if !warnings.is_empty() {
         ui.add_space(16.0);
         egui::CollapsingHeader::new(format!("Warnings ({})", warnings.len())).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-                for (index, warning) in warnings.iter().enumerate() {
-                    let warning = warning.replace("Word Conversion", ".doc Source").replace("Bilingual Table", ".doc Table");
-                    ui.label(format!("{}. {warning}", index + 1));
-                }
-            });
+            let text = warnings.iter().enumerate().map(|(index, warning)| {
+                let warning = warning.replace("Word Conversion", ".doc Source").replace("Bilingual Table", ".doc Table");
+                format!("{}. {warning}", index + 1)
+            }).collect::<Vec<_>>();
+            if ui.button("Copy all warnings").clicked() {
+                ui.ctx().copy_text(text.join("\n\n"));
+                *status = "Warnings copied.".into();
+            }
+            egui::ScrollArea::vertical().id_salt("export-warnings").max_height(260.0).auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    for warning in &text { ui.label(warning); ui.add_space(6.0); }
+                });
         });
     }
 }

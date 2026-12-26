@@ -1237,7 +1237,6 @@ impl eframe::App for PdfConverterApp {
                 }
                 ui.label(gui::theme::heading("PDF to Word").size(16.0).color(gui::theme::ACCENT).extra_letter_spacing(4.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(concat!("V", env!("CARGO_PKG_VERSION"))).small().color(gui::theme::MUTED));
                     let item = |ui: &mut egui::Ui, text: &str| {
                         let label = gui::theme::caps(text, 11.0, gui::theme::MUTED);
                         ui.add(egui::Button::new(label).frame(false)).clicked()

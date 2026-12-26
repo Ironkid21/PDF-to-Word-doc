@@ -333,6 +333,11 @@ fn run_command_with_timeout(
     let status = match child.wait_timeout(timeout)? {
         Some(status) => status,
         None => {
+            // soffice.com starts soffice.bin; a surviving child keeps the
+            // profile locked and blocks the retry and later files.
+            if cfg!(windows) {
+                let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).status();
+            }
             let _ = child.kill();
             let _ = child.wait();
             let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
@@ -380,7 +385,7 @@ pub fn convert_docx_to_doc_with_word(input_docx: &Path, output_doc: &Path) -> Re
         "Microsoft Word DOC export",
     )?;
     if !output.status.success() || !saved.is_file() {
-        return Err(anyhow!("Microsoft Word could not save the DOC file. {}", String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(anyhow!("Microsoft Word could not save the DOC file. {}", String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("Check that Office is correctly installed.")));
     }
     validate_legacy_doc_file(&saved)?;
     fs::copy(&saved, output_doc).context("Could not copy the DOC file to the output folder")?;
