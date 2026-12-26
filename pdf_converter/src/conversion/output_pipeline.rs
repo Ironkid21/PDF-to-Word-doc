@@ -1,7 +1,7 @@
 //! Native offline Word DOCX output pipeline.
 //! Both methods write editable OOXML directly without an external office app.
 use crate::{conversion::docx_generator::{generate_and_validate_bilingual_table_docx_with_progress, generate_and_validate_word_conversion_docx_with_progress, DocxGenerationReport}, core::models::ConversionMethod, engine::layout_pipeline::PageLayoutStore};
-use super::legacy_doc_exporter::LegacyDocExporter;
+use super::legacy_doc_exporter::{convert_docx_to_doc_with_word, LegacyDocExporter};
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
@@ -16,23 +16,30 @@ pub fn generate_word_document_with_progress<F>(
 where F: FnMut(usize, usize) {
     validate_output_path(output_docx)?;
     let is_doc = has_extension(output_docx, "doc");
-    // Binary .doc is produced from a temporary .docx by the bundled LibreOffice.
-    let exporter = if is_doc {
-        Some(LegacyDocExporter::discover()?.ok_or_else(|| anyhow!("The Word 97-2003 (.doc) converter (LibreOffice) was not found. Reinstall the application."))?)
-    } else {
-        None
-    };
     let workspace = tempfile::tempdir()?;
     let docx_path = if is_doc { workspace.path().join("document.docx") } else { output_docx.to_path_buf() };
     let docx_report = match method {
         ConversionMethod::BilingualTable => generate_and_validate_bilingual_table_docx_with_progress(store, &docx_path, on_progress)?,
         ConversionMethod::WordConversion => generate_and_validate_word_conversion_docx_with_progress(store, &docx_path, on_progress)?,
     };
-    if let Some(exporter) = exporter {
-        exporter.convert_docx_to_doc(&docx_path, output_docx)?;
+    if is_doc {
+        export_doc(&docx_path, output_docx)?;
     }
     Ok(WordGenerationReport { method, output_path: output_docx.to_path_buf(), docx_report })
 }
+/// The bundled LibreOffice first; Microsoft Word if that is missing or fails.
+fn export_doc(docx: &Path, doc: &Path) -> Result<()> {
+    let first = match LegacyDocExporter::discover()? {
+        Some(exporter) => match exporter.convert_docx_to_doc(docx, doc) {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        },
+        None => anyhow!("LibreOffice was not found."),
+    };
+    convert_docx_to_doc_with_word(docx, doc)
+        .map_err(|second| anyhow!("Could not create the .doc file. {first:#} Word fallback: {second:#}"))
+}
+
 fn has_extension(path: &Path, expected: &str) -> bool {
     path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case(expected))
 }
