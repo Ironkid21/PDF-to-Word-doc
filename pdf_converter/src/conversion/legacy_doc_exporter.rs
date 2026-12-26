@@ -185,8 +185,10 @@ impl LegacyDocExporter {
             .with_context(|| format!("Could not create output directory '{}'", parent.display()))?;
 
         let workspace = tempfile::Builder::new()
-            .prefix("pdf-converter-doc-export-")
-            .tempdir_in(parent)
+            // Kept in the system temp folder: LibreOffice can crash when its
+            // profile sits under a long output, network or cloud-synced path.
+            .prefix("p2w-")
+            .tempdir()
             .context("Could not create a temporary DOC export workspace")?;
 
         let input_dir = workspace.path().join("input");
@@ -205,7 +207,7 @@ impl LegacyDocExporter {
         let profile_url = Url::from_directory_path(&profile_dir)
             .map_err(|_| anyhow!("Could not create a valid LibreOffice profile URL."))?;
 
-        let process = run_command_with_timeout(
+        let mut process = run_command_with_timeout(
             Command::new(&self.executable)
                 .arg("--headless")
                 .arg("--nologo")
@@ -226,6 +228,37 @@ impl LegacyDocExporter {
                 self.executable.display()
             )
         })?;
+
+        // A crash is often limited to the first start, so try once more with a
+        // fresh profile.
+        if !process.status.success() {
+            let second = workspace.path().join("profile2");
+            fs::create_dir_all(&second)?;
+            let profile_url = Url::from_directory_path(&second)
+                .map_err(|_| anyhow!("Could not create a valid LibreOffice profile URL."))?;
+            process = run_command_with_timeout(
+            Command::new(&self.executable)
+                .arg("--headless")
+                .arg("--nologo")
+                .arg("--nodefault")
+                .arg("--norestore")
+                .arg(format!("-env:UserInstallation={profile_url}"))
+                .arg("--convert-to")
+                .arg("doc:MS Word 97")
+                .arg("--outdir")
+                .arg(&output_dir)
+                .arg(&temporary_docx),
+            LIBREOFFICE_EXPORT_TIMEOUT,
+            "LibreOffice DOC export",
+        )
+        .with_context(|| {
+            format!(
+                "Could not run LibreOffice conversion using '{}'",
+                self.executable.display()
+            )
+        })?;
+
+        }
 
         let converted_doc = output_dir.join("document.doc");
         if !process.status.success() {
@@ -320,6 +353,38 @@ fn run_command_with_timeout(
         stdout,
         stderr,
     })
+}
+
+/// Saves the DOCX as .doc with Microsoft Word, used when LibreOffice fails on
+/// a computer that has Word. Paths go through environment variables so file
+/// names are never interpreted as script.
+pub fn convert_docx_to_doc_with_word(input_docx: &Path, output_doc: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        return Err(anyhow!("Microsoft Word export is only available on Windows."));
+    }
+    if output_doc.exists() {
+        return Err(anyhow!("The DOC output already exists and will not be overwritten."));
+    }
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; $word = New-Object -ComObject Word.Application; \
+        try { $word.Visible = $false; $word.DisplayAlerts = 0; \
+        $document = $word.Documents.Open($env:P2W_INPUT, $false, $true); \
+        $document.SaveAs2($env:P2W_OUTPUT, 0); $document.Close($false) } finally { $word.Quit() }";
+    let workspace = tempfile::Builder::new().prefix("p2w-word-").tempdir()?;
+    let saved = workspace.path().join("document.doc");
+    let output = run_command_with_timeout(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+            .env("P2W_INPUT", input_docx)
+            .env("P2W_OUTPUT", &saved),
+        LIBREOFFICE_EXPORT_TIMEOUT,
+        "Microsoft Word DOC export",
+    )?;
+    if !output.status.success() || !saved.is_file() {
+        return Err(anyhow!("Microsoft Word could not save the DOC file. {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    validate_legacy_doc_file(&saved)?;
+    fs::copy(&saved, output_doc).context("Could not copy the DOC file to the output folder")?;
+    Ok(())
 }
 
 /// Validates the signature of a classic OLE Compound File.
