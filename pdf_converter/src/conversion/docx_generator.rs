@@ -201,9 +201,9 @@ where
                 let (page_width, page_height) = (scan.width_points * fit, scan.height_points * fit);
                 write_anchored_jpeg(writer, &relationship_id, next_drawing_id, 0.0, 0.0, page_width, page_height)?;
                 next_drawing_id += 1;
-                for line in &scan.lines {
-                    write_framed_line(writer, line, fit, page_width)?;
-                    report.paragraph_count += 1;
+                for block in text_blocks(&scan.lines) {
+                    write_framed_block(writer, &block, fit, page_width)?;
+                    report.paragraph_count += block.len();
                 }
                 report.warning_count += page.warnings.len();
                 collect_page_warnings(&mut report, &page);
@@ -1052,9 +1052,37 @@ fn page_size_twips(page: &PageLayoutModel) -> (u32, u32, &'static str) {
     (width, height, orientation)
 }
 
-/// One editable line, placed at its position on the scanned page.
-fn write_framed_line<W: Write>(writer: &mut W, line: &crate::engine::scan_layer::ScanLine, fit: f64, page_width: f64) -> Result<()> {
-    let twips = |points: f64| (points * 20.0).round() as i64;
+type ScanLine = crate::engine::scan_layer::ScanLine;
+
+/// Joins lines that sit under each other into one text box. Hundreds of
+/// separate boxes on a page can stall LibreOffice, and blocks edit better.
+fn text_blocks(lines: &[ScanLine]) -> Vec<Vec<&ScanLine>> {
+    let mut sorted = lines.iter().collect::<Vec<_>>();
+    sorted.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    let mut blocks: Vec<Vec<&ScanLine>> = Vec::new();
+    for line in sorted {
+        let home = blocks.iter_mut().rev().find(|block| {
+            block.last().is_some_and(|last| {
+                let step = line.y - last.y;
+                let ratio = line.height / last.height.max(0.1);
+                // Same column: overlaps the line above and starts close to it.
+                line.x < last.x + last.width
+                    && line.x + line.width > last.x
+                    && (line.x - last.x).abs() <= last.height * 4.0
+                    && step > last.height * 0.6
+                    && step <= last.height * 3.0
+                    && (0.55..=1.8).contains(&ratio)
+            })
+        });
+        match home {
+            Some(block) => block.push(line),
+            None => blocks.push(vec![line]),
+        }
+    }
+    blocks
+}
+
+fn line_size(line: &ScanLine, fit: f64) -> f64 {
     // Average advance widths, in ems, for the default Word font.
     let ems: f64 = line.text.chars().map(|c| match c {
         ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | 'I' | '|' | '!' | '\'' => 0.27,
@@ -1062,21 +1090,37 @@ fn write_framed_line<W: Write>(writer: &mut W, line: &crate::engine::scan_layer:
         c if c.is_ascii() => 0.5,
         _ => 0.7,
     }).sum::<f64>().max(0.27);
-    let (x, y) = (line.x * fit, line.y * fit);
-    let (width, height) = (line.width * fit, line.height * fit);
-    // Fit the box height, and shrink when the text would be wider than it was.
-    let size = (height * 0.95).min(width / ems).clamp(3.0, 96.0);
-    let half_points = (size * 2.0).round() as i64;
-    let text: String = line.text.chars()
-        .filter(|c| !c.is_control())
-        .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
-        .collect();
-    let [red, green, blue] = line.color;
-    write!(
-        writer,
-        r#"<w:p><w:pPr><w:framePr w:w="{}" w:h="{}" w:hRule="exact" w:wrap="none" w:hAnchor="page" w:vAnchor="page" w:x="{}" w:y="{}"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#,
-        twips((width * 1.3 + 8.0).min((page_width - x).max(width))), twips((size * 1.35).max(height)), twips(x), twips((y - size * 0.15).max(0.0)),
-    )?;
+    (line.height * fit * 0.95).min(line.width * fit / ems).clamp(3.0, 96.0)
+}
+
+/// Writes one positioned text box; paragraphs with identical frame settings
+/// are merged into the same box by Word and LibreOffice.
+fn write_framed_block<W: Write>(writer: &mut W, block: &[&ScanLine], fit: f64, page_width: f64) -> Result<()> {
+    let twips = |points: f64| (points * 20.0).round() as i64;
+    let Some(first) = block.first() else { return Ok(()) };
+    let left = block.iter().map(|line| line.x).fold(first.x, f64::min);
+    let x = left * fit;
+    let y = (first.y * fit - line_size(first, fit) * 0.15).max(0.0);
+    let widest = block.iter().map(|line| (line.x - left + line.width) * fit).fold(0.0, f64::max);
+    let width = (widest * 1.3 + 8.0).min((page_width - x).max(widest));
+    let pitches = block.iter().enumerate().map(|(index, line)| match block.get(index + 1) {
+        Some(next) => (next.y - line.y) * fit,
+        None => (line_size(line, fit) * 1.3).max(line.height * fit),
+    }).collect::<Vec<_>>();
+    let height: f64 = pitches.iter().sum();
+    for (line, pitch) in block.iter().zip(pitches) {
+        let half_points = (line_size(line, fit) * 2.0).round() as i64;
+        let text: String = line.text.chars()
+            .filter(|c| !c.is_control())
+            .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
+            .collect();
+        let [red, green, blue] = line.color;
+        write!(
+            writer,
+            r#"<w:p><w:pPr><w:framePr w:w="{}" w:h="{}" w:hRule="atLeast" w:wrap="none" w:hAnchor="page" w:vAnchor="page" w:x="{}" w:y="{}"/><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/><w:ind w:left="{}"/></w:pPr><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#,
+            twips(width), twips(height), twips(x), twips(y), twips(pitch), twips((line.x - left) * fit),
+        )?;
+    }
     Ok(())
 }
 
@@ -1531,6 +1575,16 @@ mod tests {
             .map(|segment| segment.iter().map(|span| span.text.as_str()).collect::<String>())
             .collect::<Vec<_>>();
         assert_eq!(text, vec!["Heading", "42"]);
+    }
+
+    #[test]
+    fn stacked_lines_share_one_text_box_and_columns_stay_apart() {
+        let line = |x: f64, y: f64| crate::engine::scan_layer::ScanLine {
+            text: "word".into(), x, y, width: 100.0, height: 10.0, color: [0, 0, 0],
+        };
+        let lines = [line(10.0, 10.0), line(300.0, 10.0), line(18.0, 24.0), line(300.0, 24.0)];
+        let blocks = text_blocks(&lines);
+        assert_eq!(blocks.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
     }
 
     #[test]

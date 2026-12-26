@@ -37,8 +37,44 @@ pub fn show(
             );
             ui.separator();
 
+            if let Some(job_id) = selected_job_id {
+                super::theme::card(ui, "Record details", |ui| {
+                    let mut report = format!("PDF to Word job history\nJob ID: {job_id}\n");
+                    if let Some(entry) = entries.iter().find(|entry| entry.job_id == job_id) {
+                        report += &format!("Status: {}\nCreated: {}\nInputs: {}  Outputs: {}  Failures: {}  Warnings: {}\n",
+                            entry.status, entry.created_at, entry.input_count, entry.outputs_created, entry.failed_operations, entry.warning_count);
+                    }
+                    for event in events {
+                        let file = event.file_index.map(|index| format!(" file #{index}")).unwrap_or_default();
+                        report += &format!("\n[{}] {}{file} {}\n{}\n", event.created_at, event.event_type,
+                            event.method.as_deref().unwrap_or(""), event.message);
+                    }
+                    let saved = egui::Id::new("history-save-result");
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy details").clicked() {
+                            ui.ctx().copy_text(report.clone());
+                        }
+                        if ui.button("Download as .txt").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("Text file", &["txt"])
+                                .set_file_name(format!("history-{job_id}.txt")).save_file() {
+                                let message = match std::fs::write(&path, report.replace('\n', "\r\n")) {
+                                    Ok(()) => format!("Saved to {}", path.display()),
+                                    Err(error) => format!("Could not save: {error}"),
+                                };
+                                ui.data_mut(|data| data.insert_temp(saved, message));
+                            }
+                        }
+                        ui.label(ui.data(|data| data.get_temp::<String>(saved)).unwrap_or_default());
+                    });
+                    egui::ScrollArea::vertical().id_salt("history-details").max_height(280.0).auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .show(ui, |ui| { ui.add(egui::Label::new(report.as_str()).wrap()); });
+                });
+            }
+
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .id_salt("history-list")
+                .max_height(420.0)
                 .show(ui, |ui| {
                     if entries.is_empty() {
                         ui.label("No saved jobs yet.");
@@ -103,36 +139,6 @@ pub fn show(
                     }
                 });
 
-            if let Some(job_id) = selected_job_id {
-                ui.separator();
-                ui.heading("Selected job events");
-                ui.label(egui::RichText::new(job_id).small().monospace());
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        if events.is_empty() {
-                            ui.label("No event details are available for this job.");
-                        }
-                        for event in events {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&event.event_type).strong());
-                                if let Some(method) = &event.method {
-                                    ui.label(method);
-                                }
-                                if let Some(index) = event.file_index {
-                                    ui.label(format!("File #{index}"));
-                                }
-                                ui.label(
-                                    egui::RichText::new(&event.created_at)
-                                        .small()
-                                        .color(egui::Color32::GRAY),
-                                );
-                            });
-                            ui.label(&event.message);
-                            ui.add_space(4.0);
-                        }
-                    });
-            }
         });
 
     action
