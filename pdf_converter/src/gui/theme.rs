@@ -99,5 +99,8 @@ pub fn apply(ctx: &egui::Context) {
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     // Solid scroll bars stay visible, so long lists are obviously scrollable.
     style.spacing.scroll = egui::style::ScrollStyle::solid();
+    // Draw the handle in the light text colour so it stands out on black.
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.bar_width = 12.0;
     ctx.set_style(style);
 }

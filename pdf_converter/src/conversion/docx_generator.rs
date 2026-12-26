@@ -199,15 +199,20 @@ where
                 // Word limits a page side to 22 inches; scale larger scans to fit.
                 let fit = (1584.0 / scan.width_points.max(scan.height_points)).min(1.0);
                 let (page_width, page_height) = (scan.width_points * fit, scan.height_points * fit);
-                write_anchored_jpeg(writer, &relationship_id, next_drawing_id, 0.0, 0.0, page_width, page_height)?;
+                let mut picture = Vec::new();
+                write_anchored_jpeg(&mut picture, &relationship_id, next_drawing_id, 0.0, 0.0, page_width, page_height)?;
                 next_drawing_id += 1;
-                for block in text_blocks(&scan.lines) {
-                    write_framed_block(writer, &block, fit, page_width)?;
-                    report.paragraph_count += block.len();
+                let section = scan_section(page_width, page_height);
+                let last_page = page_index + 1 == page_numbers.len();
+                report.paragraph_count += write_scan_page(
+                    writer, &String::from_utf8(picture)?, &scan.lines, fit, page_height,
+                    if last_page { "" } else { &section },
+                )?;
+                if last_page {
+                    writer.write_all(section.as_bytes())?;
                 }
                 report.warning_count += page.warnings.len();
                 collect_page_warnings(&mut report, &page);
-                write_scan_section(writer, page_width, page_height, page_index + 1 == page_numbers.len())?;
                 on_progress(page_index + 1, page_numbers.len());
                 continue;
             }
@@ -1054,32 +1059,21 @@ fn page_size_twips(page: &PageLayoutModel) -> (u32, u32, &'static str) {
 
 type ScanLine = crate::engine::scan_layer::ScanLine;
 
-/// Joins lines that sit under each other into one text box. Hundreds of
-/// separate boxes on a page can stall LibreOffice, and blocks edit better.
-fn text_blocks(lines: &[ScanLine]) -> Vec<Vec<&ScanLine>> {
+/// Groups recognised lines that sit side by side into one row, top to bottom.
+fn rows(lines: &[ScanLine]) -> Vec<Vec<&ScanLine>> {
     let mut sorted = lines.iter().collect::<Vec<_>>();
     sorted.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-    let mut blocks: Vec<Vec<&ScanLine>> = Vec::new();
+    let mut rows: Vec<Vec<&ScanLine>> = Vec::new();
     for line in sorted {
-        let home = blocks.iter_mut().rev().find(|block| {
-            block.last().is_some_and(|last| {
-                let step = line.y - last.y;
-                let ratio = line.height / last.height.max(0.1);
-                // Same column: overlaps the line above and starts close to it.
-                line.x < last.x + last.width
-                    && line.x + line.width > last.x
-                    && (line.x - last.x).abs() <= last.height * 4.0
-                    && step > last.height * 0.6
-                    && step <= last.height * 3.0
-                    && (0.55..=1.8).contains(&ratio)
-            })
-        });
-        match home {
-            Some(block) => block.push(line),
-            None => blocks.push(vec![line]),
+        match rows.last_mut() {
+            Some(row) if line.y - row[0].y < row[0].height.min(line.height) * 0.75 => row.push(line),
+            _ => rows.push(vec![line]),
         }
     }
-    blocks
+    for row in &mut rows {
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    }
+    rows
 }
 
 fn line_size(line: &ScanLine, fit: f64) -> f64 {
@@ -1087,56 +1081,93 @@ fn line_size(line: &ScanLine, fit: f64) -> f64 {
     let ems: f64 = line.text.chars().map(|c| match c {
         ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | 'I' | '|' | '!' | '\'' => 0.27,
         'A'..='Z' | 'm' | 'w' => 0.66,
-        c if c.is_ascii() => 0.5,
-        _ => 0.7,
+        c if c.is_ascii() => 0.52,
+        _ => 0.8,
     }).sum::<f64>().max(0.27);
     (line.height * fit * 0.95).min(line.width * fit / ems).clamp(3.0, 96.0)
 }
 
-/// Writes one positioned text box; paragraphs with identical frame settings
-/// are merged into the same box by Word and LibreOffice.
-fn write_framed_block<W: Write>(writer: &mut W, block: &[&ScanLine], fit: f64, page_width: f64) -> Result<()> {
-    let twips = |points: f64| (points * 20.0).round() as i64;
-    let Some(first) = block.first() else { return Ok(()) };
-    let left = block.iter().map(|line| line.x).fold(first.x, f64::min);
-    let x = left * fit;
-    let y = (first.y * fit - line_size(first, fit) * 0.15).max(0.0);
-    let widest = block.iter().map(|line| (line.x - left + line.width) * fit).fold(0.0, f64::max);
-    let width = (widest * 1.3 + 8.0).min((page_width - x).max(widest));
-    let pitches = block.iter().enumerate().map(|(index, line)| match block.get(index + 1) {
-        Some(next) => (next.y - line.y) * fit,
-        None => (line_size(line, fit) * 1.3).max(line.height * fit),
-    }).collect::<Vec<_>>();
-    let height: f64 = pitches.iter().sum();
-    for (line, pitch) in block.iter().zip(pitches) {
-        let half_points = (line_size(line, fit) * 2.0).round() as i64;
-        let text: String = line.text.chars()
-            .filter(|c| !c.is_control())
-            .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
-            .collect();
-        let [red, green, blue] = line.color;
+/// Writes a scanned page as ordinary paragraphs: exact line heights give the
+/// vertical position and tab stops the horizontal one. Floating text boxes are
+/// avoided because export time grows steeply with their number.
+/// `section` is attached to the last paragraph to end the page.
+fn write_scan_page<W: Write>(
+    writer: &mut W,
+    picture: &str,
+    lines: &[ScanLine],
+    fit: f64,
+    page_height: f64,
+    section: &str,
+) -> Result<usize> {
+    let picture_run = picture.strip_prefix("<w:p>").and_then(|value| value.strip_suffix("</w:p>")).unwrap_or(picture);
+    let rows = rows(lines);
+    let limit = ((page_height - 4.0).max(2.0) * 20.0) as i64;
+    let tops = rows.iter()
+        .map(|row| ((row[0].y * fit * 20.0).round() as i64).clamp(20, limit))
+        .collect::<Vec<_>>();
+    let exact = |height: i64| format!(r#"<w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/>"#, height.max(20));
+    let first = tops.first().copied().unwrap_or(20);
+    let own_section = if rows.is_empty() { section } else { "" };
+    write!(writer, "<w:p><w:pPr>{}{own_section}</w:pPr>{picture_run}</w:p>", exact(first))?;
+    for (index, row) in rows.iter().enumerate() {
+        let natural = (row.iter().map(|line| line.height).fold(0.0, f64::max) * fit * 25.0).round() as i64;
+        let pitch = match tops.get(index + 1) {
+            Some(next) => next - tops[index],
+            None => natural.min(limit - tops[index]),
+        }.max(20);
+        // The line itself stays text-sized; any larger gap goes after it,
+        // otherwise the text would sink to the bottom of the gap.
+        let height = pitch.min(natural).max(20);
+        // A tab cannot move backwards, so text that overlaps its neighbour is
+        // joined to it instead of being placed on a tab of its own.
+        let mut segments: Vec<(f64, f64, String, &ScanLine)> = Vec::new();
+        for line in row {
+            match segments.last_mut() {
+                Some(last) if line.x < last.1 => {
+                    last.2.push(' ');
+                    last.2.push_str(&line.text);
+                    last.1 = last.1.max(line.x + line.width);
+                }
+                _ => segments.push((line.x, line.x + line.width, line.text.clone(), line)),
+            }
+        }
+        let tabs = segments.iter()
+            .map(|segment| format!(r#"<w:tab w:val="left" w:pos="{}"/>"#, (segment.0 * fit * 20.0).round() as i64))
+            .collect::<String>();
+        let ending = if index + 1 == rows.len() { section } else { "" };
+        // The wide negative indent stops a line wrapping and pushing the rest down.
         write!(
             writer,
-            r#"<w:p><w:pPr><w:framePr w:w="{}" w:h="{}" w:hRule="atLeast" w:wrap="none" w:hAnchor="page" w:vAnchor="page" w:x="{}" w:y="{}"/><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/><w:ind w:left="{}"/></w:pPr><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#,
-            twips(width), twips(height), twips(x), twips(y), twips(pitch), twips((line.x - left) * fit),
+            r#"<w:p><w:pPr><w:tabs>{tabs}</w:tabs><w:spacing w:before="0" w:after="{}" w:line="{height}" w:lineRule="exact"/><w:ind w:right="-14400"/>{ending}</w:pPr>"#,
+            pitch - height,
         )?;
+        for (_, _, joined, line) in segments {
+            // Keep glyphs inside the fixed line so they are not clipped, and a
+            // little narrower than the original so the next tab is not passed.
+            let size = (line_size(line, fit) * 0.95).min(height as f64 / 20.0 / 1.1).max(1.0);
+            let half_points = (size * 2.0).floor().max(2.0) as i64;
+            let text: String = joined.chars()
+                .filter(|c| !c.is_control())
+                .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
+                .collect();
+            let [red, green, blue] = line.color;
+            write!(
+                writer,
+                r#"<w:r><w:tab/></w:r><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#,
+            )?;
+        }
+        writer.write_all(b"</w:p>")?;
     }
-    Ok(())
+    Ok(rows.len())
 }
 
-fn write_scan_section<W: Write>(writer: &mut W, width_points: f64, height_points: f64, last: bool) -> Result<()> {
+fn scan_section(width_points: f64, height_points: f64) -> String {
     let width = (width_points * 20.0).round() as i64;
     let height = (height_points * 20.0).round() as i64;
     let orientation = if width > height { "landscape" } else { "portrait" };
-    let section = format!(
+    format!(
         r#"<w:sectPr><w:pgSz w:w="{width}" w:h="{height}" w:orient="{orientation}"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>"#
-    );
-    if last {
-        writer.write_all(section.as_bytes())?;
-    } else {
-        write!(writer, "<w:p><w:pPr>{section}</w:pPr></w:p>")?;
-    }
-    Ok(())
+    )
 }
 
 fn write_page_section_properties<W: Write>(
@@ -1578,13 +1609,17 @@ mod tests {
     }
 
     #[test]
-    fn stacked_lines_share_one_text_box_and_columns_stay_apart() {
+    fn scanned_lines_become_rows_without_floating_boxes() {
         let line = |x: f64, y: f64| crate::engine::scan_layer::ScanLine {
             text: "word".into(), x, y, width: 100.0, height: 10.0, color: [0, 0, 0],
         };
-        let lines = [line(10.0, 10.0), line(300.0, 10.0), line(18.0, 24.0), line(300.0, 24.0)];
-        let blocks = text_blocks(&lines);
-        assert_eq!(blocks.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
+        let lines = [line(300.0, 11.0), line(10.0, 10.0), line(10.0, 40.0)];
+        assert_eq!(rows(&lines).iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
+        let mut xml = Vec::new();
+        write_scan_page(&mut xml, "<w:p><w:r/></w:p>", &lines, 1.0, 800.0, "").unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(!xml.contains("framePr"));
+        assert!(xml.contains(r#"w:pos="6000""#));
     }
 
     #[test]

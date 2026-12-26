@@ -139,8 +139,7 @@ super::theme::card(ui, "OCR engine", |ui| {
             }
 });
 super::theme::card(ui, "Word document output", |ui| {
-            ui.colored_label(egui::Color32::from_rgb(130, 210, 120), "Editable .docx files are generated internally. Microsoft Word and LibreOffice are not required.");
-            ui.label("Native binary .doc (Word 97–2003) export is a separate compatibility feature and will not be offered until its offline writer passes document-integrity and compatibility tests.");
+            ui.colored_label(egui::Color32::from_rgb(130, 210, 120), "Output is Word 97-2003 (.doc), written by the LibreOffice included with the application.");
 });
 super::theme::card(ui, "Output location", |ui| {
             ui.horizontal(|ui| {

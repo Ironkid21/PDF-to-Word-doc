@@ -3,6 +3,8 @@
 AppName=PDF to Word
 AppVersion=0.1.0
 AppPublisher=Muthukumar
+SetupIconFile=..\pdf_converter\assets\icon\app.ico
+UninstallDisplayIcon={app}\PdfConverter.exe
 DefaultDirName={autopf}\PDF to Word
 DefaultGroupName=PDF to Word
 OutputBaseFilename=PDF-to-Word-Setup
