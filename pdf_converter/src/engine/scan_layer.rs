@@ -2,7 +2,7 @@
 //! the background, recognised text is erased from it and written back as
 //! editable text at the same position. Unrecognised content stays visible.
 
-use crate::engine::ocr::OcrWordBox;
+use crate::engine::ocr::{OcrWordBox, WordStyle};
 use anyhow::{Context, Result};
 use image::{codecs::jpeg::JpegEncoder, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ pub struct ScanLine {
     pub width: f64,
     pub height: f64,
     pub color: [u8; 3],
+    /// Styled pieces of the line; empty for recognised (OCR) text.
+    #[serde(default)]
+    pub runs: Vec<(String, WordStyle)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,7 +46,8 @@ struct PixelBox {
 fn segments(words: &[OcrWordBox]) -> Vec<Vec<&OcrWordBox>> {
     let mut lines: BTreeMap<(u32, u32, u32), Vec<&OcrWordBox>> = BTreeMap::new();
     for word in words.iter().filter(|word| {
-        word.confidence >= MINIMUM_CONFIDENCE && word.text.chars().any(char::is_alphanumeric)
+        word.confidence >= MINIMUM_CONFIDENCE
+            && (word.confidence >= 100.0 || word.text.chars().any(char::is_alphanumeric))
     }) {
         lines.entry((word.block_number, word.paragraph_number, word.line_number)).or_default().push(word);
     }
@@ -60,6 +64,27 @@ fn segments(words: &[OcrWordBox]) -> Vec<Vec<&OcrWordBox>> {
         result.push(current);
     }
     result
+}
+
+/// Joins neighbouring words that share a style.
+fn styled_runs(words: &[&OcrWordBox]) -> Vec<(String, WordStyle)> {
+    let mut runs: Vec<(String, WordStyle)> = Vec::new();
+    for word in words {
+        let Some(style) = word.style else { return Vec::new() };
+        match runs.last_mut() {
+            Some((text, last)) if *last == style => {
+                text.push(' ');
+                text.push_str(&word.text);
+            }
+            _ => {
+                if let Some((text, _)) = runs.last_mut() {
+                    text.push(' ');
+                }
+                runs.push((word.text.clone(), style));
+            }
+        }
+    }
+    runs
 }
 
 fn distance(a: &Rgb<u8>, b: &Rgb<u8>) -> u32 {
@@ -132,6 +157,7 @@ pub fn build(image_path: &Path, words: &[OcrWordBox], page_width_points: f64) ->
             width: f64::from(right.saturating_sub(left)) * scale,
             height: f64::from(bottom.saturating_sub(top)) * scale,
             color: ink.0,
+            runs: styled_runs(&segment),
         });
     }
     let mut jpeg = Vec::new();
@@ -144,7 +170,7 @@ mod tests {
     use super::*;
 
     fn word(left: i32, text: &str, confidence: f32) -> OcrWordBox {
-        OcrWordBox { page_number: 1, block_number: 1, paragraph_number: 1, line_number: 1, word_number: 1,
+        OcrWordBox { style: None, page_number: 1, block_number: 1, paragraph_number: 1, line_number: 1, word_number: 1,
                      left, top: 10, width: 40, height: 20, confidence, text: text.into() }
     }
 

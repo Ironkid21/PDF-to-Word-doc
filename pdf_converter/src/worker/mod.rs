@@ -717,6 +717,17 @@ fn run_worker(
             }
         }
 
+        // Text pages get positions from PDFium, which reads far more PDFs than
+        // the built-in extractor.
+        if let Some(renderer) = renderer.as_ref() {
+            if let Err(error) = store.apply_text_layer(renderer, &item.path, None) {
+                let _ = sender.send(WorkerEvent::Warning {
+                    input_name: item.display_name.clone(),
+                    message: format!("Page layout could not be preserved for text pages: {error:#}"),
+                });
+            }
+        }
+
         for method in &pending_methods {
             if cancel_requested.load(Ordering::Acquire) {
                 break;

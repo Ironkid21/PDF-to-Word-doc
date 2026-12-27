@@ -494,7 +494,19 @@ impl PdfConverterApp {
                 warnings.join(" | ")
             )
         };
-        self.job_id = Some(uuid::Uuid::new_v4().to_string());
+        let output = std::path::PathBuf::from(self.settings_output_directory.trim());
+        let counter = crate::storage::settings::settings_file_path()
+            .map(|path| path.with_file_name("job_counter.txt"));
+        let number = match counter.and_then(|path| Ok(crate::core::job_number::next(&path, &output)?)) {
+            Ok(number) => number,
+            Err(error) => {
+                self.status = format!("Could not create the next job number: {error:#}");
+                return;
+            }
+        };
+        let computer = (self.mode == Some(AppMode::Lan))
+            .then(|| std::env::var("COMPUTERNAME").unwrap_or_default());
+        self.job_id = Some(crate::core::job_number::identifier(number, computer.as_deref()));
         self.lan_reconnect_job_id = self.job_id.clone().unwrap_or_default();
         self.file_runs = self.items.iter().map(|item| gui::processing::FileRun::new(item.display_name.clone())).collect();
         self.output_paths.clear();

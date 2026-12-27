@@ -38,9 +38,11 @@ pub fn show(ui: &mut egui::Ui, methods: &mut Vec<ConversionMethod>, languages: &
     let mut chosen: Vec<String> = languages.split(',').map(|code| code.trim().to_string()).filter(|code| !code.is_empty()).collect();
     ui.horizontal_wrapped(|ui| {
         for (code, name) in LANGUAGES {
-            let mut ticked = chosen.iter().any(|value| value == code);
-            if ui.checkbox(&mut ticked, name).changed() {
-                if ticked { chosen.push(code.to_string()); } else { chosen.retain(|value| value != code); }
+            let selected = chosen.iter().any(|value| value == code);
+            let (fill, colour) = if selected { (theme::ACCENT, theme::BG) } else { (theme::RAISED, theme::TEXT) };
+            let button = egui::Button::new(egui::RichText::new(name).color(colour)).fill(fill);
+            if ui.add(button).clicked() {
+                if !selected { chosen.push(code.to_string()); } else { chosen.retain(|value| value != code); }
                 *languages = chosen.join(", ");
             }
         }
