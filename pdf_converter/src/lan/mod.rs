@@ -834,6 +834,31 @@ pub fn recover_pending_host_jobs(settings: &crate::storage::settings::AppSetting
     Ok(recovered)
 }
 
+/// Keeps the converted file's own name, which carries the original PDF name.
+/// Names that would collide on Windows get a number.
+fn result_file_name(source: &Path, used: &mut std::collections::HashSet<String>) -> String {
+    let clean = |text: &str| text.chars()
+        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect::<String>();
+    let extension = clean(source.extension().and_then(|value| value.to_str()).unwrap_or("doc"));
+    let full = clean(source.file_stem().and_then(|value| value.to_str()).unwrap_or("converted"));
+    // The manifest limits a name to 255 bytes.
+    let mut stem = String::new();
+    for character in full.chars() {
+        if stem.len() + character.len_utf8() > 200 {
+            break;
+        }
+        stem.push(character);
+    }
+    let mut name = format!("{stem}.{extension}");
+    let mut number = 2;
+    while !used.insert(name.to_lowercase()) {
+        name = format!("{stem} ({number}).{extension}");
+        number += 1;
+    }
+    name
+}
+
 /// Stores converted files under the user's local application-data directory.
 /// The caller should invoke this only after the worker has closed each output.
 pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultManifest> {
@@ -845,14 +870,12 @@ pub fn persist_results(job_id: &str, outputs: &[PathBuf]) -> Result<LanResultMan
     std::fs::create_dir_all(&root).context("Could not create durable LAN result folder")?;
     let mut files = Vec::with_capacity(outputs.len());
     let mut total_bytes = 0u64;
-    for (index, source) in outputs.iter().enumerate() {
+    let mut used_names = std::collections::HashSet::new();
+    for source in outputs {
         if !source.is_file() {
             return Err(anyhow!("LAN output is missing: {}", source.display()));
         }
-        let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("bin");
-        let safe_extension = extension.chars().take(8)
-            .filter(|character| character.is_ascii_alphanumeric()).collect::<String>();
-        let file_name = format!("result-{:02}.{}", index + 1, if safe_extension.is_empty() { "bin" } else { safe_extension.as_str() });
+        let file_name = result_file_name(source, &mut used_names);
         let destination = root.join(&file_name);
         std::fs::copy(source, &destination)
             .with_context(|| format!("Could not retain LAN result '{}'", source.display()))?;
@@ -1191,6 +1214,15 @@ fn lan_data_directory() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lan_results_keep_original_names_without_colliding() {
+        let mut used = std::collections::HashSet::new();
+        let first = result_file_name(Path::new("a/Manual_Color_Source.doc"), &mut used);
+        let second = result_file_name(Path::new("b/manual_Color_Source.doc"), &mut used);
+        assert_eq!(first, "Manual_Color_Source.doc");
+        assert_eq!(second, "manual_Color_Source (2).doc");
+    }
+
     use super::*;
 
     #[test]

@@ -168,7 +168,7 @@ impl WorkerHandle {
                 let mut timeout_triggered = false;
 
                 loop {
-                    let mut child = match Command::new(&executable).arg("--worker")
+                    let mut child = match crate::infrastructure::process::quiet_command(&executable).arg("--worker")
                         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
                         Ok(child) => child,
                         Err(error) => {

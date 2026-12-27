@@ -110,7 +110,7 @@ jobs:
           Copy-Item 'pdf_converter/target/release/PdfConverter.exe' $packageDir
           Copy-Item 'pdf_converter/README.md' $packageDir
           Copy-Item 'pdf_converter/LICENSE' $packageDir
-          & (Join-Path $packageDir 'PdfConverter.exe') --validate-runtime
+          & (Join-Path $packageDir 'PdfConverter.exe') --validate-runtime | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "Bundled PDFium/Tesseract runtime validation failed with exit code $LASTEXITCODE." }
           @'
           PDF to Word - Windows x64 build
@@ -146,7 +146,18 @@ jobs:
           $request = @{ job_id = 'smoke'; mode = 'Standalone'; methods = @('BilingualTable','WordConversion')
             items = @(@{ path = "$PWD\pdf_converter\tests\fixtures\smoke.pdf"; display_name = 'smoke.pdf'; sha256 = $null; source_kind = 'PDF'; archive_path = $null })
             settings = @{ output_directory = $out; ocr_languages = @('eng','tam') } } | ConvertTo-Json -Depth 6 -Compress
-          $request | & "$target\PdfConverter.exe" --worker | Out-Host
+          # Run the worker the way the desktop app does: its input stays open
+          # for the whole job so that Cancel can be sent.
+          $start = [System.Diagnostics.ProcessStartInfo]::new("$target\PdfConverter.exe", '--worker')
+          $start.UseShellExecute = $false
+          $start.RedirectStandardInput = $true
+          $start.RedirectStandardOutput = $true
+          $worker = [System.Diagnostics.Process]::Start($start)
+          $events = $worker.StandardOutput.ReadToEndAsync()
+          $worker.StandardInput.WriteLine($request)
+          $worker.StandardInput.Flush()
+          if (-not $worker.WaitForExit(240000)) { $worker.Kill($true); throw 'The worker did not finish: .doc export stalled.' }
+          Write-Host $events.Result
           $docs = @(Get-ChildItem $out -Recurse -Filter *.doc)
           if ($docs.Count -ne 2) { throw "Expected 2 .doc files, found $($docs.Count)." }
 

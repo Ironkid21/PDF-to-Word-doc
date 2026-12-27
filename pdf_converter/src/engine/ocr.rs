@@ -156,7 +156,7 @@ impl TesseractEngine {
     }
 
     fn probe_executable(executable: PathBuf) -> Result<Option<Self>> {
-        let version_output = match Command::new(&executable).arg("--version").output() {
+        let version_output = match crate::infrastructure::process::quiet_command(&executable).arg("--version").output() {
             Ok(output) if output.status.success() => output,
             Ok(_) => return Ok(None),
             Err(_) => return Ok(None),
@@ -190,7 +190,7 @@ impl TesseractEngine {
         let mut tessdata_directory = None;
         let mut available_languages = BTreeSet::new();
         for directory in candidates {
-            let output = Command::new(&executable)
+            let output = crate::infrastructure::process::quiet_command(&executable)
                 .arg("--list-langs")
                 .arg("--tessdata-dir")
                 .arg(&directory)
@@ -215,7 +215,7 @@ impl TesseractEngine {
         // executable with no models remains discoverable so Settings can
         // offer the opt-in per-user model download.
         if available_languages.is_empty() {
-            if let Ok(output) = Command::new(&executable).arg("--list-langs").output() {
+            if let Ok(output) = crate::infrastructure::process::quiet_command(&executable).arg("--list-langs").output() {
                 if output.status.success() {
                     let mut language_text = String::from_utf8_lossy(&output.stdout).to_string();
                     language_text.push('\n');
@@ -328,7 +328,7 @@ impl TesseractEngine {
             let url = format!(
                 "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{TESSDATA_FAST_REVISION}/{language}.traineddata"
             );
-            let output = Command::new("curl.exe")
+            let output = crate::infrastructure::process::quiet_command("curl.exe")
                 .args(["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "300", "--max-filesize", "100000000", "--retry", "2", "--retry-delay", "1", "--output"])
                 .arg(&temporary)
                 .arg(&url)
@@ -411,7 +411,7 @@ impl TesseractEngine {
         let stdout_capture = stdout_file.try_clone()?;
         let stderr_capture = stderr_file.try_clone()?;
 
-        let mut command = Command::new(&self.executable);
+        let mut command = crate::infrastructure::process::quiet_command(&self.executable);
         command.arg(image_path).arg("-");
         if let Some(directory) = self.tessdata_directory.as_ref() {
             command.arg("--tessdata-dir").arg(directory);
