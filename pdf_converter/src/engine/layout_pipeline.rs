@@ -191,6 +191,54 @@ impl PageLayoutStore {
         )
     }
 
+    /// Gives pages that contain their own text the same picture-backed layout
+    /// as scanned pages, using PDFium's character positions.
+    pub fn apply_text_layer(
+        &self,
+        renderer: &PdfiumRenderer,
+        pdf_path: &Path,
+        pdf_password: Option<&str>,
+    ) -> Result<()> {
+        use crate::engine::pdf_reader::PageContentKind;
+        let kinds = self.inspection.pages.iter()
+            .filter(|page| matches!(page.content_kind, PageContentKind::DigitalText | PageContentKind::MixedContent))
+            .map(|page| (page.page_number, page.content_kind.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
+        if kinds.is_empty() {
+            return Ok(());
+        }
+        // These pages need no OCR, so a lower resolution keeps files small.
+        let options = PdfRenderOptions { target_dpi: 150, ..PdfRenderOptions::default() };
+        let mut words = crate::engine::text_layer::read_words(renderer, pdf_path, pdf_password, options)?;
+        words.retain(|number, list| kinds.contains_key(number) && !list.is_empty());
+        let selected = words.keys().copied().collect::<std::collections::HashSet<_>>();
+        renderer.render_pdf_pages_resilient(pdf_path, pdf_password, Some(&selected), options, |event| {
+            let crate::engine::pdf_renderer::PdfPageRenderEvent::Rendered(page) = event else {
+                return Ok(());
+            };
+            let Some(list) = words.get(&page.page_number) else { return Ok(()) };
+            let mut model = self.load_page(page.page_number)?;
+            // Text inside pictures is only known to OCR: keep the OCR layout
+            // when it read far more than the text layer holds.
+            let recognised = model.scan.as_ref()
+                .map_or(0, |scan| scan.lines.iter().map(|line| line.text.split_whitespace().count()).sum());
+            if recognised * 2 > list.len() * 3 {
+                return Ok(());
+            }
+            let box_points = model.geometry.crop_box.or(model.geometry.media_box);
+            let Some([left, bottom, right, top]) = box_points else { return Ok(()) };
+            let turned = matches!(model.geometry.rotation_degrees, Some(90 | 270 | -90 | -270));
+            let width = if turned { top - bottom } else { right - left };
+            let layer = crate::engine::scan_layer::build(&page.image_path, list, f64::from(width).abs())?;
+            if kinds.get(&page.page_number) == Some(&PageContentKind::DigitalText) {
+                model.replace_text_with_lines(&layer.lines);
+            }
+            model.scan = Some(layer);
+            self.save_page(&model)
+        })?;
+        Ok(())
+    }
+
     fn page_path(&self, page_number: u32) -> PathBuf {
         self.workspace
             .path()

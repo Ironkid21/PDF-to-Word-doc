@@ -26,8 +26,18 @@ pub struct TesseractEngine {
     tessdata_directory: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WordStyle {
+    pub size_points: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: [u8; 3],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrWordBox {
+    /// Real font styling, known only for text read from the PDF itself.
+    pub style: Option<WordStyle>,
     pub page_number: u32,
     pub block_number: u32,
     pub paragraph_number: u32,
@@ -630,6 +640,7 @@ fn parse_tesseract_tsv(tsv: &str) -> (String, Vec<OcrWordBox>, Vec<String>) {
         }
 
         words.push(OcrWordBox {
+            style: None,
             page_number,
             block_number,
             paragraph_number,

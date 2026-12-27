@@ -905,7 +905,8 @@ fn write_table_row<W: Write>(
 }
 
 fn write_table_end<W: Write>(writer: &mut W) -> Result<()> {
-    writer.write_all(b"</w:tbl>")?;
+    // The .doc export drops a table that no paragraph follows.
+    writer.write_all(b"</w:tbl><w:p/>")?;
     Ok(())
 }
 
@@ -1021,7 +1022,8 @@ fn write_model_table<W: Write>(
     if model.row_count == 0 {
         return Err(anyhow!("A table element with no rows cannot be exported."));
     }
-    writer.write_all(b"</w:tbl>")?;
+    // The .doc export drops a table that no paragraph follows.
+    writer.write_all(b"</w:tbl><w:p/>")?;
     Ok(())
 }
 
@@ -1120,15 +1122,14 @@ fn write_scan_page<W: Write>(
         let height = pitch.min(natural).max(20);
         // A tab cannot move backwards, so text that overlaps its neighbour is
         // joined to it instead of being placed on a tab of its own.
-        let mut segments: Vec<(f64, f64, String, &ScanLine)> = Vec::new();
+        let mut segments: Vec<(f64, f64, Vec<&ScanLine>)> = Vec::new();
         for line in row {
             match segments.last_mut() {
                 Some(last) if line.x < last.1 => {
-                    last.2.push(' ');
-                    last.2.push_str(&line.text);
                     last.1 = last.1.max(line.x + line.width);
+                    last.2.push(line);
                 }
-                _ => segments.push((line.x, line.x + line.width, line.text.clone(), line)),
+                _ => segments.push((line.x, line.x + line.width, vec![line])),
             }
         }
         let tabs = segments.iter()
@@ -1141,24 +1142,45 @@ fn write_scan_page<W: Write>(
             r#"<w:p><w:pPr><w:tabs>{tabs}</w:tabs><w:spacing w:before="0" w:after="{}" w:line="{height}" w:lineRule="exact"/><w:ind w:right="-14400"/>{ending}</w:pPr>"#,
             pitch - height,
         )?;
-        for (_, _, joined, line) in segments {
-            // Keep glyphs inside the fixed line so they are not clipped, and a
-            // little narrower than the original so the next tab is not passed.
-            let size = (line_size(line, fit) * 0.95).min(height as f64 / 20.0 / 1.1).max(1.0);
-            let half_points = (size * 2.0).floor().max(2.0) as i64;
-            let text: String = joined.chars()
-                .filter(|c| !c.is_control())
-                .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
-                .collect();
-            let [red, green, blue] = line.color;
-            write!(
-                writer,
-                r#"<w:r><w:tab/></w:r><w:r><w:rPr><w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#,
-            )?;
+        for (_, _, parts) in segments {
+            writer.write_all(b"<w:r><w:tab/></w:r>")?;
+            for (index, line) in parts.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(br#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#)?;
+                }
+                // Keep glyphs inside the fixed line so they are not clipped.
+                let limit = height as f64 / 20.0 / 1.05;
+                if line.runs.is_empty() {
+                    // Recognised text: estimate a size that fits its box.
+                    let size = (line_size(line, fit) * 0.95).min(limit).max(1.0);
+                    write_positioned_run(writer, &line.text, line.color, size, false, false)?;
+                } else {
+                    for (text, style) in &line.runs {
+                        let size = (f64::from(style.size_points) * fit).min(limit).max(1.0);
+                        write_positioned_run(writer, text, style.color, size, style.bold, style.italic)?;
+                    }
+                }
+            }
         }
         writer.write_all(b"</w:p>")?;
     }
     Ok(rows.len())
+}
+
+fn write_positioned_run<W: Write>(writer: &mut W, text: &str, color: [u8; 3], size: f64, bold: bool, italic: bool) -> Result<()> {
+    let half_points = (size * 2.0).round().max(2.0) as i64;
+    let text: String = text.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c { '&' => "&amp;".into(), '<' => "&lt;".into(), '>' => "&gt;".into(), other => other.to_string() })
+        .collect();
+    let [red, green, blue] = color;
+    let weight = if bold { "<w:b/>" } else { "" };
+    let slant = if italic { "<w:i/>" } else { "" };
+    write!(
+        writer,
+        r#"<w:r><w:rPr>{weight}{slant}<w:color w:val="{red:02X}{green:02X}{blue:02X}"/><w:sz w:val="{half_points}"/><w:szCs w:val="{half_points}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#,
+    )?;
+    Ok(())
 }
 
 fn scan_section(width_points: f64, height_points: f64) -> String {
@@ -1611,7 +1633,7 @@ mod tests {
     #[test]
     fn scanned_lines_become_rows_without_floating_boxes() {
         let line = |x: f64, y: f64| crate::engine::scan_layer::ScanLine {
-            text: "word".into(), x, y, width: 100.0, height: 10.0, color: [0, 0, 0],
+            text: "word".into(), x, y, width: 100.0, height: 10.0, color: [0, 0, 0], runs: Vec::new(),
         };
         let lines = [line(300.0, 11.0), line(10.0, 10.0), line(10.0, 40.0)];
         assert_eq!(rows(&lines).iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
@@ -1620,6 +1642,15 @@ mod tests {
         let xml = String::from_utf8(xml).unwrap();
         assert!(!xml.contains("framePr"));
         assert!(xml.contains(r#"w:pos="6000""#));
+    }
+
+    #[test]
+    fn every_table_is_followed_by_a_paragraph() {
+        let source = include_str!("docx_generator.rs");
+        let closing = concat!("</w:", "tbl>");
+        for (index, _) in source.match_indices(&format!("write_all(b\"{closing}")) {
+            assert!(source[index..].contains(&format!("{closing}<w:p/>")));
+        }
     }
 
     #[test]

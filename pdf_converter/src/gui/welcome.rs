@@ -6,8 +6,9 @@ pub fn card(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool) -> boo
     let stroke = if selected { theme::ACCENT } else { theme::BORDER };
     let mark = if selected { "\u{25CF}" } else { "\u{25CB}" };
     let text = format!("{mark}  {title}\n{detail}");
-    let button = egui::Button::new(egui::RichText::new(text).size(17.0)).wrap()
-        .fill(theme::SURFACE).stroke(egui::Stroke::new(1.5, stroke));
+    let (fill, colour) = if selected { (theme::ACCENT, theme::BG) } else { (theme::SURFACE, theme::TEXT) };
+    let button = egui::Button::new(egui::RichText::new(text).size(17.0).color(colour)).wrap()
+        .fill(fill).stroke(egui::Stroke::new(1.5, stroke));
     ui.add_sized([ui.available_width(), 110.0], button).clicked()
 }
 

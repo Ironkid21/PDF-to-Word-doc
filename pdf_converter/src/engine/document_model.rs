@@ -841,6 +841,58 @@ impl PageLayoutModel {
 
     /// Keeps a failed OCR page visibly represented in the editable output.
     /// The original page remains in the model at its original page number.
+    /// Rebuilds the page's paragraphs from positioned lines, so the sentence
+    /// table follows complete paragraphs in the PDF's reading order.
+    pub fn replace_text_with_lines(&mut self, lines: &[crate::engine::scan_layer::ScanLine]) {
+        // Keeps bold, italic and colour; near-white text would vanish on the
+        // table's white page, so it stays black there.
+        let spans_of = |line: &crate::engine::scan_layer::ScanLine| -> Vec<TextSpan> {
+            if line.runs.is_empty() {
+                return vec![TextSpan { text: line.text.clone(), style: TextStyle::default() }];
+            }
+            line.runs.iter().map(|(text, style)| {
+                let [red, green, blue] = style.color;
+                let light = u32::from(red) + u32::from(green) + u32::from(blue) > 600;
+                TextSpan {
+                    text: text.clone(),
+                    style: TextStyle {
+                        color: (!light).then_some(RgbColor { red, green, blue }),
+                        bold: style.bold,
+                        italic: style.italic,
+                        ..TextStyle::default()
+                    },
+                }
+            }).collect()
+        };
+        let mut paragraphs: Vec<(Vec<TextSpan>, &crate::engine::scan_layer::ScanLine)> = Vec::new();
+        for line in lines {
+            match paragraphs.last_mut() {
+                Some((text, last))
+                    if line.y - last.y > 0.0
+                        && line.y - last.y <= last.height * 1.8
+                        && line.x < last.x + last.width
+                        && line.x + line.width > last.x
+                        && (0.75..=1.33).contains(&(line.height / last.height.max(0.1))) =>
+                {
+                    text.push(TextSpan { text: " ".to_string(), style: TextStyle::default() });
+                    text.extend(spans_of(line));
+                    *last = line;
+                }
+                _ => paragraphs.push((spans_of(line), line)),
+            }
+        }
+        self.text_blocks = paragraphs.into_iter().enumerate().map(|(index, (text, _))| TextBlock {
+            block_id: index as u64 + 1,
+            kind: TextBlockKind::Paragraph,
+            origin: TextOrigin::PdfTextLayer,
+            spans: text,
+            bounds: None,
+            reading_order: index as u32,
+            column_index: None,
+            confidence: None,
+        }).collect();
+    }
+
     pub fn add_ocr_failure_placeholder(&mut self, reason: &str) {
         let reading_order = u32::try_from(self.text_blocks.len()).unwrap_or(u32::MAX);
         self.text_blocks.push(TextBlock {
@@ -1247,6 +1299,7 @@ mod tests {
 
     fn word(text: &str, line: u32, word_num: u32, left: i32, top: i32) -> OcrWordBox {
         OcrWordBox {
+            style: None,
             page_number: 1,
             block_number: 1,
             paragraph_number: 1,

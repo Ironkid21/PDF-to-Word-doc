@@ -62,7 +62,7 @@ impl PdfRenderOptions {
         ((width * scale).floor() as i32).max(1)
     }
 
-    fn config_for(&self, width_points: f32, height_points: f32) -> PdfRenderConfig {
+    pub(crate) fn config_for(&self, width_points: f32, height_points: f32) -> PdfRenderConfig {
         PdfRenderConfig::new()
             .set_target_width(self.render_width(width_points, height_points))
             .set_maximum_width(self.maximum_width_px)
@@ -253,6 +253,10 @@ impl PdfiumRenderer {
     /// Opening the PDF, invalid render settings, workspace creation and
     /// callback/storage failures remain document-level errors. Individual
     /// page render/save failures are recoverable and do not discard later pages.
+    pub(crate) fn open<'a>(&'a self, path: &Path, password: Option<&'a str>) -> Result<pdfium_render::prelude::PdfDocument<'a>> {
+        self.pdfium.load_pdf_from_file(path, password).context("PDFium could not open the PDF")
+    }
+
     pub fn render_pdf_pages_resilient<F>(
         &self,
         pdf_path: &Path,
