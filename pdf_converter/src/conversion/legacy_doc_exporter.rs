@@ -105,7 +105,7 @@ impl LegacyDocExporter {
         }
 
         let output = run_command_with_timeout(
-            Command::new(path).arg("--version"),
+            crate::infrastructure::process::quiet_command(path).arg("--version"),
             LIBREOFFICE_VERSION_TIMEOUT,
             "LibreOffice version check",
         )
@@ -214,7 +214,7 @@ impl LegacyDocExporter {
             .map_err(|_| anyhow!("Could not create a valid LibreOffice profile URL."))?;
 
         let mut process = run_command_with_timeout(
-            Command::new(&self.executable)
+            crate::infrastructure::process::quiet_command(&self.executable)
                 .arg("--headless")
                 .arg("--nologo")
                 .arg("--nodefault")
@@ -230,8 +230,10 @@ impl LegacyDocExporter {
         )
         .with_context(|| {
             format!(
-                "Could not run LibreOffice conversion using '{}'",
-                self.executable.display()
+                "Could not run LibreOffice conversion using '{}' (input {} KB, LibreOffice profile created: {})",
+                self.executable.display(),
+                fs::metadata(input_docx).map(|value| value.len() / 1024).unwrap_or(0),
+                if profile_dir.join("user").is_dir() { "yes" } else { "no" },
             )
         })?;
 
@@ -243,7 +245,7 @@ impl LegacyDocExporter {
             let profile_url = Url::from_directory_path(&second)
                 .map_err(|_| anyhow!("Could not create a valid LibreOffice profile URL."))?;
             process = run_command_with_timeout(
-            Command::new(&self.executable)
+            crate::infrastructure::process::quiet_command(&self.executable)
                 .arg("--headless")
                 .arg("--nologo")
                 .arg("--nodefault")
@@ -343,7 +345,7 @@ fn run_command_with_timeout(
             // profile locked and blocks the retry and later files.
             if cfg!(windows) {
                 // Its messages must not reach the worker's JSON output.
-                let _ = Command::new("taskkill")
+                let _ = crate::infrastructure::process::quiet_command("taskkill")
                     .args(["/T", "/F", "/PID", &child.id().to_string()])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -388,7 +390,7 @@ pub fn convert_docx_to_doc_with_word(input_docx: &Path, output_doc: &Path) -> Re
     let workspace = tempfile::Builder::new().prefix("p2w-word-").tempdir()?;
     let saved = workspace.path().join("document.doc");
     let output = run_command_with_timeout(
-        Command::new("powershell.exe")
+        crate::infrastructure::process::quiet_command("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
             .env("P2W_INPUT", input_docx)
             .env("P2W_OUTPUT", &saved),

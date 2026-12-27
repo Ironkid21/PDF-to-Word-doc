@@ -1,3 +1,6 @@
+// Release builds are windowed programs, so no console opens beside them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod core;
 mod engine;
